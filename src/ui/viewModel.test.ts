@@ -2,10 +2,15 @@ import { describe, expect, it } from "vitest";
 import { STATUS_COLORS, WORKLOAD_PALETTE, type ClusterSnapshot, type ScoreReport } from "../core/contracts";
 import {
   buildDebriefViewModel,
+  extractTargetVersion,
   formatClock,
   formatDrainLabel,
   formatDurationSince,
   groupComponents,
+  hasCommandLogLines,
+  isComponentAtTargetVersion,
+  normalizeVersion,
+  partitionComponents,
   pluralize,
   resolveFollowForRun,
   resolveKeyAction,
@@ -581,5 +586,275 @@ describe("debrief and keyboard resolution", () => {
     expect(state.autoFollow).toBe(true);
     expect(resolveFollowForRun(state, "challenge")).toBe(true);
     expect(resolveFollowForRun(state, "walkthrough")).toBe(true);
+  });
+});
+
+describe("terminal log, command-picker keyboard, and per-node component view models", () => {
+  it("normalizes versions, parses Target messages, and partitions per-node components cleanly", () => {
+    expect(normalizeVersion("v1.37.3")).toBe("1.37.3");
+    expect(normalizeVersion("1.37.3")).toBe("1.37.3");
+    expect(normalizeVersion("3.7.0-0")).toBe("3.7.0-0");
+    expect(extractTargetVersion("Target: 3.7.0-0")).toBe("3.7.0-0");
+    expect(extractTargetVersion("Target: v1.14.6 · waiting")).toBe("v1.14.6");
+    expect(extractTargetVersion("Healthy")).toBeUndefined();
+
+    const snap = makeSnapshot({
+      platformId: "generic-cluster",
+      platformName: "Generic Cluster",
+      fromVersion: "1.36.7",
+      toVersion: "1.37.3",
+      clusterVersion: "1.36.7",
+      nodes: [
+        {
+          id: "cp-0",
+          name: "cp-0",
+          role: "control-plane",
+          groupId: "cp",
+          lifecycle: "ready",
+          schedulable: false,
+          version: "v1.37.3",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 8,
+          allocatedCpu: 2,
+          activity: "admin shell: kubeadm upgrade apply v1.37.3",
+        },
+        {
+          id: "cp-1",
+          name: "cp-1",
+          role: "control-plane",
+          groupId: "cp",
+          lifecycle: "updating",
+          schedulable: false,
+          version: "v1.36.7",
+          targetVersion: "v1.37.3",
+          power: "on",
+          healthLed: "amber",
+          capacityCpu: 8,
+          allocatedCpu: 2,
+          activity: "admin shell: kubeadm upgrade node",
+        },
+        {
+          id: "worker-0",
+          name: "worker-0",
+          role: "worker",
+          groupId: "workers",
+          lifecycle: "ready",
+          schedulable: true,
+          version: "v1.36.7",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 16,
+          allocatedCpu: 4,
+        },
+      ],
+      groups: [
+        {
+          id: "cp",
+          name: "control-plane",
+          nodeIds: ["cp-0", "cp-1"],
+          paused: false,
+          maxUnavailable: 1,
+          updatedCount: 1,
+          updatingCount: 1,
+          degradedCount: 0,
+        },
+        {
+          id: "workers",
+          name: "workers",
+          nodeIds: ["worker-0"],
+          paused: false,
+          maxUnavailable: 1,
+          updatedCount: 0,
+          updatingCount: 0,
+          degradedCount: 0,
+        },
+      ],
+      components: [
+        {
+          id: "apiserver",
+          name: "api-server",
+          group: "Control Plane",
+          version: "v1.36.7 / v1.37.3 (1/2)",
+          available: true,
+          progressing: true,
+          degraded: false,
+          message: "Target: v1.37.3",
+        },
+        {
+          id: "datastore",
+          name: "datastore",
+          group: "Control Plane",
+          version: "3.7.0-0",
+          available: true,
+          progressing: false,
+          degraded: false,
+          message: "Target: 3.7.0-0",
+        },
+        {
+          id: "dns",
+          name: "dns-addon",
+          group: "Addons",
+          version: "v1.13.1",
+          available: true,
+          progressing: false,
+          degraded: false,
+          message: "Target: v1.14.6",
+        },
+        // Explicit "node:<id>" convention
+        {
+          id: "cp-0/apiserver",
+          name: "api-server",
+          group: "node:cp-0",
+          version: "v1.37.3",
+          available: true,
+          progressing: false,
+          degraded: false,
+          message: "Target: v1.37.3",
+        },
+        {
+          id: "cp-0/datastore",
+          name: "datastore",
+          group: "node:cp-0",
+          version: "3.7.0-0",
+          available: true,
+          progressing: false,
+          degraded: false,
+          message: "Target: 3.7.0-0",
+        },
+        // Bare node id fallback convention
+        {
+          id: "cp-1/apiserver",
+          name: "api-server",
+          group: "cp-1",
+          version: "v1.36.7",
+          available: true,
+          progressing: true,
+          degraded: false,
+          message: "Target: v1.37.3",
+        },
+      ],
+    });
+
+    const partitioned = partitionComponents(snap.components, snap.nodes);
+    expect(partitioned.clusterComponents.map((c) => c.id)).toEqual(["apiserver", "datastore", "dns"]);
+    expect(partitioned.componentsByNodeId.get("cp-0")?.map((c) => c.id)).toEqual([
+      "cp-0/apiserver",
+      "cp-0/datastore",
+    ]);
+    expect(partitioned.componentsByNodeId.get("cp-1")?.map((c) => c.id)).toEqual(["cp-1/apiserver"]);
+    expect(partitioned.componentsByNodeId.get("worker-0")).toBeUndefined();
+
+    // Independent target version check
+    expect(isComponentAtTargetVersion(partitioned.clusterComponents[1]!, snap.toVersion)).toBe(true);
+    expect(isComponentAtTargetVersion(partitioned.clusterComponents[2]!, snap.toVersion)).toBe(false);
+
+    // Left panel groups & control-plane summary exclude per-node components
+    const compGroups = groupComponents(snap.components, snap.toVersion, snap.nodes);
+    expect(compGroups.map((g) => g.name)).toEqual(["Control Plane", "Addons"]);
+    expect(compGroups[0]!.items).toHaveLength(2);
+    expect(compGroups[0]!.updatedCount).toBe(1);
+
+    const cpSummary = summarizeControlPlane(snap);
+    expect(cpSummary.total).toBe(3);
+    expect(cpSummary.updatedCount).toBe(1);
+    expect(cpSummary.updatingCount).toBe(1);
+    expect(cpSummary.waitingCount).toBe(1);
+
+    // Right panel attaches per-node component view models without touching worker nodes
+    const groups = summarizeGroups(snap);
+    const cpGroup = groups.find((g) => g.id === "cp")!;
+    const cp0Row = cpGroup.nodes[0]!;
+    const cp1Row = cpGroup.nodes[1]!;
+    expect(cp0Row.isTargetVersion).toBe(true);
+    expect(cp0Row.components).toHaveLength(2);
+    expect(cp0Row.components[0]!.statusIcon).toBe("check");
+    expect(cp0Row.components[0]!.statusColor).toBe(STATUS_COLORS.newVersion);
+    expect(cp0Row.components[1]!.isTargetVersion).toBe(true);
+    expect(cp0Row.components[1]!.statusIcon).toBe("check");
+
+    expect(cp1Row.phaseLabel).toBe("Updating");
+    expect(cp1Row.components).toHaveLength(1);
+    expect(cp1Row.components[0]!.statusIcon).toBe("working");
+    expect(cp1Row.components[0]!.statusColor).toBe(STATUS_COLORS.working);
+
+    const workerGroup = groups.find((g) => g.id === "workers")!;
+    expect(workerGroup.nodes[0]!.components).toEqual([]);
+  });
+
+  it("summarizes command and output log lines and detects command-mode logs", () => {
+    const plainLines = [{ at: 10, text: "Task 1 | Starting" }];
+    expect(hasCommandLogLines(plainLines)).toBe(false);
+    expect(hasCommandLogLines(undefined)).toBe(false);
+
+    const terminalLines = [
+      { at: 15, kind: "command" as const, shellPrompt: "admin@cp-0:~$", text: "upgrade plan" },
+      { at: 16, kind: "output" as const, text: "COMPONENT CURRENT TARGET" },
+      { at: 17, kind: "output" as const, level: "warning" as const, text: "warning: retry" },
+      { at: 18, kind: "output" as const, level: "error" as const, text: "error: blocked" },
+    ];
+    expect(hasCommandLogLines(terminalLines)).toBe(true);
+
+    const rows = summarizeOperationLog(terminalLines);
+    expect(rows).toHaveLength(4);
+    expect(rows[0]).toMatchObject({
+      atText: "00:00:15",
+      kind: "command",
+      shellPrompt: "admin@cp-0:~$",
+      text: "upgrade plan",
+      level: "info",
+    });
+    expect(rows[1]).toMatchObject({ kind: "output", level: "info", text: "COMPONENT CURRENT TARGET" });
+    expect(rows[2]).toMatchObject({ kind: "output", level: "warning", icon: "warning" });
+    expect(rows[3]).toMatchObject({ kind: "output", level: "error", icon: "error" });
+  });
+
+  it("routes ArrowUp/ArrowDown/Enter/1-5 to command decision without colliding with scenario hotkeys", () => {
+    const scenarios = [
+      { id: "s1", hotkey: "1", title: "One", summary: "" },
+      { id: "s2", hotkey: "2", title: "Two", summary: "" },
+      { id: "s3", hotkey: "3", title: "Three", summary: "" },
+      { id: "s6", hotkey: "6", title: "Six", summary: "" },
+      { id: "s8", hotkey: "8", title: "Eight", summary: "" },
+    ];
+
+    const baseCtx = {
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      repeat: false,
+      screen: "run" as const,
+      hasDecisionFocus: false,
+      isTypingTarget: false,
+      scenarios,
+      commandDecisionOptionCount: 4,
+    };
+
+    expect(resolveKeyAction({ ...baseCtx, key: "ArrowDown" })).toEqual({ type: "decision-move", delta: 1 });
+    expect(resolveKeyAction({ ...baseCtx, key: "ArrowUp" })).toEqual({ type: "decision-move", delta: -1 });
+    expect(resolveKeyAction({ ...baseCtx, key: "Enter" })).toEqual({ type: "decision-confirm" });
+    expect(resolveKeyAction({ ...baseCtx, key: "1" })).toEqual({ type: "decision-pick", index: 0 });
+    expect(resolveKeyAction({ ...baseCtx, key: "4" })).toEqual({ type: "decision-pick", index: 3 });
+
+    // Digits beyond option count must NOT fall through to scenario switching while command picker is open
+    expect(resolveKeyAction({ ...baseCtx, key: "5" })).toBeNull();
+    expect(resolveKeyAction({ ...baseCtx, key: "6" })).toBeNull();
+    expect(resolveKeyAction({ ...baseCtx, key: "8" })).toBeNull();
+
+    // Non-option button focus (e.g. Peek Cluster) lets Enter activate that button instead of confirming
+    expect(resolveKeyAction({ ...baseCtx, key: "Enter", hasDecisionFocus: true })).toBeNull();
+
+    // Once command decision closes, number keys return to normal scenario hotkeys
+    expect(resolveKeyAction({ ...baseCtx, commandDecisionOptionCount: 0, key: "6" })).toEqual({
+      type: "select-scenario",
+      scenarioId: "s6",
+    });
+  });
+
+  it("leaves lesson 1 (OpenShift) and lesson 2 (Cloud Foundry) node rows with empty per-node components", () => {
+    const osSnap = makeSnapshot();
+    const osGroups = summarizeGroups(osSnap);
+    expect(osGroups.every((g) => g.nodes.every((n) => n.components.length === 0))).toBe(true);
+    expect(groupComponents(osSnap.components, osSnap.toVersion, osSnap.nodes)).toHaveLength(2);
   });
 });

@@ -709,4 +709,379 @@ describe("createUI", () => {
       vi.useRealTimers();
     }
   });
+
+  it("renders terminal-styled log panel auto-expanded for command logs while preserving compact layout for non-command logs", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: true };
+
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    ui.update(
+      makeSnapshot({
+        vocabulary: {
+          node: "Node",
+          group: "Node Group",
+          component: "Component",
+          drain: "Drain",
+          disruptionRule: "PodDisruptionBudget",
+          operation: "Upgrade",
+        },
+        operationLog: [
+          { at: 10, kind: "command", shellPrompt: "admin@cp-0:~$", text: "sudo tool upgrade plan" },
+          { at: 12, kind: "output", text: "COMPONENT  CURRENT  TARGET" },
+          { at: 14, kind: "output", level: "warning", text: "warning: retrying eviction" },
+          { at: 16, kind: "output", level: "error", text: "error: cannot evict pod" },
+        ],
+      }),
+      playback,
+    );
+
+    const opLogPanel = root.findAll((n) => n.classList.contains("op-log-panel"))[0]!;
+    expect(opLogPanel.classList.contains("ui-hidden")).toBe(false);
+    expect(opLogPanel.classList.contains("op-log-terminal")).toBe(true);
+    // Auto-expanded by default in walkthrough mode when command lines are present
+    expect(opLogPanel.classList.contains("op-log-expanded")).toBe(true);
+    expect(opLogPanel.classList.contains("op-log-compact")).toBe(false);
+
+    const cmdLines = opLogPanel.findAll((n) => n.classList.contains("op-log-line-command"));
+    expect(cmdLines).toHaveLength(1);
+    expect(cmdLines[0]!.findAll((n) => n.classList.contains("op-log-prompt"))[0]!.textContent).toBe(
+      "admin@cp-0:~$",
+    );
+    expect(cmdLines[0]!.findAll((n) => n.classList.contains("op-log-command-text"))[0]!.textContent).toBe(
+      "sudo tool upgrade plan",
+    );
+
+    const outLines = opLogPanel.findAll((n) => n.classList.contains("op-log-line-output"));
+    expect(outLines).toHaveLength(3);
+    expect(opLogPanel.findAll((n) => n.classList.contains("op-log-line-warning"))).toHaveLength(1);
+    expect(opLogPanel.findAll((n) => n.classList.contains("op-log-line-error"))).toHaveLength(1);
+    expect(opLogPanel.textContent).toContain("1 warning");
+    expect(opLogPanel.textContent).toContain("1 error");
+
+    // Manual L toggle switches to compact and stays respected on subsequent updates
+    fakeDoc.dispatchKey({ key: "l" });
+    expect(opLogPanel.classList.contains("op-log-compact")).toBe(true);
+    ui.update(
+      makeSnapshot({
+        operationLog: [
+          { at: 10, kind: "command", shellPrompt: "admin@cp-0:~$", text: "sudo tool upgrade plan" },
+          { at: 20, kind: "command", shellPrompt: "admin@cp-0:~$", text: "sudo tool upgrade apply" },
+        ],
+      }),
+      playback,
+    );
+    expect(opLogPanel.classList.contains("op-log-compact")).toBe(true);
+
+    // Switching to a different lesson without command lines restores compact non-terminal layout
+    const nonTerminalLesson: LessonDefinition = {
+      ...SAMPLE_LESSONS[1]!,
+      available: true,
+      scenarios: [{ id: "cf-happy", hotkey: "1", title: "Happy", summary: "" }],
+    };
+    ui.startRun(nonTerminalLesson, "walkthrough", "cf-happy");
+    ui.update(
+      makeSnapshot({
+        vocabulary: {
+          node: "VM",
+          group: "Instance group",
+          component: "Tile",
+          drain: "Drain",
+          disruptionRule: "none",
+          operation: "Apply Changes",
+        },
+        operationLog: [{ at: 10, text: "Task 10 | Starting Apply Changes" }],
+      }),
+      playback,
+    );
+    expect(opLogPanel.classList.contains("op-log-terminal")).toBe(false);
+    expect(opLogPanel.classList.contains("op-log-compact")).toBe(true);
+    expect(opLogPanel.textContent).toContain("Apply Changes Log");
+
+    ui.dispose();
+  });
+
+  it("renders command-picker dialog with prompt, mouse click, Arrow/Enter and 1-5 navigation without scenario hotkey collision", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: false, speed: 60, captionsOn: true, autoFollow: false };
+
+    const multiScenarioLesson: LessonDefinition = {
+      ...SAMPLE_LESSONS[0]!,
+      id: "cli-upgrade",
+      scenarios: [
+        { id: "s1", hotkey: "1", title: "Happy", summary: "" },
+        { id: "s2", hotkey: "2", title: "Repo", summary: "" },
+        { id: "s3", hotkey: "3", title: "Skip", summary: "" },
+        { id: "s4", hotkey: "4", title: "PDB", summary: "" },
+        { id: "s5", hotkey: "5", title: "Flags", summary: "" },
+        { id: "s6", hotkey: "6", title: "Rollback", summary: "" },
+      ],
+    };
+
+    ui.startRun(multiScenarioLesson, "challenge", "s1");
+
+    const commandDecisionSnap = makeSnapshot({
+      pendingDecision: {
+        id: "cmd-step-1",
+        prompt: "Pick the next command to run on cp-0:",
+        style: "command",
+        shellPrompt: "admin@cp-0:~$",
+        options: [
+          { id: "opt-plan", label: "sudo tool upgrade plan", detail: "Check upgrade plan" },
+          { id: "opt-apply", label: "sudo tool upgrade apply v1.37.3", detail: "Apply control plane upgrade" },
+          { id: "opt-node", label: "sudo tool upgrade node", detail: "Secondary node command" },
+          { id: "opt-drain", label: "tool drain cp-0 --ignore-daemonsets", detail: "Drain node" },
+        ],
+      },
+    });
+    ui.update(commandDecisionSnap, playback);
+
+    const dialog = root.findAll((n) => n.classList.contains("decision-dialog"))[0]!;
+    expect(dialog.classList.contains("ui-hidden")).toBe(false);
+    expect(dialog.classList.contains("decision-dialog-command")).toBe(true);
+    expect(dialog.findAll((n) => n.classList.contains("decision-shell-prompt"))[0]!.textContent).toBe(
+      "admin@cp-0:~$",
+    );
+
+    const cmdButtons = dialog.findAll((n) => n.classList.contains("decision-command-btn"));
+    expect(cmdButtons).toHaveLength(4);
+    expect(cmdButtons[0]!.classList.contains("decision-option-selected")).toBe(true);
+    expect(cmdButtons[0]!.getAttribute("aria-selected")).toBe("true");
+
+    // ArrowDown -> option 1, ArrowUp -> option 0, ArrowUp (wrap) -> option 3, ArrowDown (wrap) -> option 0, ArrowDown -> option 1
+    fakeDoc.dispatchKey({ key: "ArrowDown" });
+    expect(cmdButtons[1]!.classList.contains("decision-option-selected")).toBe(true);
+    expect(cmdButtons[0]!.classList.contains("decision-option-selected")).toBe(false);
+
+    fakeDoc.dispatchKey({ key: "ArrowUp" });
+    expect(cmdButtons[0]!.classList.contains("decision-option-selected")).toBe(true);
+
+    fakeDoc.dispatchKey({ key: "ArrowUp" });
+    expect(cmdButtons[3]!.classList.contains("decision-option-selected")).toBe(true);
+
+    // Enter confirms currently highlighted option (index 3)
+    fakeDoc.dispatchKey({ key: "Enter" });
+    expect(cb.onAction).toHaveBeenLastCalledWith({
+      type: "choose",
+      decisionId: "cmd-step-1",
+      optionId: "opt-drain",
+    });
+
+    // Number key "2" picks option index 1 and does NOT trigger global scenario hotkey 2
+    const ev2 = fakeDoc.dispatchKey({ key: "2" });
+    expect(ev2.preventDefault).toHaveBeenCalled();
+    expect(cb.onAction).toHaveBeenLastCalledWith({
+      type: "choose",
+      decisionId: "cmd-step-1",
+      optionId: "opt-apply",
+    });
+    expect(cb.onSelectScenario).not.toHaveBeenCalled();
+
+    // Number key "6" (beyond option count) ALSO does NOT trigger scenario hotkey 6 while dialog is open
+    fakeDoc.dispatchKey({ key: "6" });
+    expect(cb.onSelectScenario).not.toHaveBeenCalled();
+
+    // Mouse click picks the clicked command
+    cmdButtons[2]!.click();
+    expect(cb.onAction).toHaveBeenLastCalledWith({
+      type: "choose",
+      decisionId: "cmd-step-1",
+      optionId: "opt-node",
+    });
+
+    // Once decision closes, global scenario hotkeys resume normally
+    ui.update(makeSnapshot({ pendingDecision: undefined }), playback);
+    expect(dialog.classList.contains("ui-hidden")).toBe(true);
+    expect(dialog.classList.contains("decision-dialog-command")).toBe(false);
+
+    fakeDoc.dispatchKey({ key: "6" });
+    expect(cb.onSelectScenario).toHaveBeenCalledWith("s6");
+
+    // Standard choice dialog (style omitted or "choice") remains unchanged
+    ui.update(
+      makeSnapshot({
+        pendingDecision: {
+          id: "choice-step",
+          prompt: "Choose strategy",
+          style: "choice",
+          options: [{ id: "a", label: "Option A" }],
+        },
+      }),
+      playback,
+    );
+    expect(dialog.classList.contains("decision-dialog-command")).toBe(false);
+    expect(dialog.findAll((n) => n.classList.contains("decision-terminal-frame"))).toHaveLength(0);
+    expect(dialog.textContent).toContain("Admin Decision Required");
+
+    ui.dispose();
+  });
+
+  it("renders per-node control-plane component versions in right panel without polluting left panel or lessons 1-2", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: true };
+
+    // Lesson 1 (OpenShift) snapshot: no per-node component widgets rendered
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "happy");
+    ui.update(makeSnapshot(), playback);
+    const rightPanel = root.findAll((n) => n.classList.contains("hud-panel-right"))[0]!;
+    const leftPanel = root.findAll((n) => n.classList.contains("hud-panel-left"))[0]!;
+    expect(rightPanel.findAll((n) => n.classList.contains("node-comp-row"))).toHaveLength(0);
+    expect(rightPanel.findAll((n) => n.classList.contains("node-comp-compact-summary"))).toHaveLength(0);
+
+    // Snapshot with per-node control-plane components ("node:<id>") alongside cluster-wide components
+    ui.update(
+      makeSnapshot({
+        fromVersion: "1.36.7",
+        toVersion: "1.37.3",
+        clusterVersion: "1.36.7",
+        nodes: [
+          {
+            id: "cp-0",
+            name: "cp-0",
+            role: "control-plane",
+            groupId: "cp",
+            lifecycle: "ready",
+            schedulable: false,
+            version: "v1.37.3",
+            power: "on",
+            healthLed: "green",
+            capacityCpu: 8,
+            allocatedCpu: 2,
+          },
+          {
+            id: "cp-1",
+            name: "cp-1",
+            role: "control-plane",
+            groupId: "cp",
+            lifecycle: "updating",
+            schedulable: false,
+            version: "v1.36.7",
+            targetVersion: "v1.37.3",
+            power: "on",
+            healthLed: "amber",
+            capacityCpu: 8,
+            allocatedCpu: 2,
+            activity: "admin shell: upgrade node",
+          },
+          {
+            id: "w-0",
+            name: "worker-0",
+            role: "worker",
+            groupId: "workers",
+            lifecycle: "ready",
+            schedulable: true,
+            version: "v1.36.7",
+            power: "on",
+            healthLed: "green",
+            capacityCpu: 16,
+            allocatedCpu: 4,
+          },
+        ],
+        groups: [
+          {
+            id: "cp",
+            name: "control-plane",
+            nodeIds: ["cp-0", "cp-1"],
+            paused: false,
+            maxUnavailable: 1,
+            updatedCount: 1,
+            updatingCount: 1,
+            degradedCount: 0,
+          },
+          {
+            id: "workers",
+            name: "workers",
+            nodeIds: ["w-0"],
+            paused: false,
+            maxUnavailable: 1,
+            updatedCount: 0,
+            updatingCount: 0,
+            degradedCount: 0,
+          },
+        ],
+        components: [
+          {
+            id: "apiserver",
+            name: "api-server",
+            group: "Control Plane",
+            version: "v1.36.7 / v1.37.3 (1/2)",
+            available: true,
+            progressing: true,
+            degraded: false,
+            message: "Target: v1.37.3",
+          },
+          {
+            id: "dns",
+            name: "dns-addon",
+            group: "Addons",
+            version: "v1.13.1",
+            available: true,
+            progressing: false,
+            degraded: false,
+            message: "Target: v1.14.6",
+          },
+          {
+            id: "cp-0/apiserver",
+            name: "api-server",
+            group: "node:cp-0",
+            version: "v1.37.3",
+            available: true,
+            progressing: false,
+            degraded: false,
+            message: "Target: v1.37.3",
+          },
+          {
+            id: "cp-0/etcd",
+            name: "state-store",
+            group: "node:cp-0",
+            version: "3.7.0-0",
+            available: true,
+            progressing: false,
+            degraded: false,
+            message: "Target: 3.7.0-0",
+          },
+          {
+            id: "cp-1/apiserver",
+            name: "api-server",
+            group: "node:cp-1",
+            version: "v1.36.7",
+            available: true,
+            progressing: true,
+            degraded: false,
+            message: "Target: v1.37.3",
+          },
+        ],
+      }),
+      playback,
+    );
+
+    // Left panel only has the 2 cluster-level groups ("Control Plane" and "Addons") — no "node:cp-0"
+    const leftGroupHeaders = leftPanel.findAll((n) => n.classList.contains("comp-group-header"));
+    expect(leftGroupHeaders).toHaveLength(2);
+    expect(leftPanel.textContent).not.toContain("node:cp-0");
+    expect(leftPanel.textContent).toContain("0/2 updated");
+
+    // Right panel renders per-node component rows for cp-0 and cp-1 (and NOT for worker-0)
+    const nodeCompRows = rightPanel.findAll((n) => n.classList.contains("node-comp-row"));
+    expect(nodeCompRows).toHaveLength(2);
+    expect(nodeCompRows[0]!.textContent).toContain("api-server");
+    expect(nodeCompRows[0]!.textContent).toContain("v1.37.3");
+    expect(nodeCompRows[0]!.textContent).toContain("state-store");
+    expect(nodeCompRows[0]!.textContent).toContain("3.7.0-0");
+    expect(nodeCompRows[1]!.textContent).toContain("v1.36.7");
+
+    // Compact summary is also present for walkthrough compact mode
+    const compactSummaries = rightPanel.findAll((n) => n.classList.contains("node-comp-compact-summary"));
+    expect(compactSummaries).toHaveLength(1);
+    expect(compactSummaries[0]!.textContent).toContain("cp-0");
+    expect(compactSummaries[0]!.textContent).toContain("cp-1");
+    expect(compactSummaries[0]!.textContent).not.toContain("worker-0");
+
+    ui.dispose();
+  });
 });
