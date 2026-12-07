@@ -1,32 +1,9 @@
 import type { Id, LessonDefinition, Mode, PlatformModule, Simulation } from "../core/contracts";
+import { cloudfoundryPlatform } from "../platforms/cloudfoundry";
 import { openshiftPlatform } from "../platforms/openshift";
 import { OpenShiftSimulation } from "../platforms/openshift/simulation";
+import { CLOUDFOUNDRY_UPGRADE_LESSON } from "./cloudfoundry-upgrade";
 import { OPENSHIFT_LESSON_TIMING_SETTINGS, OPENSHIFT_UPGRADE_LESSON } from "./openshift-upgrade";
-
-const CLOUDFOUNDRY_COMING_SOON_LESSON: LessonDefinition = {
-  id: "cloudfoundry-bosh-upgrade",
-  title: "Cloud Foundry (BOSH) Upgrade",
-  platformId: "cloudfoundry",
-  summary:
-    "Coming soon: BOSH director deployment upgrade with canary instances, max_in_flight rollouts, stemcell updates, and Diego cell evacuation.",
-  available: false,
-  scenarios: [
-    {
-      id: "cf-happy-path",
-      hotkey: "1",
-      title: "BOSH rolling upgrade",
-      summary: "Canary validation followed by Diego cell evacuation and stemcell recreation.",
-    },
-  ],
-  cluster: {
-    fromVersion: "cf-40.0",
-    toVersion: "cf-41.2",
-    racks: [{ id: "rack-a", label: "Rack A", floorIndex: 0, heightU: 42 }],
-    machines: [],
-    groups: [],
-    workloads: [],
-  },
-};
 
 const KUBERNETES_COMING_SOON_LESSON: LessonDefinition = {
   id: "kubernetes-kubeadm-upgrade",
@@ -44,8 +21,8 @@ const KUBERNETES_COMING_SOON_LESSON: LessonDefinition = {
     },
   ],
   cluster: {
-    fromVersion: "1.34.0",
-    toVersion: "1.35.1",
+    fromVersion: "TBD",
+    toVersion: "TBD",
     racks: [{ id: "rack-a", label: "Rack A", floorIndex: 0, heightU: 42 }],
     machines: [],
     groups: [],
@@ -55,12 +32,13 @@ const KUBERNETES_COMING_SOON_LESSON: LessonDefinition = {
 
 export const LESSONS: LessonDefinition[] = [
   OPENSHIFT_UPGRADE_LESSON,
-  CLOUDFOUNDRY_COMING_SOON_LESSON,
+  CLOUDFOUNDRY_UPGRADE_LESSON,
   KUBERNETES_COMING_SOON_LESSON,
 ];
 
 const PLATFORM_REGISTRY: Record<Id, PlatformModule> = {
   [openshiftPlatform.id]: openshiftPlatform,
+  [cloudfoundryPlatform.id]: cloudfoundryPlatform,
 };
 
 export function createSimulation(
