@@ -1,0 +1,143 @@
+import type { StatusIconKind } from "./viewModel";
+
+export type UiIconName =
+  | StatusIconKind
+  | "play"
+  | "step"
+  | "restart"
+  | "captions"
+  | "fullscreen"
+  | "exit-fullscreen"
+  | "camera"
+  | "follow"
+  | "chevron-left"
+  | "chevron-right"
+  | "chevron-down"
+  | "lock"
+  | "book"
+  | "arrow-left"
+  | "layers"
+  | "activity";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+type SvgShapeSpec =
+  | { tag: "path"; d: string }
+  | { tag: "circle"; cx: string; cy: string; r: string }
+  | { tag: "rect"; x: string; y: string; width: string; height: string; rx?: string }
+  | { tag: "line"; x1: string; y1: string; x2: string; y2: string }
+  | { tag: "polyline"; points: string }
+  | { tag: "polygon"; points: string };
+
+const ICON_SHAPES: Record<UiIconName, SvgShapeSpec[]> = {
+  check: [
+    { tag: "circle", cx: "12", cy: "12", r: "9" },
+    { tag: "polyline", points: "8.5 12.5 11 15 15.5 9.5" },
+  ],
+  working: [
+    { tag: "path", d: "M21 12a9 9 0 1 1-2.64-6.36" },
+    { tag: "polyline", points: "21 3 21 9 15 9" },
+  ],
+  warning: [
+    { tag: "path", d: "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" },
+    { tag: "line", x1: "12", y1: "9", x2: "12", y2: "13" },
+    { tag: "line", x1: "12", y1: "17", x2: "12.01", y2: "17" },
+  ],
+  error: [
+    { tag: "circle", cx: "12", cy: "12", r: "9" },
+    { tag: "line", x1: "15", y1: "9", x2: "9", y2: "15" },
+    { tag: "line", x1: "9", y1: "9", x2: "15", y2: "15" },
+  ],
+  info: [
+    { tag: "circle", cx: "12", cy: "12", r: "9" },
+    { tag: "line", x1: "12", y1: "16", x2: "12", y2: "12" },
+    { tag: "line", x1: "12", y1: "8", x2: "12.01", y2: "8" },
+  ],
+  pause: [
+    { tag: "rect", x: "6", y: "5", width: "4", height: "14", rx: "1" },
+    { tag: "rect", x: "14", y: "5", width: "4", height: "14", rx: "1" },
+  ],
+  cordon: [
+    { tag: "circle", cx: "12", cy: "12", r: "9" },
+    { tag: "line", x1: "6", y1: "6", x2: "18", y2: "18" },
+  ],
+  play: [{ tag: "polygon", points: "6 4 20 12 6 20 6 4" }],
+  step: [
+    { tag: "polygon", points: "5 4 15 12 5 20 5 4" },
+    { tag: "line", x1: "19", y1: "5", x2: "19", y2: "19" },
+  ],
+  restart: [
+    { tag: "path", d: "M3 12a9 9 0 1 0 3-6.7L3 8" },
+    { tag: "polyline", points: "3 3 3 8 8 8" },
+  ],
+  captions: [
+    { tag: "rect", x: "2", y: "5", width: "20", height: "14", rx: "2" },
+    { tag: "path", d: "M10 10a2 2 0 1 0 0 4" },
+    { tag: "path", d: "M17 10a2 2 0 1 0 0 4" },
+  ],
+  fullscreen: [
+    { tag: "polyline", points: "15 3 21 3 21 9" },
+    { tag: "polyline", points: "9 21 3 21 3 15" },
+    { tag: "line", x1: "21", y1: "3", x2: "14", y2: "10" },
+    { tag: "line", x1: "3", y1: "21", x2: "10", y2: "14" },
+  ],
+  "exit-fullscreen": [
+    { tag: "polyline", points: "4 14 10 14 10 20" },
+    { tag: "polyline", points: "20 10 14 10 14 4" },
+    { tag: "line", x1: "14", y1: "10", x2: "21", y2: "3" },
+    { tag: "line", x1: "3", y1: "21", x2: "10", y2: "14" },
+  ],
+  camera: [
+    { tag: "path", d: "M23 7l-7 5 7 5V7z" },
+    { tag: "rect", x: "1", y: "5", width: "15", height: "14", rx: "2" },
+  ],
+  follow: [
+    { tag: "circle", cx: "12", cy: "12", r: "3" },
+    { tag: "path", d: "M3 12h3M18 12h3M12 3v3M12 18v3" },
+    { tag: "circle", cx: "12", cy: "12", r: "8" },
+  ],
+  "chevron-left": [{ tag: "polyline", points: "15 18 9 12 15 6" }],
+  "chevron-right": [{ tag: "polyline", points: "9 18 15 12 9 6" }],
+  "chevron-down": [{ tag: "polyline", points: "6 9 12 15 18 9" }],
+  lock: [
+    { tag: "rect", x: "5", y: "11", width: "14", height: "10", rx: "2" },
+    { tag: "path", d: "M8 11V7a4 4 0 0 1 8 0v4" },
+  ],
+  book: [
+    { tag: "path", d: "M4 19.5A2.5 2.5 0 0 1 6.5 17H20" },
+    { tag: "path", d: "M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" },
+  ],
+  "arrow-left": [
+    { tag: "line", x1: "19", y1: "12", x2: "5", y2: "12" },
+    { tag: "polyline", points: "12 19 5 12 12 5" },
+  ],
+  layers: [
+    { tag: "polygon", points: "12 2 2 7 12 12 22 7 12 2" },
+    { tag: "polyline", points: "2 17 12 22 22 17" },
+    { tag: "polyline", points: "2 12 12 17 22 12" },
+  ],
+  activity: [{ tag: "polyline", points: "22 12 18 12 15 21 9 3 6 12 2 12" }],
+};
+
+export function createIcon(name: UiIconName, className = "ui-icon"): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.1");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", name === "working" ? `${className} ui-icon-spin` : className);
+
+  for (const spec of ICON_SHAPES[name]) {
+    const node = document.createElementNS(SVG_NS, spec.tag);
+    for (const [k, v] of Object.entries(spec)) {
+      if (k !== "tag" && v !== undefined) {
+        node.setAttribute(k, v);
+      }
+    }
+    svg.appendChild(node);
+  }
+  return svg;
+}
