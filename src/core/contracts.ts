@@ -111,6 +111,8 @@ export interface WorkloadState {
   colorIndex: number; // index into WORKLOAD_PALETTE
   availableReplicas: number;
   sloTarget?: number; // 0..1 availability target, used by challenge scoring
+  /** When the workload was created; workloads newer than a restored backup disappear. */
+  createdAtSimSeconds?: number;
 }
 
 /** A control-plane component: OpenShift ClusterOperator, Cloud Foundry BOSH job, ... */
@@ -210,6 +212,33 @@ export interface ClusterSnapshot {
   pendingDecision?: Decision; // set when the simulation waits for the player
   /** Task-log style lines (e.g. the Apply Changes log), oldest first, capped at ~200. */
   operationLog?: LogLine[];
+  /** The cluster's consensus datastore (etcd for OpenShift/kubeadm), when the lesson shows it. */
+  datastore?: DatastoreState;
+  /** Backups the lesson knows about, for timeline markers. */
+  backups?: BackupMarker[];
+}
+
+export interface DatastoreState {
+  kind: string; // "etcd"
+  members: {
+    nodeId: Id; // the node hosting this member
+    name: string;
+    healthy: boolean;
+    isLeader: boolean;
+    removed?: boolean; // removed from the member list (e.g. during replacement)
+  }[];
+  quorum: "healthy" | "no-tolerance" | "lost"; // all up / majority but can't lose another / no majority
+  message?: string; // e.g. "2 of 3 members are available, cp-1 is unhealthy"
+}
+
+export interface BackupMarker {
+  id: Id;
+  label: string; // e.g. "snapshot_2026-12-07_190035.db"
+  takenAtSimSeconds: number; // may be negative (taken before the lesson starts)
+  version: string; // platform version when it was taken, e.g. "4.22.24"
+  location: string; // e.g. "cp-0:/home/core/assets/backup" or "off-cluster"
+  usable: boolean;
+  reason?: string; // why it's not usable, e.g. "taken on 4.22.20; restore needs the same z-stream"
 }
 
 export interface LogLine {
