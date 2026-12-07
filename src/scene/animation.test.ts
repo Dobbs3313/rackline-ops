@@ -335,4 +335,152 @@ describe("scene/animation", () => {
     const materialized = anim.getVmVisualState(snapReady.nodes[0]!);
     expect(materialized.ghostOpacity).toBeGreaterThan(0);
   });
+
+  it("tracks bare-metal active-focus transitions, DaemonSet pods staying during drain, and non-rebooting updating -> not-ready -> ready", () => {
+    const anim = new SceneAnimationState();
+    const snap0 = makeSnapshot(0);
+    snap0.fromVersion = "1.36.7";
+    snap0.toVersion = "1.37.3";
+    snap0.nodes = [
+      makeNode({ id: "worker-0", version: "1.36.7" }),
+      makeNode({ id: "worker-1", version: "1.36.7" }),
+    ];
+    snap0.workloads.push({
+      id: "cni-agent",
+      name: "cni-agent",
+      kind: "platform",
+      replicas: 2,
+      cpuPerReplica: 1,
+      colorIndex: 7,
+      availableReplicas: 2,
+    });
+    snap0.pods = [
+      { id: "p-ds-0", workloadId: "cni-agent", nodeId: "worker-0", phase: "running" },
+      { id: "p-web", workloadId: "web", nodeId: "worker-0", phase: "running" },
+      { id: "p-ds-1", workloadId: "cni-agent", nodeId: "worker-1", phase: "running" },
+    ];
+
+    const layout = computeDatacenterLayout(snap0.datacenter.racks, snap0.datacenter.servers);
+    const targets0 = computeAllPodTargets(snap0, layout);
+    anim.syncSnapshot(snap0, layout, targets0);
+    anim.step(0.016, snap0, targets0);
+
+    // Admin focuses worker-0 and drains it: web pod flies to worker-1 while DaemonSet pod stays on worker-0
+    const snapDrain = makeSnapshot(20);
+    snapDrain.fromVersion = "1.36.7";
+    snapDrain.toVersion = "1.37.3";
+    snapDrain.workloads = snap0.workloads;
+    snapDrain.nodes = [
+      makeNode({
+        id: "worker-0",
+        version: "1.36.7",
+        lifecycle: "draining",
+        schedulable: false,
+        activity: "admin shell: kubectl drain worker-0 --ignore-daemonsets",
+      }),
+      makeNode({ id: "worker-1", version: "1.36.7" }),
+    ];
+    snapDrain.pods = [
+      { id: "p-ds-0", workloadId: "cni-agent", nodeId: "worker-0", phase: "running" },
+      { id: "p-web", workloadId: "web", nodeId: "worker-1", phase: "running" },
+      { id: "p-ds-1", workloadId: "cni-agent", nodeId: "worker-1", phase: "running" },
+    ];
+    const targetsDrain = computeAllPodTargets(snapDrain, layout);
+    anim.handleEvents(
+      [
+        { type: "node-lifecycle", at: 20, nodeId: "worker-0", from: "cordoned", to: "draining" },
+        { type: "pod-evicted", at: 20, podId: "p-web", fromNodeId: "worker-0" },
+        { type: "pod-scheduled", at: 20, podId: "p-web", toNodeId: "worker-1" },
+      ],
+      snapDrain,
+      layout,
+    );
+    anim.syncSnapshot(snapDrain, layout, targetsDrain);
+
+    expect(anim.getFocusFlashStrength("worker-0")).toBeGreaterThan(0);
+    expect(anim.getRecentActiveNodes()).toContain("worker-0");
+
+    const drainFrame = anim.step(0.08, snapDrain, targetsDrain);
+    const dsPod = drainFrame.pods.find((p) => p.podId === "p-ds-0")!;
+    const evictedPod = drainFrame.pods.find((p) => p.podId === "p-web")!;
+    expect(dsPod.inFlight).toBe(false);
+    expect(evictedPod.inFlight).toBe(true);
+
+    // Non-rebooting in-place upgrade: updating -> not-ready -> ready (no rebooting/post)
+    const snapUpdating = {
+      ...snapDrain,
+      simSeconds: 40,
+      nodes: [
+        makeNode({
+          id: "worker-0",
+          version: "1.36.7",
+          lifecycle: "updating",
+          schedulable: false,
+          progress: 0.65,
+          activity: "admin shell: apt-get install kubelet=1.37.3",
+        }),
+        snapDrain.nodes[1]!,
+      ],
+    };
+    anim.handleEvents(
+      [{ type: "node-lifecycle", at: 40, nodeId: "worker-0", from: "draining", to: "updating" }],
+      snapUpdating,
+      layout,
+    );
+    anim.syncSnapshot(snapUpdating, layout, targetsDrain);
+    anim.step(0.1, snapUpdating, targetsDrain);
+    expect(anim.getNodeProgress("worker-0", 0.65)).toBeGreaterThan(0.1);
+
+    const snapNotReady = {
+      ...snapUpdating,
+      simSeconds: 55,
+      nodes: [
+        makeNode({
+          id: "worker-0",
+          version: "1.37.3",
+          lifecycle: "not-ready",
+          schedulable: false,
+          activity: "admin shell: systemctl restart kubelet",
+        }),
+        snapDrain.nodes[1]!,
+      ],
+    };
+    anim.handleEvents(
+      [
+        { type: "node-version", at: 55, nodeId: "worker-0", version: "1.37.3" },
+        { type: "node-lifecycle", at: 55, nodeId: "worker-0", from: "updating", to: "not-ready" },
+      ],
+      snapNotReady,
+      layout,
+    );
+    anim.syncSnapshot(snapNotReady, layout, targetsDrain);
+    anim.step(0.05, snapNotReady, targetsDrain);
+    expect(anim.getVersionFlashStrength("worker-0")).toBeGreaterThan(0);
+
+    const snapReady = {
+      ...snapNotReady,
+      simSeconds: 70,
+      nodes: [
+        makeNode({
+          id: "worker-0",
+          version: "1.37.3",
+          lifecycle: "ready",
+          schedulable: true,
+        }),
+        snapDrain.nodes[1]!,
+      ],
+    };
+    anim.handleEvents(
+      [{ type: "node-lifecycle", at: 70, nodeId: "worker-0", from: "not-ready", to: "ready" }],
+      snapReady,
+      layout,
+    );
+    anim.syncSnapshot(snapReady, layout, targetsDrain);
+    anim.step(0.05, snapReady, targetsDrain);
+    expect(anim.getReadyFlashStrength("worker-0")).toBeGreaterThan(0);
+
+    // Rewind clears focus flash cleanly
+    anim.syncSnapshot(snap0, layout, targets0);
+    expect(anim.getFocusFlashStrength("worker-0")).toBe(0);
+  });
 });

@@ -635,7 +635,7 @@ export function createFollowMarkerTexture(anisotropy: number): DynamicCanvasText
 export function drawFollowMarkerTag(
   target: DynamicCanvasTexture,
   stepText: string,
-  tone: "working" | "failed" | "info",
+  tone: "working" | "failed" | "info" | "focus",
 ): void {
   const { ctx, canvas, texture } = target;
   const w = canvas.width;
@@ -643,24 +643,31 @@ export function drawFollowMarkerTag(
 
   ctx.clearRect(0, 0, w, h);
 
+  const isFocus = tone === "focus";
   const bg =
     tone === "failed"
       ? "#380a11"
-      : tone === "info"
-        ? "#0c1f38"
-        : "#241904";
+      : isFocus
+        ? "#061a2b"
+        : tone === "info"
+          ? "#0c1f38"
+          : "#241904";
   const border =
     tone === "failed"
       ? STATUS_COLORS.failed
-      : tone === "info"
+      : isFocus
         ? "#38bdf8"
-        : STATUS_COLORS.working;
+        : tone === "info"
+          ? "#38bdf8"
+          : STATUS_COLORS.working;
   const fg =
     tone === "failed"
       ? "#fee2e2"
-      : tone === "info"
-        ? "#e0f2fe"
-        : "#fef08a";
+      : isFocus
+        ? "#f0f9ff"
+        : tone === "info"
+          ? "#e0f2fe"
+          : "#fef08a";
 
   const boxH = 98;
   ctx.fillStyle = bg;
@@ -668,7 +675,7 @@ export function drawFollowMarkerTag(
   ctx.fill();
 
   ctx.strokeStyle = border;
-  ctx.lineWidth = 7;
+  ctx.lineWidth = isFocus ? 8 : 7;
   ctx.stroke();
 
   // Downward pointer arrow so the floating step label clearly points to the active host/VM
@@ -680,17 +687,39 @@ export function drawFollowMarkerTag(
   ctx.closePath();
   ctx.fill();
 
-  // Bright beacon dot on the left
-  ctx.fillStyle = border;
-  ctx.beginPath();
-  ctx.arc(40, 4 + boxH * 0.5, 13, 0, Math.PI * 2);
-  ctx.fill();
+  if (isFocus) {
+    // Crisp terminal prompt pill ">_" on the left for active-focus host sessions
+    ctx.fillStyle = "#0c4a6e";
+    roundRect(ctx, 20, 16, 74, 74, 12);
+    ctx.fill();
+    ctx.strokeStyle = "#7dd3fc";
+    ctx.lineWidth = 3;
+    ctx.stroke();
 
-  ctx.fillStyle = fg;
-  ctx.font = "800 50px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText(stepText, w * 0.5 + 14, 4 + boxH * 0.52, w - 96);
+    ctx.fillStyle = "#7dd3fc";
+    ctx.font = "900 40px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(">_", 57, 55);
+
+    ctx.fillStyle = fg;
+    ctx.font = "800 46px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(stepText, 104 + (w - 124) * 0.5, 4 + boxH * 0.52, w - 128);
+  } else {
+    // Bright beacon dot on the left
+    ctx.fillStyle = border;
+    ctx.beginPath();
+    ctx.arc(40, 4 + boxH * 0.5, 13, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = fg;
+    ctx.font = "800 50px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(stepText, w * 0.5 + 14, 4 + boxH * 0.52, w - 96);
+  }
 
   texture.needsUpdate = true;
 }
