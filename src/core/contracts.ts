@@ -79,6 +79,11 @@ export interface NodeState {
   zone?: string; // availability zone
   /** The current step in the platform's own words, e.g. "executing drain", "starting jobs". */
   activity?: string;
+  /** Certificate trust on this node (certificate rotation lessons). */
+  trust?: {
+    trusts: Id[]; // CertificateState ids of the CA versions this node trusts
+    leafSignedBy?: Id; // CA version that signed this node's own leaf certificate
+  };
 }
 
 /**
@@ -216,6 +221,34 @@ export interface ClusterSnapshot {
   datastore?: DatastoreState;
   /** Backups the lesson knows about, for timeline markers. */
   backups?: BackupMarker[];
+  /** Certificates-page style rows (certificate rotation lessons). */
+  certificates?: CertificateState[];
+  /** TLS trust relationships to draw between nodes (certificate rotation lessons). */
+  trustLinks?: TrustLink[];
+}
+
+export interface CertificateState {
+  id: Id;
+  name: string; // e.g. "Ops Manager root CA", "Gorouter certificate", or a variable path
+  kind: "ca" | "leaf";
+  location: string; // e.g. "ops_manager" | "credhub"
+  configurable: boolean;
+  deployments: string[]; // where it's used, e.g. ["p-bosh", "cf"]
+  propagation?: string; // e.g. "1 of 5"
+  rotationStatus?: string; // the platform's own status text, e.g. "Ready to activate new CA"
+  expiresAtSimSeconds: number; // relative to the lesson clock (can be far in the future)
+  active?: boolean; // for CAs: the active signer
+  transitional?: boolean; // for CAs: a new version not yet signing
+  signedBy?: Id; // for leaves: the CA certificate id that signed it
+}
+
+export interface TrustLink {
+  id: Id;
+  fromNodeId: Id;
+  toNodeId: Id;
+  label: string; // generic, e.g. "agent ↔ Director (NATS)"
+  status: "ok" | "transition" | "broken";
+  reason?: string; // e.g. "x509: certificate signed by unknown authority"
 }
 
 export interface DatastoreState {
