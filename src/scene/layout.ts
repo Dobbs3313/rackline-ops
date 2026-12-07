@@ -30,12 +30,14 @@ export const POD_SPACING_X = 0.225;
 export const POD_SPACING_Z = 0.225;
 export const MAX_PODS_PER_ROW = 7;
 
-export const VM_POD_SIZE = 0.09;
+export const VM_POD_SIZE = 0.115;
 export const VM_POD_SCALE = VM_POD_SIZE / POD_SIZE;
-export const VM_POD_SPACING_X = 0.11;
-export const VM_POD_SPACING_Z = 0.11;
-export const VM_SHELF_WIDTH = 2.08;
+export const VM_POD_SPACING_X = 0.14;
+export const VM_POD_SPACING_Z = 0.115;
+export const VM_SHELF_WIDTH = 2.68;
 export const VM_DEPTH = 0.24;
+export const VM_RACK_SPACING = 2.86;
+export const VM_U_HEIGHT = 0.25;
 
 export const POD_SHELF_DEPTH = 0.52;
 export const POD_SHELF_THICKNESS = 0.024;
@@ -43,8 +45,12 @@ export const POD_SHELF_Z = SERVER_FRONT_Z + 0.28;
 
 export const PENDING_PAD_WIDTH = 1.65;
 export const PENDING_PAD_DEPTH = 1.50;
-export const PENDING_OFFSET_X = 2.15;
+export const PENDING_OFFSET_X = 2.04;
 export const PENDING_Z = 0.45;
+export const VM_PENDING_PAD_WIDTH = 1.34;
+export const VM_PENDING_PAD_DEPTH = 1.28;
+export const VM_PENDING_OFFSET_X = 2.16;
+export const VM_PENDING_Z = 0.52;
 
 export const CAMERA_FOV_DEG = 42;
 
@@ -74,7 +80,7 @@ export function computeVisualDurations(speed: number): VisualDurations {
   const logSpeed = Math.log10(safeSpeed);
 
   return {
-    podFlightSeconds: clamp(0.95 - 0.28 * logSpeed, 0.22, 0.95),
+    podFlightSeconds: clamp(1.35 - 0.385 * logSpeed, 0.34, 1.35),
     versionFlashSeconds: clamp(0.95 - 0.22 * logSpeed, 0.28, 0.95),
     readyFlashSeconds: clamp(0.85 - 0.20 * logSpeed, 0.25, 0.85),
     drainPulseSeconds: clamp(1.1 - 0.24 * logSpeed, 0.35, 1.1),
@@ -244,6 +250,10 @@ export interface RackPlacement {
   totalHeight: number;
   occupiedMinY: number;
   occupiedMaxY: number;
+  startU: number;
+  displayHeightU: number;
+  uHeight: number;
+  hasVms: boolean;
 }
 
 export interface ServerPlacement {
@@ -274,6 +284,9 @@ export interface DatacenterLayout {
   serverById: Map<Id, ServerPlacement>;
   blankingPanels: BlankingPanelPlacement[];
   pendingOrigin: THREE.Vector3;
+  pendingPadWidth: number;
+  pendingPadDepth: number;
+  hasVms: boolean;
   bounds: THREE.Box3;
 }
 
@@ -284,35 +297,40 @@ export interface DatacenterLayout {
 export function computeRackBlankingPanels(
   rack: RackLayout,
   serversInRack: readonly ServerLayout[],
+  startU = 1,
+  endU?: number,
+  uHeight = U_HEIGHT,
 ): BlankingPanelPlacement[] {
-  const heightU = Math.max(4, rack.heightU || 42);
-  const occupied = new Uint8Array(heightU + 1);
+  const fullHeightU = Math.max(4, rack.heightU || 42);
+  const minU = clamp(Math.round(startU), 1, fullHeightU);
+  const maxU = clamp(Math.round(endU ?? fullHeightU), minU, fullHeightU);
+  const occupied = new Uint8Array(fullHeightU + 1);
 
   for (const s of serversInRack) {
     const spanU = s.formFactor === "2U" ? 2 : 1;
-    const startU = clamp(Math.round(s.slotU), 1, Math.max(1, heightU - spanU + 1));
-    for (let u = startU; u < startU + spanU && u <= heightU; u++) {
+    const sStart = clamp(Math.round(s.slotU), 1, Math.max(1, fullHeightU - spanU + 1));
+    for (let u = sStart; u < sStart + spanU && u <= fullHeightU; u++) {
       occupied[u] = 1;
     }
   }
 
   const panels: BlankingPanelPlacement[] = [];
-  let u = 1;
-  while (u <= heightU) {
+  let u = minU;
+  while (u <= maxU) {
     if (occupied[u] === 1) {
       u++;
       continue;
     }
     let runEnd = u;
-    while (runEnd + 1 <= heightU && occupied[runEnd + 1] === 0) {
+    while (runEnd + 1 <= maxU && occupied[runEnd + 1] === 0) {
       runEnd++;
     }
     let cursor = u;
     while (cursor <= runEnd) {
       const rem = runEnd - cursor + 1;
       const chunk = rem >= 4 ? 4 : rem >= 2 ? 2 : 1;
-      const bottomY = PLINTH_HEIGHT + (cursor - 1) * U_HEIGHT;
-      const slotHeight = chunk * U_HEIGHT;
+      const bottomY = PLINTH_HEIGHT + (cursor - minU) * uHeight;
+      const slotHeight = chunk * uHeight;
       panels.push({
         rackId: rack.id,
         startU: cursor,
@@ -328,10 +346,23 @@ export function computeRackBlankingPanels(
   return panels;
 }
 
+export interface DatacenterLayoutOptions {
+  hasVms?: boolean;
+}
+
 export function computeDatacenterLayout(
   racks: readonly RackLayout[],
   servers: readonly ServerLayout[],
+  options?: DatacenterLayoutOptions,
 ): DatacenterLayout {
+  const hasVms = Boolean(options?.hasVms);
+  const rackSpacing = hasVms ? VM_RACK_SPACING : RACK_SPACING;
+  const uHeight = hasVms ? VM_U_HEIGHT : U_HEIGHT;
+  const pendingOffsetX = hasVms ? VM_PENDING_OFFSET_X : PENDING_OFFSET_X;
+  const pendingZ = hasVms ? VM_PENDING_Z : PENDING_Z;
+  const pendingPadWidth = hasVms ? VM_PENDING_PAD_WIDTH : PENDING_PAD_WIDTH;
+  const pendingPadDepth = hasVms ? VM_PENDING_PAD_DEPTH : PENDING_PAD_DEPTH;
+
   const sortedRacks = [...racks].sort((a, b) => {
     if (a.floorIndex !== b.floorIndex) {
       return a.floorIndex - b.floorIndex;
@@ -339,12 +370,30 @@ export function computeDatacenterLayout(
     return a.id.localeCompare(b.id);
   });
 
+  // For VM-on-host layouts, trim rack height tightly around the occupied U range
+  // so 2-row shelves and app cubes fit cleanly inside the whole-room view.
+  let globalMinOccupiedU = Infinity;
+  let globalMaxOccupiedU = -Infinity;
+  const rackHeightById = new Map<Id, number>();
+  for (const r of sortedRacks) {
+    rackHeightById.set(r.id, Math.max(4, r.heightU || 42));
+  }
+  if (hasVms && servers.length > 0) {
+    for (const s of servers) {
+      const maxRackU = rackHeightById.get(s.rackId) ?? 42;
+      const spanU = s.formFactor === "2U" ? 2 : 1;
+      const startSlot = clamp(Math.round(s.slotU), 1, Math.max(1, maxRackU - spanU + 1));
+      globalMinOccupiedU = Math.min(globalMinOccupiedU, startSlot);
+      globalMaxOccupiedU = Math.max(globalMaxOccupiedU, startSlot + spanU - 1);
+    }
+  }
+
   // Center the racks + pending zone cleanly around x = 0
   const rackSpan =
-    sortedRacks.length > 0 ? (sortedRacks.length - 1) * RACK_SPACING : 0;
-  const totalRowWidth = rackSpan + PENDING_OFFSET_X;
+    sortedRacks.length > 0 ? (sortedRacks.length - 1) * rackSpacing : 0;
+  const totalRowWidth = rackSpan + pendingOffsetX;
   const firstRackX =
-    sortedRacks.length > 0 ? -totalRowWidth * 0.5 + 0.25 : -PENDING_OFFSET_X * 0.5;
+    sortedRacks.length > 0 ? -totalRowWidth * 0.5 + 0.25 : -pendingOffsetX * 0.5;
 
   const rackPlacements: RackPlacement[] = [];
   const rackById = new Map<Id, RackPlacement>();
@@ -352,8 +401,17 @@ export function computeDatacenterLayout(
   for (let i = 0; i < sortedRacks.length; i++) {
     const rack = sortedRacks[i]!;
     const heightU = Math.max(4, rack.heightU || 42);
-    const centerX = firstRackX + i * RACK_SPACING;
-    const totalHeight = PLINTH_HEIGHT + heightU * U_HEIGHT + HEADER_HEIGHT;
+    const startU =
+      hasVms && Number.isFinite(globalMinOccupiedU)
+        ? clamp(globalMinOccupiedU - 4, 1, heightU)
+        : 1;
+    const endU =
+      hasVms && Number.isFinite(globalMaxOccupiedU)
+        ? clamp(globalMaxOccupiedU + 1, startU, heightU)
+        : heightU;
+    const displayHeightU = Math.max(4, endU - startU + 1);
+    const centerX = firstRackX + i * rackSpacing;
+    const totalHeight = PLINTH_HEIGHT + displayHeightU * uHeight + HEADER_HEIGHT;
     const placement: RackPlacement = {
       rack,
       centerX,
@@ -362,6 +420,10 @@ export function computeDatacenterLayout(
       totalHeight,
       occupiedMinY: PLINTH_HEIGHT,
       occupiedMaxY: totalHeight,
+      startU,
+      displayHeightU,
+      uHeight,
+      hasVms,
     };
     rackPlacements.push(placement);
     rackById.set(rack.id, placement);
@@ -383,10 +445,11 @@ export function computeDatacenterLayout(
       1,
       Math.max(1, heightU - spanU + 1),
     );
-    const bottomY = rackPlacement.innerBottomY + (clampedSlot - 1) * U_HEIGHT;
-    const slotHeight = spanU * U_HEIGHT;
+    const relSlot = clampedSlot - rackPlacement.startU;
+    const bottomY = rackPlacement.innerBottomY + relSlot * rackPlacement.uHeight;
+    const slotHeight = spanU * rackPlacement.uHeight;
     const topY = bottomY + slotHeight;
-    const chassisHeight = slotHeight * 0.91;
+    const chassisHeight = slotHeight * 0.90;
     const centerY = bottomY + slotHeight * 0.5;
     // Place pod shelf cleanly below the chassis so pods never occlude nameplates.
     const shelfCenterY = bottomY - (POD_SIZE + 0.048);
@@ -418,16 +481,22 @@ export function computeDatacenterLayout(
       let minY = Infinity;
       let maxY = -Infinity;
       for (const sp of rackServers) {
-        minY = Math.min(minY, sp.shelfCenterY - POD_SHELF_THICKNESS * 0.5 - 0.06);
-        maxY = Math.max(maxY, sp.topY + 0.34);
+        const bottomExtent = hasVms
+          ? sp.bottomY - 0.96
+          : sp.shelfCenterY - POD_SHELF_THICKNESS * 0.5 - 0.06;
+        minY = Math.min(minY, bottomExtent);
+        maxY = Math.max(maxY, hasVms ? sp.topY + 0.12 : sp.topY + 0.34);
       }
       rp.occupiedMinY = Math.max(0.1, minY);
-      rp.occupiedMaxY = Math.min(rp.totalHeight, maxY);
+      rp.occupiedMaxY = hasVms ? rp.totalHeight : Math.min(rp.totalHeight, maxY);
     }
     blankingPanels.push(
       ...computeRackBlankingPanels(
         rp.rack,
         rackServers.map((sp) => sp.server),
+        rp.startU,
+        rp.startU + rp.displayHeightU - 1,
+        rp.uHeight,
       ),
     );
   }
@@ -435,46 +504,49 @@ export function computeDatacenterLayout(
   const lastRackX =
     rackPlacements.length > 0
       ? rackPlacements[rackPlacements.length - 1]!.centerX
-      : -PENDING_OFFSET_X * 0.5;
+      : -pendingOffsetX * 0.5;
 
   // Elevate Pending platform alongside the lower occupied servers so framing stays tight.
   const pendingY = Number.isFinite(globalMinServerBottomY)
-    ? clamp(globalMinServerBottomY - 0.48, 0, 2.35)
+    ? hasVms
+      ? clamp(globalMinServerBottomY - 0.86, 0.18, 2.1)
+      : clamp(globalMinServerBottomY - 0.48, 0, 2.35)
     : 0;
 
   const pendingOrigin = new THREE.Vector3(
-    lastRackX + PENDING_OFFSET_X,
+    lastRackX + pendingOffsetX,
     pendingY,
-    PENDING_Z,
+    pendingZ,
   );
 
+  const rackHalfW = hasVms ? VM_SHELF_WIDTH * 0.5 : RACK_WIDTH * 0.5;
   const bounds = new THREE.Box3();
   if (rackPlacements.length > 0) {
     for (const r of rackPlacements) {
       bounds.expandByPoint(
-        new THREE.Vector3(r.centerX - RACK_WIDTH * 0.5, r.occupiedMinY, -RACK_DEPTH * 0.45),
+        new THREE.Vector3(r.centerX - rackHalfW, r.occupiedMinY, -RACK_DEPTH * 0.45),
       );
       bounds.expandByPoint(
         new THREE.Vector3(
-          r.centerX + RACK_WIDTH * 0.5,
+          r.centerX + rackHalfW,
           r.occupiedMaxY,
-          POD_SHELF_Z + POD_SHELF_DEPTH * 0.5,
+          hasVms ? SERVER_FRONT_Z + 0.85 : POD_SHELF_Z + POD_SHELF_DEPTH * 0.5,
         ),
       );
     }
   }
   bounds.expandByPoint(
     new THREE.Vector3(
-      pendingOrigin.x - PENDING_PAD_WIDTH * 0.5,
+      pendingOrigin.x - Math.max(pendingPadWidth * 0.5, 0.78),
       pendingOrigin.y,
-      pendingOrigin.z - PENDING_PAD_DEPTH * 0.5,
+      pendingOrigin.z - pendingPadDepth * 0.5,
     ),
   );
   bounds.expandByPoint(
     new THREE.Vector3(
-      pendingOrigin.x + PENDING_PAD_WIDTH * 0.5,
+      pendingOrigin.x + Math.max(pendingPadWidth * 0.5, 0.78) + 0.10,
       pendingOrigin.y + 1.15,
-      pendingOrigin.z + PENDING_PAD_DEPTH * 0.5,
+      pendingOrigin.z + pendingPadDepth * 0.5,
     ),
   );
 
@@ -485,6 +557,9 @@ export function computeDatacenterLayout(
     serverById,
     blankingPanels,
     pendingOrigin,
+    pendingPadWidth,
+    pendingPadDepth,
+    hasVms,
     bounds,
   };
 }
@@ -575,45 +650,45 @@ export function computeVmPlacements(
     const count = hosted.length;
     const rows = count <= 3 ? 1 : 2;
     const colsPerRow = rows === 1 ? count : Math.ceil(count / 2);
-    const vmGapX = rows === 1 ? 0.05 : 0.04;
+    const vmGapX = rows === 1 ? 0.06 : 0.05;
     const vmW =
       rows === 1
         ? count === 1
-          ? 0.80
+          ? 1.18
           : count === 2
-            ? 0.78
-            : clamp((VM_SHELF_WIDTH - 2 * vmGapX - 0.04) / 3, 0.50, 0.66)
+            ? 1.24
+            : clamp((VM_SHELF_WIDTH - 2 * vmGapX - 0.04) / 3, 0.70, 0.86)
         : colsPerRow <= 2
-          ? 0.84
-          : clamp((VM_SHELF_WIDTH - (colsPerRow - 1) * vmGapX - 0.04) / colsPerRow, 0.34, 0.65);
+          ? 1.22
+          : clamp((VM_SHELF_WIDTH - (colsPerRow - 1) * vmGapX - 0.04) / colsPerRow, 0.56, 0.85);
 
-    const tight = gapBelow < 0.95;
+    const tight = gapBelow < 0.92;
     const vmH =
       rows === 1
-        ? clamp(gapBelow * 0.42, 0.31, 0.36)
+        ? clamp(gapBelow * 0.42, 0.38, 0.44)
         : tight
-          ? 0.315
-          : clamp(gapBelow * 0.27, 0.34, 0.36);
+          ? 0.35
+          : clamp(gapBelow * 0.40, 0.39, 0.41);
 
     const rowSpecs: { centerY: number; centerZ: number; items: NodeState[] }[] = [];
     if (rows === 1) {
       rowSpecs.push({
-        centerY: sp.bottomY - vmH * 0.5 - (tight ? 0.06 : 0.13),
+        centerY: sp.bottomY - vmH * 0.5 - (tight ? 0.05 : 0.11),
         centerZ: sp.frontZ + 0.36,
         items: hosted,
       });
     } else {
       const splitIdx = Math.ceil(count / 2);
-      const backY = tight ? sp.bottomY - 0.065 : sp.bottomY - 0.19;
-      const frontY = tight ? sp.bottomY - 0.405 : sp.bottomY - 0.59;
+      const backY = tight ? sp.bottomY - 0.04 - vmH * 0.5 : sp.bottomY - 0.025 - vmH * 0.5;
+      const frontY = tight ? sp.bottomY - 0.46 - vmH * 0.5 : sp.bottomY - 0.545 - vmH * 0.5;
       rowSpecs.push({
         centerY: backY,
-        centerZ: sp.frontZ + 0.34,
+        centerZ: sp.frontZ + 0.26,
         items: hosted.slice(0, splitIdx),
       });
       rowSpecs.push({
         centerY: frontY,
-        centerZ: sp.frontZ + (tight ? 0.90 : 0.92),
+        centerZ: sp.frontZ + (tight ? 0.68 : 0.70),
         items: hosted.slice(splitIdx),
       });
     }
@@ -671,7 +746,8 @@ export function computeVmPlacements(
 }
 
 /**
- * Compute world position of a pod (app instance) sitting on top of its VM block.
+ * Compute world position of a pod (app instance) sitting on top of its VM block,
+ * cleanly separated above the VM nameplate.
  */
 export function computeVmPodPosition(
   vm: VmPlacement,
@@ -679,7 +755,7 @@ export function computeVmPodPosition(
   totalOnVm = 1,
   out = new THREE.Vector3(),
 ): THREE.Vector3 {
-  const cols = Math.max(2, Math.floor((vm.width - 0.04) / VM_POD_SPACING_X));
+  const cols = Math.max(3, Math.floor((vm.width - 0.04) / VM_POD_SPACING_X));
   const col = indexOnVm % cols;
   const row = Math.floor(indexOnVm / cols) % 2;
   const stack = Math.floor(indexOnVm / (cols * 2));
@@ -687,7 +763,7 @@ export function computeVmPodPosition(
   const podsInThisRow = Math.min(cols, Math.max(1, totalOnVm - Math.floor(indexOnVm / cols) * cols));
   const rowSpan = (podsInThisRow - 1) * VM_POD_SPACING_X;
   const x = vm.centerX - rowSpan * 0.5 + col * VM_POD_SPACING_X;
-  const y = vm.topY + VM_POD_SIZE * 0.5 + 0.004 + stack * (VM_POD_SIZE * 0.96);
+  const y = vm.topY + VM_POD_SIZE * 0.5 + 0.024 + stack * (VM_POD_SIZE * 0.96);
   const needsTwoDepthRows = totalOnVm > cols;
   const z = vm.centerZ + (needsTwoDepthRows ? (row === 0 ? -0.055 : 0.055) : 0);
   return out.set(x, y, z);
@@ -873,6 +949,30 @@ export interface CameraFraming {
   target: THREE.Vector3;
 }
 
+export interface SafeViewportInsets {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export interface CameraFramingOptions {
+  hasOperationLog?: boolean;
+  insets?: SafeViewportInsets;
+}
+
+export interface ActiveMoveEndpoint {
+  fromNodeId: Id;
+  toNodeId: Id | null;
+  toPending: boolean;
+}
+
+export function getDefaultSafeInsets(hasOperationLog = false): SafeViewportInsets {
+  return hasOperationLog
+    ? { left: 0.205, right: 0.218, top: 0.065, bottom: 0.365 }
+    : { left: 0.205, right: 0.218, top: 0.065, bottom: 0.285 };
+}
+
 function frameBox(
   box: THREE.Box3,
   aspect: number,
@@ -909,12 +1009,153 @@ function frameBox(
   };
 }
 
+function frameBoxInSafeViewport(
+  box: THREE.Box3,
+  aspect: number,
+  insets: SafeViewportInsets,
+  azimuthDeg: number,
+  elevationDeg: number,
+  margin = 1.06,
+): CameraFraming {
+  const center = new THREE.Vector3();
+  const size = new THREE.Vector3();
+  box.getCenter(center);
+  box.getSize(size);
+
+  const safeAspect = clamp(Number.isFinite(aspect) ? aspect : 16 / 9, 0.5, 3.0);
+  const safeW = clamp(1 - insets.left - insets.right, 0.25, 1);
+  const safeH = clamp(1 - insets.top - insets.bottom, 0.25, 1);
+  const centerFracX = insets.left + safeW * 0.5;
+  const centerFracY = insets.top + safeH * 0.5;
+
+  const halfFovV = THREE.MathUtils.degToRad(CAMERA_FOV_DEG) * 0.5;
+  const tanHalfV = Math.tan(halfFovV);
+  const tanHalfH = tanHalfV * safeAspect;
+
+  const az = THREE.MathUtils.degToRad(azimuthDeg);
+  const el = THREE.MathUtils.degToRad(elevationDeg);
+  const offsetDir = new THREE.Vector3(
+    Math.sin(az) * Math.cos(el),
+    Math.sin(el),
+    Math.cos(az) * Math.cos(el),
+  ).normalize();
+  const forward = offsetDir.clone().negate();
+  const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
+  const up = new THREE.Vector3().crossVectors(right, forward).normalize();
+
+  const hx = Math.max(0.75, size.x * 0.5);
+  const hy = Math.max(0.6, size.y * 0.5);
+  const hz = Math.max(0.3, size.z * 0.5);
+
+  const halfProjW = hx * Math.abs(right.x) + hy * Math.abs(right.y) + hz * Math.abs(right.z);
+  const halfProjH = hx * Math.abs(up.x) + hy * Math.abs(up.y) + hz * Math.abs(up.z);
+  const halfDepth =
+    hx * Math.abs(offsetDir.x) + hy * Math.abs(offsetDir.y) + hz * Math.abs(offsetDir.z);
+
+  const distW = (halfProjW * margin) / (safeW * tanHalfH);
+  const distH = (halfProjH * margin) / (safeH * tanHalfV);
+  const dist = Math.max(distW, distH) + halfDepth * 0.72;
+
+  const ndcX = (centerFracX - 0.5) * 2;
+  const ndcY = (0.5 - centerFracY) * 2;
+  const halfVisH = dist * tanHalfV;
+  const halfVisW = dist * tanHalfH;
+
+  const target = center
+    .clone()
+    .addScaledVector(right, -ndcX * halfVisW)
+    .addScaledVector(up, -ndcY * halfVisH);
+
+  return {
+    target,
+    position: target.clone().addScaledVector(offsetDir, dist),
+  };
+}
+
+function expandBoxForVmRackContent(
+  box: THREE.Box3,
+  rack: RackPlacement,
+  servers: readonly ServerPlacement[],
+  vmLayout: VmLayoutData | undefined,
+  includeRackHeader: boolean,
+): void {
+  const shelfHalfW = vmLayout ? VM_SHELF_WIDTH * 0.5 : RACK_WIDTH * 0.5;
+  for (const sp of servers) {
+    box.expandByPoint(
+      new THREE.Vector3(sp.centerX - shelfHalfW, sp.bottomY - 0.14, -RACK_DEPTH * 0.35),
+    );
+    box.expandByPoint(
+      new THREE.Vector3(sp.centerX + shelfHalfW, sp.topY + 0.16, sp.frontZ + 0.2),
+    );
+    const shelf = vmLayout?.shelfByServerId.get(sp.server.id);
+    if (shelf) {
+      for (const row of shelf.rows) {
+        box.expandByPoint(
+          new THREE.Vector3(shelf.centerX - row.width * 0.5, row.centerY - 0.04, row.centerZ - row.depth * 0.5),
+        );
+        box.expandByPoint(
+          new THREE.Vector3(shelf.centerX + row.width * 0.5, row.centerY + 0.04, row.centerZ + row.depth * 0.5),
+        );
+      }
+    }
+    if (vmLayout) {
+      for (const vm of vmLayout.vms) {
+        if (vm.hostServerId !== sp.server.id) continue;
+        box.expandByPoint(
+          new THREE.Vector3(vm.centerX - vm.width * 0.5, vm.bottomY - 0.14, vm.centerZ - vm.depth * 0.5),
+        );
+        box.expandByPoint(
+          new THREE.Vector3(vm.centerX + vm.width * 0.5, vm.topY + 0.24, vm.centerZ + vm.depth * 0.5 + 0.10),
+        );
+      }
+    }
+  }
+  if (includeRackHeader) {
+    box.expandByPoint(
+      new THREE.Vector3(rack.centerX - RACK_WIDTH * 0.5, rack.occupiedMaxY, -RACK_DEPTH * 0.2),
+    );
+    box.expandByPoint(
+      new THREE.Vector3(rack.centerX + RACK_WIDTH * 0.5, rack.occupiedMaxY, RACK_DEPTH * 0.55),
+    );
+  }
+}
+
+function buildRoomBoundingBox(
+  layout: DatacenterLayout,
+  vmLayout?: VmLayoutData,
+): THREE.Box3 {
+  const box = layout.bounds.clone();
+  if (box.isEmpty()) {
+    box.set(new THREE.Vector3(-4, 1.5, -1), new THREE.Vector3(4, 5, 1.5));
+  }
+  if (vmLayout) {
+    for (const vm of vmLayout.vms) {
+      box.expandByPoint(
+        new THREE.Vector3(
+          vm.centerX - vm.width * 0.5,
+          vm.bottomY - 0.10,
+          vm.centerZ - vm.depth * 0.5,
+        ),
+      );
+      box.expandByPoint(
+        new THREE.Vector3(
+          vm.centerX + vm.width * 0.5,
+          vm.topY + 0.22,
+          vm.centerZ + vm.depth * 0.5 + 0.10,
+        ),
+      );
+    }
+  }
+  return box;
+}
+
 export function computePresetCameraFraming(
   preset: CameraPreset,
   layout: DatacenterLayout,
   nodes: readonly NodeState[],
   aspect: number,
   vmLayout?: VmLayoutData,
+  options?: CameraFramingOptions,
 ): CameraFraming {
   const resolvedVmLayout =
     vmLayout ??
@@ -922,32 +1163,11 @@ export function computePresetCameraFraming(
       ? computeVmPlacements(layout, nodes)
       : undefined);
   const hasVms = Boolean(resolvedVmLayout && resolvedVmLayout.vms.length > 0);
+  const insets = options?.insets ?? getDefaultSafeInsets(options?.hasOperationLog ?? hasVms);
 
   if (preset === "room" || layout.racks.length === 0) {
-    const box = layout.bounds.clone();
-    if (box.isEmpty()) {
-      box.set(new THREE.Vector3(-4, 1.5, -1), new THREE.Vector3(4, 5, 1.5));
-    }
-    if (resolvedVmLayout) {
-      for (const vm of resolvedVmLayout.vms) {
-        box.expandByPoint(
-          new THREE.Vector3(
-            vm.centerX - vm.width * 0.5,
-            vm.bottomY - 0.08,
-            vm.centerZ - vm.depth * 0.5,
-          ),
-        );
-        box.expandByPoint(
-          new THREE.Vector3(
-            vm.centerX + vm.width * 0.5,
-            vm.topY + 0.16,
-            vm.centerZ + vm.depth * 0.5 + 0.08,
-          ),
-        );
-      }
-    }
-    const sizeY = box.max.y - box.min.y;
-    return frameBox(box, aspect, 1.32, 5, 8, -sizeY * 0.08);
+    const box = buildRoomBoundingBox(layout, resolvedVmLayout);
+    return frameBoxInSafeViewport(box, aspect, insets, 4, 7, hasVms ? 1.02 : 1.04);
   }
 
   const targetRoles =
@@ -979,10 +1199,11 @@ export function computePresetCameraFraming(
         matchingRackIds.add(layout.racks[i]!.rack.id);
       }
     } else {
-      return frameBox(layout.bounds.clone(), aspect, 1.18, 5, 8);
+      return frameBoxInSafeViewport(layout.bounds.clone(), aspect, insets, 4, 7, 1.05);
     }
   }
 
+  const rackHalfW = hasVms ? VM_SHELF_WIDTH * 0.5 : RACK_WIDTH * 0.5;
   const box = new THREE.Box3();
   for (const rackId of matchingRackIds) {
     const r = layout.rackById.get(rackId);
@@ -996,25 +1217,25 @@ export function computePresetCameraFraming(
       maxY = -Infinity;
       for (const sp of rackServers) {
         const shelfMin = resolvedVmLayout?.shelfByServerId.has(sp.server.id)
-          ? sp.bottomY - 0.1
+          ? sp.bottomY - 0.96
           : sp.shelfCenterY - POD_SHELF_THICKNESS * 0.5 - 0.06;
         minY = Math.min(minY, shelfMin);
-        maxY = Math.max(maxY, sp.topY + 0.34);
+        maxY = Math.max(maxY, hasVms ? r.occupiedMaxY : sp.topY + 0.34);
       }
     }
     if (resolvedVmLayout) {
       for (const vm of resolvedVmLayout.vms) {
         if (vm.rackId !== rackId) continue;
-        minY = Math.min(minY, vm.bottomY - 0.08);
-        maxY = Math.max(maxY, vm.topY + 0.16);
-        maxZ = Math.max(maxZ, vm.centerZ + vm.depth * 0.5 + 0.08);
+        minY = Math.min(minY, vm.bottomY - 0.10);
+        maxY = Math.max(maxY, vm.topY + 0.22);
+        maxZ = Math.max(maxZ, vm.centerZ + vm.depth * 0.5 + 0.10);
       }
     }
     box.expandByPoint(
-      new THREE.Vector3(r.centerX - RACK_WIDTH * 0.5, minY, -RACK_DEPTH * 0.35),
+      new THREE.Vector3(r.centerX - rackHalfW, minY, -RACK_DEPTH * 0.35),
     );
     box.expandByPoint(
-      new THREE.Vector3(r.centerX + RACK_WIDTH * 0.5, maxY, maxZ),
+      new THREE.Vector3(r.centerX + rackHalfW, maxY, maxZ),
     );
   }
 
@@ -1022,26 +1243,35 @@ export function computePresetCameraFraming(
   if (preset === "workers") {
     box.expandByPoint(
       new THREE.Vector3(
-        layout.pendingOrigin.x + PENDING_PAD_WIDTH * 0.5 + 0.1,
+        layout.pendingOrigin.x + Math.max(layout.pendingPadWidth * 0.5, 0.78) + 0.08,
         layout.pendingOrigin.y,
-        layout.pendingOrigin.z + PENDING_PAD_DEPTH * 0.45,
+        layout.pendingOrigin.z + layout.pendingPadDepth * 0.45,
       ),
     );
     box.expandByPoint(
       new THREE.Vector3(
-        layout.pendingOrigin.x + PENDING_PAD_WIDTH * 0.5 + 0.1,
+        layout.pendingOrigin.x + Math.max(layout.pendingPadWidth * 0.5, 0.78) + 0.08,
         layout.pendingOrigin.y + 1.15,
-        layout.pendingOrigin.z - PENDING_PAD_DEPTH * 0.35,
+        layout.pendingOrigin.z - layout.pendingPadDepth * 0.35,
       ),
     );
-    const sizeY = box.max.y - box.min.y;
-    const padding = hasVms && matchingRackIds.size >= 3 ? 1.24 : 1.38;
-    return frameBox(box, aspect, padding, -4, 7, -sizeY * 0.08);
+    if (!hasVms) {
+      return frameBoxInSafeViewport(
+        box,
+        aspect,
+        { left: 0.205, right: 0.045, top: 0.065, bottom: 0.28 },
+        -3,
+        7,
+        1.04,
+      );
+    }
+    return frameBoxInSafeViewport(box, aspect, insets, -3, 7, 1.04);
   }
 
-  const sizeY = box.max.y - box.min.y;
-  const padding = hasVms && matchingRackIds.size >= 3 ? 1.24 : 1.38;
-  return frameBox(box, aspect, padding, 7, 7, -sizeY * 0.08);
+  if (!hasVms) {
+    return frameBox(box, aspect, 1.08, 6, 7, -0.18);
+  }
+  return frameBoxInSafeViewport(box, aspect, insets, 6, 7, 1.06);
 }
 
 export function computeNodeFollowFraming(
@@ -1049,25 +1279,39 @@ export function computeNodeFollowFraming(
   layout: DatacenterLayout,
   aspect: number,
   vmLayout?: VmLayoutData,
+  options?: CameraFramingOptions,
 ): CameraFraming | null {
   const vm = vmLayout?.vmById.get(nodeId);
   if (vm) {
     const rack = layout.rackById.get(vm.rackId);
-    const box = new THREE.Box3(
-      new THREE.Vector3(
-        vm.centerX - Math.max(0.82, vm.width * 1.15),
-        Math.max(0.15, vm.bottomY - 0.32),
-        Math.max(-0.2, vm.centerZ - 0.72),
-      ),
-      new THREE.Vector3(
-        vm.centerX + Math.max(0.82, vm.width * 1.15),
-        Math.min(rack ? rack.totalHeight : 7.5, vm.topY + 0.52),
-        vm.centerZ + 0.45,
-      ),
-    );
-    return frameBox(box, aspect, 1.22, 5, 6, -0.06);
+    const hostSp = layout.serverById.get(vm.hostServerId);
+    if (!rack || !hostSp) {
+      return null;
+    }
+
+    const rackServers = layout.servers
+      .filter((s) => s.rackId === vm.rackId)
+      .sort((a, b) => a.centerY - b.centerY);
+    const hostIdx = rackServers.findIndex((s) => s.server.id === hostSp.server.id);
+    const neighbors =
+      hostIdx >= 0
+        ? rackServers.slice(Math.max(0, hostIdx - 1), Math.min(rackServers.length, hostIdx + 2))
+        : [hostSp];
+
+    const topRackServer = rackServers[rackServers.length - 1];
+    const includesTopServer = Boolean(topRackServer && neighbors.includes(topRackServer));
+    const box = new THREE.Box3();
+    expandBoxForVmRackContent(box, rack, neighbors, vmLayout, includesTopServer);
+    // Never frame narrower than one full rack width + VM shelf width
+    const minHalfW = Math.max(RACK_WIDTH, VM_SHELF_WIDTH) * 0.5;
+    box.expandByPoint(new THREE.Vector3(rack.centerX - minHalfW, box.min.y, box.min.z));
+    box.expandByPoint(new THREE.Vector3(rack.centerX + minHalfW, box.max.y, box.max.z));
+
+    const insets = options?.insets ?? getDefaultSafeInsets(options?.hasOperationLog ?? true);
+    return frameBoxInSafeViewport(box, aspect, insets, 5, 6, 1.08);
   }
 
+  // Bare-metal Lesson 1 auto-follow stays as it is
   const sp = layout.serverById.get(nodeId);
   if (!sp) return null;
 
@@ -1086,4 +1330,109 @@ export function computeNodeFollowFraming(
   );
 
   return frameBox(box, aspect, 1.22, 6, 6, -0.14);
+}
+
+/**
+ * Auto-follow framing that handles bare-metal nodes, VM host+neighbor framing,
+ * and cross-rack source+destination framing (with room-view fallback) while a
+ * pod-carrying VM group rolls.
+ */
+export function computeAutoFollowFraming(
+  nodeId: Id,
+  snapshot: ClusterSnapshot,
+  layout: DatacenterLayout,
+  aspect: number,
+  vmLayout: VmLayoutData | undefined,
+  activeMoves: readonly ActiveMoveEndpoint[],
+  groupCarriesInstances: boolean,
+  options?: CameraFramingOptions,
+): CameraFraming | null {
+  const vm = vmLayout?.vmById.get(nodeId);
+  if (!vm || !groupCarriesInstances || activeMoves.length === 0) {
+    return computeNodeFollowFraming(nodeId, layout, aspect, vmLayout, options);
+  }
+
+  const hasOpLog = options?.hasOperationLog ?? Boolean(snapshot.operationLog);
+  const insets = options?.insets ?? getDefaultSafeInsets(hasOpLog);
+  const involvedServerIds = new Set<Id>([vm.hostServerId]);
+  const involvedRackIds = new Set<Id>([vm.rackId]);
+  let anyPending = false;
+
+  for (const move of activeMoves) {
+    const srcVm = vmLayout?.vmById.get(move.fromNodeId);
+    if (srcVm) {
+      involvedServerIds.add(srcVm.hostServerId);
+      involvedRackIds.add(srcVm.rackId);
+    }
+    if (move.toPending || !move.toNodeId) {
+      anyPending = true;
+    } else {
+      const dstVm = vmLayout?.vmById.get(move.toNodeId);
+      if (dstVm) {
+        involvedServerIds.add(dstVm.hostServerId);
+        involvedRackIds.add(dstVm.rackId);
+      }
+    }
+  }
+
+  if (anyPending || involvedRackIds.size >= 3) {
+    return computePresetCameraFraming("room", layout, snapshot.nodes, aspect, vmLayout, {
+      hasOperationLog: hasOpLog,
+      insets,
+    });
+  }
+
+  if (involvedRackIds.size === 2) {
+    const racks = [...involvedRackIds]
+      .map((id) => layout.rackById.get(id))
+      .filter((r): r is RackPlacement => Boolean(r));
+    if (racks.length === 2) {
+      const floorGap = Math.abs(racks[0]!.rack.floorIndex - racks[1]!.rack.floorIndex);
+      if (floorGap > 1) {
+        return computePresetCameraFraming("room", layout, snapshot.nodes, aspect, vmLayout, {
+          hasOperationLog: hasOpLog,
+          insets,
+        });
+      }
+
+      const box = new THREE.Box3();
+      for (const rack of racks) {
+        const rackServers = layout.servers
+          .filter((s) => s.rackId === rack.rack.id)
+          .sort((a, b) => a.centerY - b.centerY);
+        const included = new Set<ServerPlacement>();
+        for (let i = 0; i < rackServers.length; i++) {
+          const sp = rackServers[i]!;
+          if (involvedServerIds.has(sp.server.id)) {
+            included.add(sp);
+            if (rackServers[i - 1]) included.add(rackServers[i - 1]!);
+            if (rackServers[i + 1]) included.add(rackServers[i + 1]!);
+          }
+        }
+        const list = included.size > 0 ? [...included] : rackServers;
+        const topServer = rackServers[rackServers.length - 1];
+        expandBoxForVmRackContent(
+          box,
+          rack,
+          list,
+          vmLayout,
+          Boolean(topServer && list.includes(topServer)),
+        );
+      }
+      // Include vertical arc lift headroom above the upper moving shelf
+      box.expandByPoint(new THREE.Vector3(box.min.x, box.max.y + 0.35, box.max.z + 0.55));
+      const roomBox = buildRoomBoundingBox(layout, vmLayout);
+      const roomW = roomBox.max.x - roomBox.min.x;
+      const twoRackW = box.max.x - box.min.x;
+      if (twoRackW > roomW * 0.78) {
+        return computePresetCameraFraming("room", layout, snapshot.nodes, aspect, vmLayout, {
+          hasOperationLog: hasOpLog,
+          insets,
+        });
+      }
+      return frameBoxInSafeViewport(box, aspect, insets, 4, 7, 1.08);
+    }
+  }
+
+  return computeNodeFollowFraming(nodeId, layout, aspect, vmLayout, options);
 }

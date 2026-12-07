@@ -17,6 +17,7 @@ import {
   evaluateFlightArc,
   isNodeFailedState,
   isNodeUpdatingOrFaulted,
+  type ActiveMoveEndpoint,
   type DatacenterLayout,
   type VmLayoutData,
 } from "./layout";
@@ -25,6 +26,7 @@ export interface PodFlight {
   podId: Id;
   workloadId: Id;
   colorHex: string;
+  fromNodeId: Id | null;
   fromPos: THREE.Vector3;
   toPos: THREE.Vector3 | null;
   fromScale: number;
@@ -35,6 +37,21 @@ export interface PodFlight {
   elapsed: number;
   duration: number;
   awaitingTargetElapsed: number;
+}
+
+export interface NodeMoveHighlight {
+  nodeId: Id;
+  role: "source" | "destination";
+  colorHex: string;
+  untilRealTime: number;
+  duration: number;
+}
+
+interface TrackedNodeMove {
+  fromNodeId: Id;
+  toNodeId: Id | null;
+  toPending: boolean;
+  expiresAt: number;
 }
 
 export interface RenderedPodInstance {
@@ -99,6 +116,8 @@ export class SceneAnimationState {
   private readyFlashUntil = new Map<Id, number>();
   private cordonFlashUntil = new Map<Id, number>();
   private drainBlockByNode = new Map<Id, DrainBlockHighlight>();
+  private moveHighlightByNode = new Map<Id, NodeMoveHighlight>();
+  private trackedNodeMoves: TrackedNodeMove[] = [];
   private smoothedNodeProgress = new Map<Id, number>();
   private fallbackUpdatingElapsed = new Map<Id, number>();
   private recreateElapsed = new Map<Id, number>();
@@ -134,6 +153,8 @@ export class SceneAnimationState {
     this.readyFlashUntil.clear();
     this.cordonFlashUntil.clear();
     this.drainBlockByNode.clear();
+    this.moveHighlightByNode.clear();
+    this.trackedNodeMoves = [];
     this.smoothedNodeProgress.clear();
     this.fallbackUpdatingElapsed.clear();
     this.recreateElapsed.clear();
@@ -234,6 +255,8 @@ export class SceneAnimationState {
           const podInSnap = snapshot?.pods.find((p) => p.id === ev.podId);
           const workloadId =
             podInSnap?.workloadId ?? this.lastPodWorkload.get(ev.podId) ?? "";
+          const colorHex =
+            workloadColorById.get(workloadId) ?? WORKLOAD_PALETTE[0];
           const fromPos = this.resolveEvictionOrigin(
             ev.podId,
             ev.nodeId,
@@ -249,6 +272,7 @@ export class SceneAnimationState {
             fromScale,
             expiresAt: this.realTime + Math.max(2.0, durations.podFlightSeconds * 3),
           });
+          this.recordMoveHighlight(ev.nodeId, "source", colorHex, durations.podFlightSeconds);
           break;
         }
 
@@ -267,6 +291,7 @@ export class SceneAnimationState {
             podId: ev.podId,
             workloadId,
             colorHex,
+            fromNodeId: ev.fromNodeId,
             fromPos,
             toPos: null,
             fromScale,
@@ -280,6 +305,7 @@ export class SceneAnimationState {
           };
           this.flights.set(ev.podId, flight);
           unmatchedEvictions.push(flight);
+          this.recordMoveHighlight(ev.fromNodeId, "source", colorHex, durations.podFlightSeconds);
           break;
         }
 
@@ -293,6 +319,7 @@ export class SceneAnimationState {
             existing.toPos = this.estimateNodeSlot(ev.toNodeId, layout, vmLayout);
             const idx = unmatchedEvictions.indexOf(existing);
             if (idx >= 0) unmatchedEvictions.splice(idx, 1);
+            this.recordTrackedMove(existing.fromNodeId, ev.toNodeId, false, existing.colorHex, durations.podFlightSeconds);
             break;
           }
 
@@ -313,6 +340,7 @@ export class SceneAnimationState {
               podId: ev.podId,
               workloadId: replacementWl,
               colorHex,
+              fromNodeId: evicted.fromNodeId,
               fromPos: evicted.fromPos.clone(),
               toPos: this.estimateNodeSlot(ev.toNodeId, layout, vmLayout),
               fromScale: evicted.fromScale,
@@ -324,6 +352,7 @@ export class SceneAnimationState {
               duration: durations.podFlightSeconds,
               awaitingTargetElapsed: 0,
             });
+            this.recordTrackedMove(evicted.fromNodeId, ev.toNodeId, false, colorHex, durations.podFlightSeconds);
             break;
           }
 
@@ -338,6 +367,7 @@ export class SceneAnimationState {
               podId: ev.podId,
               workloadId: replacementWl || evacOrigin.workloadId,
               colorHex,
+              fromNodeId: evacOrigin.fromNodeId,
               fromPos: evacOrigin.fromPos.clone(),
               toPos: this.estimateNodeSlot(ev.toNodeId, layout, vmLayout),
               fromScale: evacOrigin.fromScale,
@@ -349,6 +379,7 @@ export class SceneAnimationState {
               duration: durations.podFlightSeconds,
               awaitingTargetElapsed: 0,
             });
+            this.recordTrackedMove(evacOrigin.fromNodeId, ev.toNodeId, false, colorHex, durations.podFlightSeconds);
             break;
           }
 
@@ -357,10 +388,13 @@ export class SceneAnimationState {
           if (knownPos) {
             const colorHex =
               workloadColorById.get(replacementWl) ?? WORKLOAD_PALETTE[0];
+            const prevLoc = this.lastPodLocationKey.get(ev.podId);
+            const fromNodeId = prevLoc && prevLoc !== "__pending__" ? prevLoc : null;
             this.flights.set(ev.podId, {
               podId: ev.podId,
               workloadId: replacementWl,
               colorHex,
+              fromNodeId,
               fromPos: knownPos.clone(),
               toPos: this.estimateNodeSlot(ev.toNodeId, layout, vmLayout),
               fromScale: this.renderedPodScale.get(ev.podId) ?? 1,
@@ -372,6 +406,7 @@ export class SceneAnimationState {
               duration: durations.podFlightSeconds,
               awaitingTargetElapsed: 0,
             });
+            this.recordTrackedMove(fromNodeId, ev.toNodeId, false, colorHex, durations.podFlightSeconds);
           }
           break;
         }
@@ -387,6 +422,7 @@ export class SceneAnimationState {
               : existing.fromPos.clone();
             const idx = unmatchedEvictions.indexOf(existing);
             if (idx >= 0) unmatchedEvictions.splice(idx, 1);
+            this.recordTrackedMove(existing.fromNodeId, null, true, existing.colorHex, durations.podFlightSeconds);
             break;
           }
 
@@ -405,6 +441,7 @@ export class SceneAnimationState {
               podId: ev.podId,
               workloadId: wl,
               colorHex,
+              fromNodeId: evicted.fromNodeId,
               fromPos: evicted.fromPos.clone(),
               toPos: layout
                 ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
@@ -418,6 +455,7 @@ export class SceneAnimationState {
               duration: durations.podFlightSeconds,
               awaitingTargetElapsed: 0,
             });
+            this.recordTrackedMove(evicted.fromNodeId, null, true, colorHex, durations.podFlightSeconds);
             break;
           }
 
@@ -431,6 +469,7 @@ export class SceneAnimationState {
               podId: ev.podId,
               workloadId: wl || evacOrigin.workloadId,
               colorHex,
+              fromNodeId: evacOrigin.fromNodeId,
               fromPos: evacOrigin.fromPos.clone(),
               toPos: layout
                 ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
@@ -444,16 +483,20 @@ export class SceneAnimationState {
               duration: durations.podFlightSeconds,
               awaitingTargetElapsed: 0,
             });
+            this.recordTrackedMove(evacOrigin.fromNodeId, null, true, colorHex, durations.podFlightSeconds);
             break;
           }
 
           const knownPos = this.renderedPodPos.get(ev.podId);
           if (knownPos) {
             const colorHex = workloadColorById.get(wl) ?? WORKLOAD_PALETTE[0];
+            const prevLoc = this.lastPodLocationKey.get(ev.podId);
+            const fromNodeId = prevLoc && prevLoc !== "__pending__" ? prevLoc : null;
             this.flights.set(ev.podId, {
               podId: ev.podId,
               workloadId: wl,
               colorHex,
+              fromNodeId,
               fromPos: knownPos.clone(),
               toPos: layout
                 ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
@@ -467,6 +510,7 @@ export class SceneAnimationState {
               duration: durations.podFlightSeconds,
               awaitingTargetElapsed: 0,
             });
+            this.recordTrackedMove(fromNodeId, null, true, colorHex, durations.podFlightSeconds);
           }
           break;
         }
@@ -614,10 +658,12 @@ export class SceneAnimationState {
       ) {
         const fromPos = this.renderedPodPos.get(pod.id);
         if (fromPos && fromPos.distanceToSquared(targetPos) > 0.002) {
+          const fromNodeId = prevLocKey !== "__pending__" ? prevLocKey : null;
           this.flights.set(pod.id, {
             podId: pod.id,
             workloadId: pod.workloadId,
             colorHex,
+            fromNodeId,
             fromPos: fromPos.clone(),
             toPos: targetPos.clone(),
             fromScale: this.renderedPodScale.get(pod.id) ?? targetScale,
@@ -629,6 +675,13 @@ export class SceneAnimationState {
             duration: durations.podFlightSeconds,
             awaitingTargetElapsed: 0,
           });
+          this.recordTrackedMove(
+            fromNodeId,
+            pod.nodeId,
+            locKey === "__pending__",
+            colorHex,
+            durations.podFlightSeconds,
+          );
         }
       } else if (
         !isFirstSnapshot &&
@@ -654,6 +707,7 @@ export class SceneAnimationState {
             podId: pod.id,
             workloadId: pod.workloadId,
             colorHex,
+            fromNodeId: evacSource.nodeId,
             fromPos: sourcePos.clone(),
             toPos: targetPos.clone(),
             fromScale,
@@ -665,6 +719,13 @@ export class SceneAnimationState {
             duration: durations.podFlightSeconds,
             awaitingTargetElapsed: 0,
           });
+          this.recordTrackedMove(
+            evacSource.nodeId,
+            pod.nodeId,
+            locKey === "__pending__",
+            colorHex,
+            durations.podFlightSeconds,
+          );
         }
       }
 
@@ -823,7 +884,8 @@ export class SceneAnimationState {
           pos =
             this.renderedPodPos.get(pod.id)?.clone() ??
             activeFlight.fromPos.clone();
-          scale = (this.renderedPodScale.get(pod.id) ?? baseScale) * 1.12;
+          const currentScale = this.renderedPodScale.get(pod.id) ?? baseScale;
+          scale = Math.max(currentScale * 1.28, baseScale < 0.8 ? 0.85 : currentScale * 1.15);
         } else if (activeFlight) {
           // Hover slightly off shelf while waiting for destination resolution
           inFlight = true;
@@ -831,7 +893,7 @@ export class SceneAnimationState {
             .clone()
             .add(new THREE.Vector3(0, 0.14, 0.18));
           this.renderedPodPos.set(pod.id, pos.clone());
-          scale = activeFlight.fromScale * 1.08;
+          scale = Math.max(activeFlight.fromScale * 1.2, 0.8);
         } else if (target) {
           const prev = this.renderedPodPos.get(pod.id);
           if (prev) {
@@ -852,7 +914,7 @@ export class SceneAnimationState {
         if (!inFlight) {
           if (evacuating) {
             const pulse = 0.5 + 0.5 * Math.sin(this.realTime * 8.5);
-            scale = baseScale * (0.94 + pulse * 0.24);
+            scale = baseScale * (1.0 + pulse * 0.24);
           } else if (pod.phase === "pending" || !pod.nodeId) {
             pos.y += Math.sin(this.realTime * 2.8 + pods.length * 0.7) * 0.015;
             scale = baseScale * 0.94;
@@ -1046,6 +1108,85 @@ export class SceneAnimationState {
       return 0;
     }
     return 0.5 + 0.5 * Math.sin(this.realTime * 8);
+  }
+
+  getNodeMoveHighlight(nodeId: Id): { role: "source" | "destination"; colorHex: string; strength: number } | null {
+    const info = this.moveHighlightByNode.get(nodeId);
+    if (!info) return null;
+    const rem = info.untilRealTime - this.realTime;
+    if (rem <= 0) {
+      this.moveHighlightByNode.delete(nodeId);
+      return null;
+    }
+    const strength = clamp(rem / Math.max(0.2, info.duration), 0, 1);
+    return { role: info.role, colorHex: info.colorHex, strength };
+  }
+
+  getActiveMovesForNode(nodeId: Id): ActiveMoveEndpoint[] {
+    this.trackedNodeMoves = this.trackedNodeMoves.filter((m) => m.expiresAt > this.realTime);
+    const out: ActiveMoveEndpoint[] = [];
+    for (const flight of this.flights.values()) {
+      if (flight.fromNodeId === nodeId) {
+        out.push({
+          fromNodeId: nodeId,
+          toNodeId: flight.toNodeId,
+          toPending: flight.toPending,
+        });
+      }
+    }
+    for (const tracked of this.trackedNodeMoves) {
+      if (tracked.fromNodeId === nodeId) {
+        out.push({
+          fromNodeId: tracked.fromNodeId,
+          toNodeId: tracked.toNodeId,
+          toPending: tracked.toPending,
+        });
+      }
+    }
+    return out;
+  }
+
+  private recordMoveHighlight(
+    nodeId: Id | null | undefined,
+    role: "source" | "destination",
+    colorHex: string,
+    flightSeconds: number,
+  ): void {
+    if (!nodeId) return;
+    const duration = Math.max(1.4, flightSeconds * 2.4);
+    this.moveHighlightByNode.set(nodeId, {
+      nodeId,
+      role,
+      colorHex,
+      untilRealTime: this.realTime + duration,
+      duration,
+    });
+  }
+
+  private recordTrackedMove(
+    fromNodeId: Id | null,
+    toNodeId: Id | null,
+    toPending: boolean,
+    colorHex: string,
+    flightSeconds: number,
+  ): void {
+    if (fromNodeId) {
+      this.recordMoveHighlight(fromNodeId, "source", colorHex, flightSeconds);
+    }
+    if (toNodeId) {
+      this.recordMoveHighlight(toNodeId, "destination", colorHex, flightSeconds);
+    }
+    if (!fromNodeId) return;
+    const holdSeconds = Math.max(1.6, flightSeconds * 2.2);
+    this.trackedNodeMoves.push({
+      fromNodeId,
+      toNodeId,
+      toPending,
+      expiresAt: this.realTime + holdSeconds,
+    });
+    if (this.trackedNodeMoves.length > 48) {
+      this.trackedNodeMoves.shift();
+    }
   }
 
   getPostBlinkOn(): boolean {

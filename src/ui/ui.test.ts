@@ -639,4 +639,74 @@ describe("createUI", () => {
 
     ui.dispose();
   });
+
+  it("renders Follow toggle with A shortcut, title help entry, manual preset clicks, and follow-off notice", () => {
+    vi.useFakeTimers();
+    try {
+      const root = new FakeNode("div");
+      const cb = makeCallbacks();
+      const ui = createUI(root as unknown as HTMLElement, cb);
+
+      ui.showTitle(SAMPLE_LESSONS);
+      const shortcutsText = root.findAll((n) => n.classList.contains("title-shortcuts"))[0]!.textContent;
+      expect(shortcutsText).toContain("A Follow");
+
+      ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+      ui.update(makeSnapshot(), { playing: true, speed: 60, captionsOn: true, autoFollow: true });
+
+      const followBtn = root.findAll(
+        (n) => n.tagName === "BUTTON" && n.textContent.includes("Follow:"),
+      )[0]!;
+      expect(followBtn.textContent).toContain("Follow: On");
+      expect(followBtn.textContent).toContain("A");
+      expect(followBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(followBtn.title).toContain("(A)");
+
+      // Button click & A / a keyboard shortcut call onToggleAutoFollow
+      followBtn.click();
+      fakeDoc.dispatchKey({ key: "a" });
+      fakeDoc.dispatchKey({ key: "A" });
+      expect(cb.onToggleAutoFollow).toHaveBeenCalledTimes(3);
+
+      // Camera preset buttons trigger onCameraPreset for Whole room / Control plane / Workers
+      const roomBtn = root.findAll(
+        (n) => n.tagName === "BUTTON" && n.textContent.includes("Whole room"),
+      )[0]!;
+      const cpBtn = root.findAll(
+        (n) => n.tagName === "BUTTON" && n.textContent.includes("Control plane"),
+      )[0]!;
+      const workersBtn = root.findAll(
+        (n) => n.tagName === "BUTTON" && n.textContent.includes("Workers"),
+      )[0]!;
+      roomBtn.click();
+      cpBtn.click();
+      workersBtn.click();
+      expect(cb.onCameraPreset).toHaveBeenNthCalledWith(1, "room");
+      expect(cb.onCameraPreset).toHaveBeenNthCalledWith(2, "control-plane");
+      expect(cb.onCameraPreset).toHaveBeenNthCalledWith(3, "workers");
+
+      // Show notice when Follow turns off; clear on auto-timeout or Follow: On update
+      ui.update(makeSnapshot(), { playing: true, speed: 60, captionsOn: true, autoFollow: false });
+      expect(followBtn.textContent).toContain("Follow: Off");
+      expect(followBtn.getAttribute("aria-pressed")).toBe("false");
+
+      ui.showFollowNotice("Follow off — press A to follow again");
+      const notice = root.findAll((n) => n.classList.contains("follow-notice"))[0]!;
+      expect(notice.classList.contains("ui-hidden")).toBe(false);
+      expect(notice.textContent).toBe("Follow off — press A to follow again");
+
+      vi.advanceTimersByTime(5100);
+      expect(notice.classList.contains("ui-hidden")).toBe(true);
+
+      // Notice is immediately dismissed if Follow turns back On
+      ui.showFollowNotice("Follow off — press A to follow again");
+      expect(notice.classList.contains("ui-hidden")).toBe(false);
+      ui.update(makeSnapshot(), { playing: true, speed: 60, captionsOn: true, autoFollow: true });
+      expect(notice.classList.contains("ui-hidden")).toBe(true);
+
+      ui.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

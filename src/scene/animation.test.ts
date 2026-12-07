@@ -295,6 +295,16 @@ describe("scene/animation", () => {
     expect(evacPod.highlighted).toBe(true);
     expect(repPod.inFlight).toBe(true);
 
+    // Both source and destination VMs receive move highlights & active move endpoints
+    const srcHl = anim.getNodeMoveHighlight("cell-0");
+    const dstHl = anim.getNodeMoveHighlight("cell-1");
+    expect(srcHl?.role).toBe("source");
+    expect(srcHl?.strength).toBeGreaterThan(0);
+    expect(dstHl?.role).toBe("destination");
+    expect(dstHl?.strength).toBeGreaterThan(0);
+    const moves = anim.getActiveMovesForNode("cell-0");
+    expect(moves.some((m) => m.toNodeId === "cell-1" && !m.toPending)).toBe(true);
+
     // VM recreating dissolve -> ready materialize flash
     const snapRecreate = { ...snap1, simSeconds: 200 };
     snapRecreate.nodes = [

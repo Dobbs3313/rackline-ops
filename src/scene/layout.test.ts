@@ -4,7 +4,11 @@ import type { ClusterSnapshot, NodeState, PodState } from "../core/contracts";
 import {
   CAMERA_FOV_DEG,
   POD_SIZE,
+  RACK_WIDTH,
+  VM_POD_SIZE,
+  VM_SHELF_WIDTH,
   computeAllPodTargets,
+  computeAutoFollowFraming,
   computeDatacenterLayout,
   computeNodeFollowFraming,
   computePendingPodPosition,
@@ -13,11 +17,29 @@ import {
   computeRackBlankingPanels,
   computeVisualDurations,
   computeVmPlacements,
+  computeVmPodPosition,
   evaluateFlightArc,
+  getDefaultSafeInsets,
   isNodeCordoned,
   isNodeNewVersion,
   pickAutoFollowNodeId,
 } from "./layout";
+
+function projectWorldToScreenFrac(
+  point: THREE.Vector3,
+  framing: { position: THREE.Vector3; target: THREE.Vector3 },
+  aspect: number,
+): { x: number; y: number } {
+  const cam = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, aspect, 0.1, 200);
+  cam.position.copy(framing.position);
+  cam.lookAt(framing.target);
+  cam.updateMatrixWorld(true);
+  const ndc = point.clone().project(cam);
+  return {
+    x: (ndc.x + 1) * 0.5,
+    y: (1 - ndc.y) * 0.5,
+  };
+}
 
 function makeNode(overrides: Partial<NodeState> & { id: string }): NodeState {
   return {
@@ -304,15 +326,15 @@ describe("scene/layout", () => {
       { id: "rack-c", label: "Rack C", zone: "z3", floorIndex: 2, heightU: 42 },
     ];
     const servers = [
-      { id: "esxi-a1", name: "esxi-a1", rackId: "rack-a", slotU: 32, formFactor: "2U" as const, model: "2U", zone: "z1" },
-      { id: "esxi-a2", name: "esxi-a2", rackId: "rack-a", slotU: 20, formFactor: "2U" as const, model: "2U", zone: "z1" },
-      { id: "esxi-a3", name: "esxi-a3", rackId: "rack-a", slotU: 8, formFactor: "2U" as const, model: "2U", zone: "z1" },
-      { id: "esxi-b1", name: "esxi-b1", rackId: "rack-b", slotU: 32, formFactor: "2U" as const, model: "2U", zone: "z2" },
-      { id: "esxi-b2", name: "esxi-b2", rackId: "rack-b", slotU: 20, formFactor: "2U" as const, model: "2U", zone: "z2" },
-      { id: "esxi-b3", name: "esxi-b3", rackId: "rack-b", slotU: 8, formFactor: "2U" as const, model: "2U", zone: "z2" },
-      { id: "esxi-c1", name: "esxi-c1", rackId: "rack-c", slotU: 32, formFactor: "2U" as const, model: "2U", zone: "z3" },
-      { id: "esxi-c2", name: "esxi-c2", rackId: "rack-c", slotU: 20, formFactor: "2U" as const, model: "2U", zone: "z3" },
-      { id: "esxi-c3", name: "esxi-c3", rackId: "rack-c", slotU: 8, formFactor: "2U" as const, model: "2U", zone: "z3" },
+      { id: "esxi-a1", name: "esxi-a1", rackId: "rack-a", slotU: 28, formFactor: "2U" as const, model: "2U", zone: "z1" },
+      { id: "esxi-a2", name: "esxi-a2", rackId: "rack-a", slotU: 22, formFactor: "2U" as const, model: "2U", zone: "z1" },
+      { id: "esxi-a3", name: "esxi-a3", rackId: "rack-a", slotU: 16, formFactor: "2U" as const, model: "2U", zone: "z1" },
+      { id: "esxi-b1", name: "esxi-b1", rackId: "rack-b", slotU: 28, formFactor: "2U" as const, model: "2U", zone: "z2" },
+      { id: "esxi-b2", name: "esxi-b2", rackId: "rack-b", slotU: 22, formFactor: "2U" as const, model: "2U", zone: "z2" },
+      { id: "esxi-b3", name: "esxi-b3", rackId: "rack-b", slotU: 16, formFactor: "2U" as const, model: "2U", zone: "z2" },
+      { id: "esxi-c1", name: "esxi-c1", rackId: "rack-c", slotU: 28, formFactor: "2U" as const, model: "2U", zone: "z3" },
+      { id: "esxi-c2", name: "esxi-c2", rackId: "rack-c", slotU: 22, formFactor: "2U" as const, model: "2U", zone: "z3" },
+      { id: "esxi-c3", name: "esxi-c3", rackId: "rack-c", slotU: 16, formFactor: "2U" as const, model: "2U", zone: "z3" },
     ];
 
     const nodes: NodeState[] = [];
@@ -333,7 +355,7 @@ describe("scene/layout", () => {
       );
     }
 
-    const layout = computeDatacenterLayout(racks, servers);
+    const layout = computeDatacenterLayout(racks, servers, { hasVms: true });
     const vmLayout = computeVmPlacements(layout, nodes);
     expect(vmLayout.vms).toHaveLength(40);
     expect(vmLayout.shelves).toHaveLength(9);
@@ -349,29 +371,203 @@ describe("scene/layout", () => {
       }
     }
 
-    // Check workers camera preset frames across all 3 zoned racks & keeps VM glyph height >= 16px at 1080p
-    const workersCam = computePresetCameraFraming("workers", layout, nodes, 1920 / 1080, vmLayout);
+    // Check room camera preset keeps VM glyph cap-height >= 14px & app cubes >= 10px at 1080p
+    const roomCam = computePresetCameraFraming("room", layout, nodes, 1920 / 1080, vmLayout, {
+      hasOperationLog: true,
+    });
     const sampleVm = vmLayout.vmById.get("vm-15")!;
-    const camDir = workersCam.target.clone().sub(workersCam.position).normalize();
+    const camDir = roomCam.target.clone().sub(roomCam.position).normalize();
     const depth = new THREE.Vector3(sampleVm.centerX, sampleVm.centerY, sampleVm.centerZ + sampleVm.depth * 0.5)
-      .sub(workersCam.position)
+      .sub(roomCam.position)
       .dot(camDir);
     const visibleHeightWorld = 2 * depth * Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV_DEG) * 0.5);
     const pxPerWorldUnit = 1080 / visibleHeightWorld;
-    // Name font in drawVmBlockPlate is 116px on 256px canvas (~0.326 cap-height fraction)
-    const vmNameGlyphPx = sampleVm.height * pxPerWorldUnit * (116 * 0.72 / 256);
-    expect(vmNameGlyphPx).toBeGreaterThanOrEqual(16);
+    // Name font in drawVmBlockPlate is 150..158px on 256px canvas
+    const vmNameGlyphPx = sampleVm.height * 0.94 * pxPerWorldUnit * (154 * 0.72 / 256);
+    expect(vmNameGlyphPx).toBeGreaterThanOrEqual(14);
+    expect(VM_POD_SIZE * pxPerWorldUnit).toBeGreaterThanOrEqual(10);
 
     // Per-node targetVersion override & non-worker schedulable=false cordon suppression
     expect(isNodeCordoned(nodes[0]!)).toBe(false);
     expect(isNodeNewVersion(makeNode({ id: "om-0", version: "11.0.4", targetVersion: "11.0.4" }), "3.3.11", "11.0.5")).toBe(true);
 
-    // Auto-follow resolves BOSH recreating/starting states & frames VM block directly
+    // Auto-follow frames whole host + neighboring hosts across full rack width
     nodes[15] = makeNode({ ...nodes[15]!, lifecycle: "recreating" });
     const followId = pickAutoFollowNodeId(nodes, [], null);
     expect(followId).toBe("vm-15");
     const followFraming = computeNodeFollowFraming("vm-15", layout, 1920 / 1080, vmLayout)!;
-    expect(followFraming.target.x).toBeCloseTo(sampleVm.centerX, 1);
+    const rackForVm = layout.rackById.get(sampleVm.rackId)!;
+    const followVisW =
+      2 *
+      followFraming.target.distanceTo(followFraming.position) *
+      Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV_DEG) * 0.5) *
+      (1920 / 1080);
+    expect(followVisW).toBeGreaterThanOrEqual(Math.max(RACK_WIDTH, VM_SHELF_WIDTH));
+    expect(Math.abs(followFraming.target.x - rackForVm.centerX)).toBeLessThan(2.5);
+  });
+
+  it("keeps 43-VM labels >= 14px, app cubes >= 10px without overlap, and PENDING outside HUD panels at 1080p and 900p", () => {
+    const racks = [
+      { id: "rack-a", label: "Rack A", zone: "z1", floorIndex: 0, heightU: 42 },
+      { id: "rack-b", label: "Rack B", zone: "z2", floorIndex: 1, heightU: 42 },
+      { id: "rack-c", label: "Rack C", zone: "z3", floorIndex: 2, heightU: 42 },
+    ];
+    const servers = [
+      { id: "esxi-a1", name: "esxi-a1", rackId: "rack-a", slotU: 28, formFactor: "2U" as const, model: "2U", zone: "z1" },
+      { id: "esxi-a2", name: "esxi-a2", rackId: "rack-a", slotU: 22, formFactor: "2U" as const, model: "2U", zone: "z1" },
+      { id: "esxi-a3", name: "esxi-a3", rackId: "rack-a", slotU: 16, formFactor: "2U" as const, model: "2U", zone: "z1" },
+      { id: "esxi-b1", name: "esxi-b1", rackId: "rack-b", slotU: 28, formFactor: "2U" as const, model: "2U", zone: "z2" },
+      { id: "esxi-b2", name: "esxi-b2", rackId: "rack-b", slotU: 22, formFactor: "2U" as const, model: "2U", zone: "z2" },
+      { id: "esxi-b3", name: "esxi-b3", rackId: "rack-b", slotU: 16, formFactor: "2U" as const, model: "2U", zone: "z2" },
+      { id: "esxi-c1", name: "esxi-c1", rackId: "rack-c", slotU: 28, formFactor: "2U" as const, model: "2U", zone: "z3" },
+      { id: "esxi-c2", name: "esxi-c2", rackId: "rack-c", slotU: 22, formFactor: "2U" as const, model: "2U", zone: "z3" },
+      { id: "esxi-c3", name: "esxi-c3", rackId: "rack-c", slotU: 16, formFactor: "2U" as const, model: "2U", zone: "z3" },
+    ];
+    const nodes: NodeState[] = [];
+    for (let i = 0; i < 43; i++) {
+      const host = servers[i % servers.length]!;
+      const isWorker = i >= 34;
+      nodes.push(
+        makeNode({
+          id: `vm-${i}`,
+          name: isWorker ? `diego_cell/${i - 34}` : `ctrl_${i}/0`,
+          role: isWorker ? "worker" : "control-plane",
+          schedulable: isWorker,
+          hostServerId: host.id,
+          zone: host.zone,
+        }),
+      );
+    }
+
+    const layout = computeDatacenterLayout(racks, servers, { hasVms: true });
+    const vmLayout = computeVmPlacements(layout, nodes);
+    const insets = getDefaultSafeInsets(true);
+    const roomCam = computePresetCameraFraming("room", layout, nodes, 1920 / 1080, vmLayout, {
+      hasOperationLog: true,
+    });
+
+    // Every VM is >= 14px tall glyph at 1920x1080 room preset, and app cube >= 10px & above VM label
+    for (const vm of vmLayout.vms) {
+      const topScreen = projectWorldToScreenFrac(
+        new THREE.Vector3(vm.centerX, vm.topY, vm.centerZ + vm.depth * 0.5),
+        roomCam,
+        1920 / 1080,
+      );
+      const botScreen = projectWorldToScreenFrac(
+        new THREE.Vector3(vm.centerX, vm.bottomY, vm.centerZ + vm.depth * 0.5),
+        roomCam,
+        1920 / 1080,
+      );
+      const vmPxH = Math.abs(botScreen.y - topScreen.y) * 1080;
+      const capGlyphPx = vmPxH * 0.94 * (154 * 0.72 / 256);
+      expect(capGlyphPx).toBeGreaterThanOrEqual(14);
+
+      const podCenter = computeVmPodPosition(vm, 0, 1);
+      expect(podCenter.y - VM_POD_SIZE * 0.5).toBeGreaterThan(vm.topY);
+      const podTopScreen = projectWorldToScreenFrac(
+        podCenter.clone().add(new THREE.Vector3(0, VM_POD_SIZE * 0.5, 0)),
+        roomCam,
+        1920 / 1080,
+      );
+      const podBotScreen = projectWorldToScreenFrac(
+        podCenter.clone().add(new THREE.Vector3(0, -VM_POD_SIZE * 0.5, 0)),
+        roomCam,
+        1920 / 1080,
+      );
+      expect(Math.abs(podBotScreen.y - podTopScreen.y) * 1080).toBeGreaterThanOrEqual(10);
+    }
+
+    // No screen-space rectangle overlap between any pair of VMs in room preset
+    const rects = vmLayout.vms.map((vm) => {
+      const tl = projectWorldToScreenFrac(
+        new THREE.Vector3(vm.centerX - vm.width * 0.48, vm.topY, vm.centerZ + vm.depth * 0.5),
+        roomCam,
+        1920 / 1080,
+      );
+      const br = projectWorldToScreenFrac(
+        new THREE.Vector3(vm.centerX + vm.width * 0.48, vm.bottomY, vm.centerZ + vm.depth * 0.5),
+        roomCam,
+        1920 / 1080,
+      );
+      return { left: tl.x, right: br.x, top: tl.y, bottom: br.y };
+    });
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i]!;
+        const b = rects[j]!;
+        const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        expect(overlapX > 0.002 && overlapY > 0.002).toBe(false);
+      }
+    }
+
+    // Check PENDING sign visibility at BOTH 1920x1080 and 1600x900
+    for (const aspect of [1920 / 1080, 1600 / 900]) {
+      const cam = computePresetCameraFraming("room", layout, nodes, aspect, vmLayout, {
+        hasOperationLog: true,
+      });
+      const signLeft = projectWorldToScreenFrac(
+        new THREE.Vector3(layout.pendingOrigin.x - 0.78, layout.pendingOrigin.y + 0.8, layout.pendingOrigin.z),
+        cam,
+        aspect,
+      );
+      const signRight = projectWorldToScreenFrac(
+        new THREE.Vector3(layout.pendingOrigin.x + 0.78, layout.pendingOrigin.y + 0.8, layout.pendingOrigin.z),
+        cam,
+        aspect,
+      );
+      const signBot = projectWorldToScreenFrac(
+        new THREE.Vector3(layout.pendingOrigin.x, layout.pendingOrigin.y, layout.pendingOrigin.z + layout.pendingPadDepth * 0.5),
+        cam,
+        aspect,
+      );
+      expect(signLeft.x).toBeGreaterThan(insets.left - 0.01);
+      expect(signRight.x).toBeLessThan(1 - insets.right + 0.01);
+      expect(signBot.y).toBeLessThan(1 - insets.bottom + 0.02);
+    }
+
+    // Cross-rack evacuation auto-follow frames 2 adjacent racks and falls back to room on 3 racks
+    const snap = makeTestSnapshot();
+    snap.datacenter = { racks, servers };
+    snap.nodes = nodes;
+    snap.operationLog = [{ at: 1, text: "BOSH deploy" }];
+    const crossRack = computeAutoFollowFraming(
+      "vm-36", // on rack-a (36 % 9 = 0), moving to vm-37 on rack-b (37 % 9 = 1)
+      snap,
+      layout,
+      1920 / 1080,
+      vmLayout,
+      [{ fromNodeId: "vm-36", toNodeId: "vm-37", toPending: false }],
+      true,
+    )!;
+    const roomFallback = computeAutoFollowFraming(
+      "vm-34", // rack-c (non-adjacent to rack-a)
+      snap,
+      layout,
+      1920 / 1080,
+      vmLayout,
+      [{ fromNodeId: "vm-34", toNodeId: "vm-36", toPending: false }],
+      true,
+    )!;
+    expect(crossRack.target.x).toBeLessThan(roomCam.target.x - 0.5);
+    expect(roomFallback.target.x).toBeCloseTo(roomCam.target.x, 2);
+  });
+
+  it("keeps PENDING area clear of compact panels in bare-metal room view at 1080p and 900p", () => {
+    const snap = makeTestSnapshot();
+    const layout = computeDatacenterLayout(snap.datacenter.racks, snap.datacenter.servers);
+    const insets = getDefaultSafeInsets(false);
+    for (const aspect of [1920 / 1080, 1600 / 900]) {
+      const roomCam = computePresetCameraFraming("room", layout, snap.nodes, aspect, undefined, {
+        hasOperationLog: false,
+      });
+      const signRight = projectWorldToScreenFrac(
+        new THREE.Vector3(layout.pendingOrigin.x + 0.78, layout.pendingOrigin.y + 0.8, layout.pendingOrigin.z),
+        roomCam,
+        aspect,
+      );
+      expect(signRight.x).toBeLessThan(1 - insets.right + 0.01);
+    }
   });
 
   it("maps pods hosted on VM nodes onto their VM top surface while routing pending pods to Pending", () => {

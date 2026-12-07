@@ -23,8 +23,10 @@ import {
   RACK_WIDTH,
   SERVER_DEPTH,
   U_HEIGHT,
+  VM_SHELF_WIDTH,
   clamp,
   computeAllPodPlacements,
+  computeAutoFollowFraming,
   computeDatacenterLayout,
   computeNodeFollowFraming,
   computePresetCameraFraming,
@@ -35,7 +37,9 @@ import {
   isNodeCordoned,
   isNodeFailedState,
   isNodeNewVersion,
+  isNodeUpdatingOrFaulted,
   pickAutoFollowNodeId,
+  type ActiveMoveEndpoint,
   type CameraFraming,
   type DatacenterLayout,
   type RackPlacement,
@@ -48,6 +52,7 @@ import {
   createCordonTagTexture,
   createFaultBadgeTexture,
   createFloorTexture,
+  createFollowMarkerTexture,
   createHazardStripeTexture,
   createNodePlateTexture,
   createPendingSignTexture,
@@ -58,6 +63,7 @@ import {
   createStatusTagTexture,
   createVmActivityTexture,
   createVmBlockTexture,
+  drawFollowMarkerTag,
   drawHostPlate,
   drawNodePlate,
   drawPendingSign,
@@ -68,8 +74,11 @@ import {
 
 const FLIGHT_ARC_POOL_SIZE = 32;
 const FLIGHT_ARC_POINTS = 18;
+const FLIGHT_ARC_SEGMENTS = FLIGHT_ARC_POINTS - 1;
+const FLIGHT_ARC_RADIUS = 0.032;
 const EVAC_OUTLINE_POOL_SIZE = 32;
 const INITIAL_POD_CAPACITY = 256;
+const UP_AXIS = new THREE.Vector3(0, 1, 0);
 
 interface VmVisual {
   nodeId: Id;
@@ -84,6 +93,12 @@ interface VmVisual {
   ghostMat: THREE.LineBasicMaterial;
   outlineGroup: THREE.Group;
   outlineMats: THREE.MeshBasicMaterial[];
+  followGlowGroup: THREE.Group;
+  followGlowMats: THREE.MeshBasicMaterial[];
+  followMarkerMesh: THREE.Mesh;
+  followMarkerMat: THREE.MeshBasicMaterial;
+  followMarkerTexture: DynamicCanvasTexture;
+  lastFollowMarkerKey: string;
   activityMesh: THREE.Mesh;
   activityMat: THREE.MeshBasicMaterial;
   activityTexture: DynamicCanvasTexture;
@@ -109,6 +124,12 @@ interface ServerVisual {
   writingTagMesh: THREE.Mesh;
   outlineGroup: THREE.Group;
   outlineMats: THREE.MeshBasicMaterial[];
+  followGlowGroup: THREE.Group;
+  followGlowMats: THREE.MeshBasicMaterial[];
+  followMarkerMesh: THREE.Mesh;
+  followMarkerMat: THREE.MeshBasicMaterial;
+  followMarkerTexture: DynamicCanvasTexture;
+  lastFollowMarkerKey: string;
   cordonTagMesh: THREE.Mesh;
   faultBadgeMesh: THREE.Mesh;
   statusTagMesh: THREE.Mesh;
@@ -135,9 +156,17 @@ interface CameraTween {
   toTarget: THREE.Vector3;
   elapsed: number;
   duration: number;
+  isFollowTween?: boolean;
 }
 
-export function createScene(container: HTMLElement): SceneController {
+export interface SceneOptions {
+  onUserCameraInteract?: () => void;
+}
+
+export function createScene(
+  container: HTMLElement,
+  options?: SceneOptions,
+): SceneController {
   const wrapper = document.createElement("div");
   wrapper.style.position = "relative";
   wrapper.style.width = "100%";
@@ -376,53 +405,57 @@ export function createScene(container: HTMLElement): SceneController {
   let podInstancedMesh = createPodInstancedMesh(podGeo, podMat, podCapacity);
   scene.add(podInstancedMesh);
 
-  // Pooled flight arc lines
-  const flightArcLines: {
-    line: THREE.Line;
-    geo: THREE.BufferGeometry;
-    mat: THREE.LineBasicMaterial;
-    positions: Float32Array;
-  }[] = [];
-  for (let i = 0; i < FLIGHT_ARC_POOL_SIZE; i++) {
-    const positions = new Float32Array(FLIGHT_ARC_POINTS * 3);
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    const mat = new THREE.LineBasicMaterial({
-      color: "#ffffff",
-      transparent: true,
-      opacity: 0.72,
-    });
-    const line = new THREE.Line(geo, mat);
-    line.visible = false;
-    line.frustumCulled = false;
-    scene.add(line);
-    flightArcLines.push({ line, geo, mat, positions });
-  }
-
-  // Pooled outline cages for "evacuating" pods
-  const evacOutlineBaseGeo = new THREE.BoxGeometry(
-    POD_SIZE * 1.26,
-    POD_SIZE * 1.26,
-    POD_SIZE * 1.26,
+  // Thick 3D tubular flight arc pool (instanced cylinders + nose spheres so arcs stay bold in room view)
+  const arcSegmentGeo = new THREE.CylinderGeometry(1, 1, 1, 8, 1);
+  const flightHeadGeo = new THREE.SphereGeometry(1, 8, 6);
+  const arcSegmentMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.92,
+  });
+  const flightArcSegmentMesh = new THREE.InstancedMesh(
+    arcSegmentGeo,
+    arcSegmentMat,
+    FLIGHT_ARC_POOL_SIZE * FLIGHT_ARC_SEGMENTS,
   );
-  const evacOutlineEdgesGeo = new THREE.EdgesGeometry(evacOutlineBaseGeo);
-  evacOutlineBaseGeo.dispose();
-  const evacOutlineLines: {
-    line: THREE.LineSegments;
-    mat: THREE.LineBasicMaterial;
-  }[] = [];
-  for (let i = 0; i < EVAC_OUTLINE_POOL_SIZE; i++) {
-    const mat = new THREE.LineBasicMaterial({
-      color: "#fef08a",
-      transparent: true,
-      opacity: 0.95,
-    });
-    const line = new THREE.LineSegments(evacOutlineEdgesGeo, mat);
-    line.visible = false;
-    line.frustumCulled = false;
-    scene.add(line);
-    evacOutlineLines.push({ line, mat });
+  flightArcSegmentMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  flightArcSegmentMesh.frustumCulled = false;
+  flightArcSegmentMesh.count = 0;
+  for (let i = 0; i < FLIGHT_ARC_POOL_SIZE * FLIGHT_ARC_SEGMENTS; i++) {
+    flightArcSegmentMesh.setColorAt(i, new THREE.Color("#ffffff"));
   }
+  scene.add(flightArcSegmentMesh);
+
+  const flightHeadMesh = new THREE.InstancedMesh(
+    flightHeadGeo,
+    arcSegmentMat,
+    FLIGHT_ARC_POOL_SIZE,
+  );
+  flightHeadMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  flightHeadMesh.frustumCulled = false;
+  flightHeadMesh.count = 0;
+  for (let i = 0; i < FLIGHT_ARC_POOL_SIZE; i++) {
+    flightHeadMesh.setColorAt(i, new THREE.Color("#ffffff"));
+  }
+  scene.add(flightHeadMesh);
+
+  // Thick 3D outline cages for "evacuating" pods (visible even on miniature VM cubes in room view)
+  const evacCageGeo = createWireframeBoxGeometry(POD_SIZE * 1.32, POD_SIZE * 0.14);
+  const evacCageMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+  });
+  const evacCageMesh = new THREE.InstancedMesh(
+    evacCageGeo,
+    evacCageMat,
+    EVAC_OUTLINE_POOL_SIZE,
+  );
+  evacCageMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  evacCageMesh.frustumCulled = false;
+  evacCageMesh.count = 0;
+  for (let i = 0; i < EVAC_OUTLINE_POOL_SIZE; i++) {
+    evacCageMesh.setColorAt(i, new THREE.Color(STATUS_COLORS.cordoned));
+  }
+  scene.add(evacCageMesh);
 
   // VM shelf & VM block layer (separate from physical rack/server group)
   const vmLayerGroup = new THREE.Group();
@@ -450,7 +483,8 @@ export function createScene(container: HTMLElement): SceneController {
   let autoFollow = false;
   let playbackSpeed = 1;
   let followedNodeId: Id | null = null;
-  let userOverrodeFollow = false;
+  let followOffMarkerNodeId: Id | null = null;
+  let lastFollowSignature = "";
   let cameraTween: CameraTween | null = null;
   let lastViewportAspect = initialWidth / initialHeight;
 
@@ -459,7 +493,10 @@ export function createScene(container: HTMLElement): SceneController {
   const handleControlsStart = () => {
     cameraTween = null;
     if (autoFollow) {
-      userOverrodeFollow = true;
+      autoFollow = false;
+      followedNodeId = null;
+      lastFollowSignature = "";
+      options?.onUserCameraInteract?.();
     }
   };
   controls.addEventListener("start", handleControlsStart);
@@ -663,6 +700,7 @@ export function createScene(container: HTMLElement): SceneController {
     for (const vv of vmVisuals.values()) {
       vv.plateTexture.texture.dispose();
       vv.activityTexture.texture.dispose();
+      vv.followMarkerTexture.texture.dispose();
     }
     for (const d of disposableVmObjects) {
       d.dispose();
@@ -678,6 +716,7 @@ export function createScene(container: HTMLElement): SceneController {
     clearVmLayer();
     for (const sv of serverVisuals.values()) {
       sv.plateTexture.texture.dispose();
+      sv.followMarkerTexture.texture.dispose();
     }
     for (const rv of rackVisuals.values()) {
       rv.headerTex?.dispose();
@@ -786,13 +825,28 @@ export function createScene(container: HTMLElement): SceneController {
 
   function buildTopology(snapshot: ClusterSnapshot): void {
     clearTopology();
+    const hasVms = snapshot.nodes.some((n) => Boolean(n.hostServerId));
     currentLayout = computeDatacenterLayout(
       snapshot.datacenter.racks,
       snapshot.datacenter.servers,
+      { hasVms },
     );
 
     // Position Pending area, supporting pedestal, and aisle strip
     pendingGroup.position.copy(currentLayout.pendingOrigin);
+    const padScaleX = currentLayout.pendingPadWidth / PENDING_PAD_WIDTH;
+    const padScaleZ = currentLayout.pendingPadDepth / PENDING_PAD_DEPTH;
+    pendingPadMesh.scale.set(padScaleX, 1, padScaleZ);
+    pendingRimMesh.scale.set(
+      (currentLayout.pendingPadWidth + 0.06) / (PENDING_PAD_WIDTH + 0.06),
+      1,
+      (currentLayout.pendingPadDepth + 0.06) / (PENDING_PAD_DEPTH + 0.06),
+    );
+    const signZ = -currentLayout.pendingPadDepth * 0.42;
+    pendingSignStand.position.z = signZ;
+    pendingSignMesh.position.z = signZ + 0.05;
+    pendingSignMesh.scale.x = Math.min(1, (currentLayout.pendingPadWidth + 0.14) / 1.56);
+
     const pedH = currentLayout.pendingOrigin.y;
     if (pedH > 0.05) {
       pendingPedestal.visible = true;
@@ -805,8 +859,12 @@ export function createScene(container: HTMLElement): SceneController {
       pendingBase.visible = false;
     }
     if (currentLayout.racks.length > 0) {
-      const firstX = currentLayout.racks[0]!.centerX - RACK_WIDTH * 0.5;
-      const lastX = currentLayout.pendingOrigin.x + PENDING_PAD_WIDTH * 0.5;
+      const firstHalfW = currentLayout.hasVms
+        ? Math.max(RACK_WIDTH, VM_SHELF_WIDTH) * 0.5
+        : RACK_WIDTH * 0.5;
+      const firstX = currentLayout.racks[0]!.centerX - firstHalfW;
+      const lastX =
+        currentLayout.pendingOrigin.x + currentLayout.pendingPadWidth * 0.5;
       const span = Math.max(4, lastX - firstX);
       aisleStrip.scale.x = span / 10;
       aisleStrip.position.x = (firstX + lastX) * 0.5;
@@ -878,7 +936,11 @@ export function createScene(container: HTMLElement): SceneController {
     }
   }
 
-  function startCameraTween(framing: CameraFraming, duration: number): void {
+  function startCameraTween(
+    framing: CameraFraming,
+    duration: number,
+    isFollowTween = false,
+  ): void {
     cameraTween = {
       fromPos: camera.position.clone(),
       fromTarget: controls.target.clone(),
@@ -886,10 +948,19 @@ export function createScene(container: HTMLElement): SceneController {
       toTarget: framing.target.clone(),
       elapsed: 0,
       duration: Math.max(0.05, duration),
+      isFollowTween,
     };
   }
 
   function applyServerStates(snapshot: ClusterSnapshot): void {
+    followOffMarkerNodeId = !autoFollow
+      ? pickAutoFollowNodeId(
+          snapshot.nodes,
+          anim.getRecentActiveNodes(),
+          followOffMarkerNodeId,
+        )
+      : null;
+
     const nodeById = new Map(snapshot.nodes.map((n) => [n.id, n]));
     const vmsByHost = new Map<Id, NodeState[]>();
     for (const node of snapshot.nodes) {
@@ -968,6 +1039,10 @@ export function createScene(container: HTMLElement): SceneController {
         } else {
           sv.outlineGroup.visible = false;
         }
+        sv.chassisMat.emissive.setHex(0x000000);
+        sv.chassisMat.emissiveIntensity = 0;
+        sv.followGlowGroup.visible = false;
+        sv.followMarkerMesh.visible = false;
         continue;
       }
 
@@ -1075,7 +1150,8 @@ export function createScene(container: HTMLElement): SceneController {
         sv.faultBadgeMesh.scale.set(faultScale, faultScale, 1);
       }
 
-      // Perimeter outline (Failed red > Cordon amber > Version/Ready green flash)
+      // Perimeter outline (Failed red > Cordon amber > Version/Ready green flash > Move highlight)
+      const moveHl = anim.getNodeMoveHighlight(serverId);
       if (isFailed) {
         sv.outlineGroup.visible = true;
         const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 8);
@@ -1111,8 +1187,58 @@ export function createScene(container: HTMLElement): SceneController {
           m.color.set(STATUS_COLORS.newVersion);
           m.needsUpdate = true;
         }
+      } else if (moveHl) {
+        sv.outlineGroup.visible = true;
+        const col = new THREE.Color(moveHl.colorHex).lerp(
+          new THREE.Color(moveHl.role === "destination" ? "#38bdf8" : STATUS_COLORS.working),
+          0.35,
+        );
+        for (const m of sv.outlineMats) {
+          m.map = null;
+          m.color.copy(col);
+          m.needsUpdate = true;
+        }
       } else {
         sv.outlineGroup.visible = false;
+      }
+
+      if (moveHl) {
+        sv.chassisMat.emissive.set(moveHl.colorHex);
+        sv.chassisMat.emissiveIntensity = 0.25 * moveHl.strength;
+      } else {
+        sv.chassisMat.emissive.setHex(0x000000);
+        sv.chassisMat.emissiveIntensity = 0;
+      }
+
+      // Zoomed-out marker when Follow is off: thick glowing frame + floating step label
+      const showFollowGlow = !autoFollow && isNodeUpdatingOrFaulted(node);
+      sv.followGlowGroup.visible = showFollowGlow;
+      if (showFollowGlow) {
+        const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 7.5);
+        const col = isFailed
+          ? new THREE.Color(STATUS_COLORS.failed).lerp(new THREE.Color("#fecaca"), pulse * 0.45)
+          : new THREE.Color("#38bdf8").lerp(new THREE.Color(STATUS_COLORS.working), pulse * 0.45);
+        for (const m of sv.followGlowMats) {
+          m.color.copy(col);
+        }
+      }
+
+      const showFollowTag = !autoFollow && followOffMarkerNodeId === serverId;
+      sv.followMarkerMesh.visible = showFollowTag;
+      if (showFollowTag) {
+        const stepLabel = formatFollowStepLabel(node);
+        const tone: "working" | "failed" | "info" = isFailed
+          ? "failed"
+          : node.lifecycle === "not-ready" || node.lifecycle === "starting"
+            ? "info"
+            : "working";
+        const key = `${stepLabel}|${tone}`;
+        if (sv.lastFollowMarkerKey !== key) {
+          sv.lastFollowMarkerKey = key;
+          drawFollowMarkerTag(sv.followMarkerTexture, stepLabel, tone);
+        }
+        const bob = Math.sin(anim.getRealTime() * 5.2) * 0.032;
+        sv.followMarkerMesh.position.y = sv.placement.chassisHeight * 0.5 + 0.30 + bob;
       }
 
       // Status micro-tag (POST blinking, REBOOTING, STARTING)
@@ -1200,7 +1326,9 @@ export function createScene(container: HTMLElement): SceneController {
       const vmAnim = anim.getVmVisualState(node);
       const vFlash = anim.getVersionFlashStrength(nodeId);
       const rFlash = anim.getReadyFlashStrength(nodeId);
-      const popScale = 1 + vFlash * 0.1;
+      const moveHl = anim.getNodeMoveHighlight(nodeId);
+      const popScale =
+        1 + vFlash * 0.1 + (moveHl ? moveHl.strength * 0.055 : 0);
 
       vv.bodyGroup.scale.setScalar(vmAnim.scale * popScale);
       vv.bodyMat.opacity = vmAnim.opacity;
@@ -1212,6 +1340,19 @@ export function createScene(container: HTMLElement): SceneController {
         vv.bodyMat.color.set("#121926");
       } else {
         vv.bodyMat.color.set("#1c2638");
+      }
+
+      if (moveHl) {
+        vv.bodyMat.emissive
+          .set(moveHl.colorHex)
+          .lerp(
+            new THREE.Color(moveHl.role === "destination" ? "#38bdf8" : STATUS_COLORS.working),
+            0.35,
+          );
+        vv.bodyMat.emissiveIntensity = 0.45 * moveHl.strength;
+      } else {
+        vv.bodyMat.emissive.setHex(0x000000);
+        vv.bodyMat.emissiveIntensity = 0;
       }
 
       vv.ghostLine.visible = vmAnim.ghostOpacity > 0.02;
@@ -1233,14 +1374,27 @@ export function createScene(container: HTMLElement): SceneController {
         }
       } else if (isActive) {
         vv.outlineGroup.visible = true;
-        const col =
+        const baseCol =
           node.lifecycle === "recreating"
             ? new THREE.Color("#38bdf8").lerp(new THREE.Color("#bae6fd"), vmAnim.pulse * 0.4)
             : node.lifecycle === "starting" || node.lifecycle === "not-ready"
               ? new THREE.Color("#60a5fa").lerp(new THREE.Color("#bfdbfe"), vmAnim.pulse * 0.35)
               : new THREE.Color(STATUS_COLORS.working).lerp(new THREE.Color("#fef08a"), vmAnim.pulse * 0.3);
+        if (moveHl) {
+          baseCol.lerp(new THREE.Color(moveHl.colorHex), 0.35 * moveHl.strength);
+        }
         for (const m of vv.outlineMats) {
-          m.color.copy(col);
+          m.color.copy(baseCol);
+        }
+      } else if (moveHl) {
+        vv.outlineGroup.visible = true;
+        const hlCol = new THREE.Color(
+          moveHl.role === "destination" ? "#38bdf8" : STATUS_COLORS.working,
+        )
+          .lerp(new THREE.Color(moveHl.colorHex), 0.45)
+          .lerp(new THREE.Color("#ffffff"), 0.2 * moveHl.strength);
+        for (const m of vv.outlineMats) {
+          m.color.copy(hlCol);
         }
       } else if (vFlash > 0 || rFlash > 0) {
         vv.outlineGroup.visible = true;
@@ -1251,14 +1405,46 @@ export function createScene(container: HTMLElement): SceneController {
         vv.outlineGroup.visible = false;
       }
 
+      // Zoomed-out follow-off beacon & floating step marker
+      const showFollowGlow = !autoFollow && isNodeUpdatingOrFaulted(node);
+      vv.followGlowGroup.visible = showFollowGlow;
+      if (showFollowGlow) {
+        const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 7.5);
+        const col = isFailed
+          ? new THREE.Color(STATUS_COLORS.failed).lerp(new THREE.Color("#fecaca"), pulse * 0.45)
+          : new THREE.Color("#38bdf8").lerp(new THREE.Color(STATUS_COLORS.working), pulse * 0.45);
+        for (const m of vv.followGlowMats) {
+          m.color.copy(col);
+        }
+      }
+
+      const showFollowTag = !autoFollow && followOffMarkerNodeId === nodeId;
+      vv.followMarkerMesh.visible = showFollowTag;
+      if (showFollowTag) {
+        const stepLabel = formatFollowStepLabel(node);
+        const tone: "working" | "failed" | "info" = isFailed
+          ? "failed"
+          : node.lifecycle === "starting" || node.lifecycle === "not-ready"
+            ? "info"
+            : "working";
+        const key = `${stepLabel}|${tone}`;
+        if (vv.lastFollowMarkerKey !== key) {
+          vv.lastFollowMarkerKey = key;
+          drawFollowMarkerTag(vv.followMarkerTexture, stepLabel, tone);
+        }
+        const bob = Math.sin(anim.getRealTime() * 5.2) * 0.025;
+        vv.followMarkerMesh.position.y = vv.placement.height * 0.5 + 0.24 + bob;
+      }
+
       const rawActivity = node.activity?.trim();
-      const activityText =
-        rawActivity ||
-        (isFailed
-          ? "failing"
-          : node.lifecycle !== "ready"
-            ? node.lifecycle
-            : "");
+      const activityText = showFollowTag
+        ? ""
+        : rawActivity ||
+          (isFailed
+            ? "failing"
+            : node.lifecycle !== "ready"
+              ? node.lifecycle
+              : "");
       if (activityText) {
         vv.activityMesh.visible = true;
         const tone: "working" | "failed" | "info" | "steady" = isFailed
@@ -1314,6 +1500,12 @@ export function createScene(container: HTMLElement): SceneController {
   const dummyObj = new THREE.Object3D();
   const tempColor = new THREE.Color();
   const tempArcVec = new THREE.Vector3();
+  const tempArcNextVec = new THREE.Vector3();
+  const tempArcDir = new THREE.Vector3();
+  const tempArcMid = new THREE.Vector3();
+  const tempArcQuat = new THREE.Quaternion();
+  const tempMatrix = new THREE.Matrix4();
+  const tempScaleVec = new THREE.Vector3();
 
   function renderPodsAndArcs(
     pods: readonly RenderedPodInstance[],
@@ -1350,47 +1542,93 @@ export function createScene(container: HTMLElement): SceneController {
       podInstancedMesh.instanceColor.needsUpdate = true;
     }
 
-    // Update pulsing outlines around "evacuating" pods
-    const evacCount = Math.min(evacOutlineLines.length, evacPods.length);
+    // Thick 3D pulsing outline cages around "evacuating" pods until removed
+    const evacCount = Math.min(EVAC_OUTLINE_POOL_SIZE, evacPods.length);
     const evacPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 8.5);
-    for (let i = 0; i < evacOutlineLines.length; i++) {
-      const slot = evacOutlineLines[i]!;
-      if (i >= evacCount) {
-        slot.line.visible = false;
-        continue;
-      }
+    evacCageMesh.count = evacCount;
+    for (let i = 0; i < evacCount; i++) {
       const pod = evacPods[i]!;
-      slot.line.visible = true;
-      slot.line.position.copy(pod.position);
-      slot.line.scale.setScalar(pod.scale);
-      slot.mat.color
+      dummyObj.position.copy(pod.position);
+      dummyObj.rotation.set(0, 0, 0);
+      dummyObj.scale.setScalar(pod.scale * (1.02 + evacPulse * 0.14));
+      dummyObj.updateMatrix();
+      evacCageMesh.setMatrixAt(i, dummyObj.matrix);
+      tempColor
         .set(STATUS_COLORS.cordoned)
-        .lerp(new THREE.Color("#ffffff"), evacPulse);
-      slot.mat.opacity = 0.72 + 0.28 * evacPulse;
+        .lerp(new THREE.Color("#ffffff"), 0.3 + 0.7 * evacPulse);
+      evacCageMesh.setColorAt(i, tempColor);
+    }
+    if (evacCount > 0) {
+      evacCageMesh.instanceMatrix.needsUpdate = true;
+      if (evacCageMesh.instanceColor) {
+        evacCageMesh.instanceColor.needsUpdate = true;
+      }
     }
 
-    // Update flight arc trail pool
-    const activeCount = Math.min(flightArcLines.length, flightArcs.length);
-    for (let i = 0; i < flightArcLines.length; i++) {
-      const slot = flightArcLines[i]!;
-      if (i >= activeCount) {
-        slot.line.visible = false;
-        continue;
-      }
+    // Thick 3D cylindrical flight arcs + bright head markers
+    const activeCount = Math.min(FLIGHT_ARC_POOL_SIZE, flightArcs.length);
+    let segIdx = 0;
+    let headIdx = 0;
+    for (let i = 0; i < activeCount; i++) {
       const arc = flightArcs[i]!;
-      slot.line.visible = true;
-      slot.mat.color.set(arc.colorHex);
-      slot.mat.opacity = arc.fadeOut ? (1 - arc.progress) * 0.6 : 0.72;
+      const fade = arc.fadeOut ? clamp(1 - arc.progress, 0.08, 1) : 1;
+      const baseRadius = FLIGHT_ARC_RADIUS * fade;
+      const arcEnd = Math.max(0.08, arc.progress);
 
-      for (let p = 0; p < FLIGHT_ARC_POINTS; p++) {
-        const s = (p / (FLIGHT_ARC_POINTS - 1)) * Math.max(0.05, arc.progress);
-        evaluateFlightArc(arc.from, arc.to, s, tempArcVec);
-        slot.positions[p * 3] = tempArcVec.x;
-        slot.positions[p * 3 + 1] = tempArcVec.y;
-        slot.positions[p * 3 + 2] = tempArcVec.z;
+      for (let sIdx = 0; sIdx < FLIGHT_ARC_SEGMENTS; sIdx++) {
+        const t0 = (sIdx / FLIGHT_ARC_SEGMENTS) * arcEnd;
+        const t1 = ((sIdx + 1) / FLIGHT_ARC_SEGMENTS) * arcEnd;
+        evaluateFlightArc(arc.from, arc.to, t0, tempArcVec);
+        evaluateFlightArc(arc.from, arc.to, t1, tempArcNextVec);
+        tempArcDir.subVectors(tempArcNextVec, tempArcVec);
+        const segLen = tempArcDir.length();
+        if (segLen < 1e-4) continue;
+
+        tempArcMid.addVectors(tempArcVec, tempArcNextVec).multiplyScalar(0.5);
+        tempArcDir.divideScalar(segLen);
+        tempArcQuat.setFromUnitVectors(UP_AXIS, tempArcDir);
+        const taper = 0.65 + 0.45 * ((sIdx + 1) / FLIGHT_ARC_SEGMENTS);
+        const r = baseRadius * taper;
+        tempScaleVec.set(r, segLen + r * 0.55, r);
+        tempMatrix.compose(tempArcMid, tempArcQuat, tempScaleVec);
+        flightArcSegmentMesh.setMatrixAt(segIdx, tempMatrix);
+
+        tempColor.set(arc.colorHex);
+        if (arc.fadeOut) {
+          tempColor.lerp(new THREE.Color("#1e293b"), 1 - fade);
+        } else {
+          tempColor.lerp(new THREE.Color("#ffffff"), 0.16 * taper);
+        }
+        flightArcSegmentMesh.setColorAt(segIdx, tempColor);
+        segIdx++;
       }
-      const attr = slot.geo.getAttribute("position") as THREE.BufferAttribute;
-      attr.needsUpdate = true;
+
+      if (!arc.fadeOut) {
+        evaluateFlightArc(arc.from, arc.to, arcEnd, tempArcNextVec);
+        dummyObj.position.copy(tempArcNextVec);
+        dummyObj.rotation.set(0, 0, 0);
+        dummyObj.scale.setScalar(baseRadius * 1.45);
+        dummyObj.updateMatrix();
+        flightHeadMesh.setMatrixAt(headIdx, dummyObj.matrix);
+        tempColor.set(arc.colorHex).lerp(new THREE.Color("#ffffff"), 0.35);
+        flightHeadMesh.setColorAt(headIdx, tempColor);
+        headIdx++;
+      }
+    }
+
+    flightArcSegmentMesh.count = segIdx;
+    if (segIdx > 0) {
+      flightArcSegmentMesh.instanceMatrix.needsUpdate = true;
+      if (flightArcSegmentMesh.instanceColor) {
+        flightArcSegmentMesh.instanceColor.needsUpdate = true;
+      }
+    }
+    flightHeadMesh.count = headIdx;
+    if (headIdx > 0) {
+      flightHeadMesh.instanceMatrix.needsUpdate = true;
+      if (flightHeadMesh.instanceColor) {
+        flightHeadMesh.instanceColor.needsUpdate = true;
+      }
     }
   }
 
@@ -1403,19 +1641,35 @@ export function createScene(container: HTMLElement): SceneController {
       followedNodeId,
     );
 
-    if (candidate !== followedNodeId) {
+    const activeMoves = candidate ? anim.getActiveMovesForNode(candidate) : [];
+    const groupCarries = candidate
+      ? doesNodeGroupCarryInstances(candidate, currentSnapshot, activeMoves)
+      : false;
+    const nextSignature = buildFollowSignature(
+      candidate,
+      currentSnapshot,
+      currentVmLayout,
+      activeMoves,
+      groupCarries,
+    );
+
+    if (nextSignature !== lastFollowSignature) {
       followedNodeId = candidate;
-      userOverrodeFollow = false;
+      lastFollowSignature = nextSignature;
+
       if (candidate) {
-        const framing = computeNodeFollowFraming(
+        const framing = computeAutoFollowFraming(
           candidate,
+          currentSnapshot,
           currentLayout,
           lastViewportAspect,
           currentVmLayout ?? undefined,
+          activeMoves,
+          groupCarries,
         );
         if (framing) {
           const durations = computeVisualDurations(playbackSpeed);
-          startCameraTween(framing, durations.cameraFollowSeconds);
+          startCameraTween(framing, durations.cameraFollowSeconds, true);
         }
       } else if (currentSnapshot.finished || currentSnapshot.simSeconds <= 1) {
         const framing = computePresetCameraFraming(
@@ -1424,8 +1678,9 @@ export function createScene(container: HTMLElement): SceneController {
           currentSnapshot.nodes,
           lastViewportAspect,
           currentVmLayout ?? undefined,
+          { hasOperationLog: Boolean(currentSnapshot.operationLog) },
         );
-        startCameraTween(framing, 0.85);
+        startCameraTween(framing, 0.85, true);
       }
     }
   }
@@ -1524,6 +1779,7 @@ export function createScene(container: HTMLElement): SceneController {
             snapshot.nodes,
             lastViewportAspect,
             currentVmLayout ?? undefined,
+            { hasOperationLog: Boolean(snapshot.operationLog) },
           );
           camera.position.copy(framing.position);
           controls.target.copy(framing.target);
@@ -1546,7 +1802,9 @@ export function createScene(container: HTMLElement): SceneController {
     setCameraPreset(preset: CameraPreset): void {
       if (disposed) return;
       activePreset = preset;
-      userOverrodeFollow = true;
+      autoFollow = false;
+      followedNodeId = null;
+      lastFollowSignature = "";
       if (!currentLayout || !currentSnapshot) return;
       const framing = computePresetCameraFraming(
         preset,
@@ -1554,36 +1812,59 @@ export function createScene(container: HTMLElement): SceneController {
         currentSnapshot.nodes,
         lastViewportAspect,
         currentVmLayout ?? undefined,
+        { hasOperationLog: Boolean(currentSnapshot.operationLog) },
       );
       const durations = computeVisualDurations(playbackSpeed);
-      startCameraTween(framing, durations.cameraPresetSeconds);
+      startCameraTween(framing, durations.cameraPresetSeconds, false);
     },
 
     setAutoFollow(on: boolean): void {
       if (disposed) return;
       autoFollow = on;
-      userOverrodeFollow = false;
-      if (on && currentSnapshot && currentLayout) {
-        const candidate = pickAutoFollowNodeId(
-          currentSnapshot.nodes,
-          anim.getRecentActiveNodes(),
-          null,
-        );
-        followedNodeId = candidate;
-        if (candidate) {
-          const framing = computeNodeFollowFraming(
-            candidate,
-            currentLayout,
-            lastViewportAspect,
-            currentVmLayout ?? undefined,
+      lastFollowSignature = "";
+      if (on) {
+        followOffMarkerNodeId = null;
+        if (currentSnapshot && currentLayout) {
+          const candidate = pickAutoFollowNodeId(
+            currentSnapshot.nodes,
+            anim.getRecentActiveNodes(),
+            null,
           );
-          if (framing) {
-            const durations = computeVisualDurations(playbackSpeed);
-            startCameraTween(framing, durations.cameraFollowSeconds);
+          followedNodeId = candidate;
+          if (candidate) {
+            const activeMoves = anim.getActiveMovesForNode(candidate);
+            const groupCarries = doesNodeGroupCarryInstances(
+              candidate,
+              currentSnapshot,
+              activeMoves,
+            );
+            lastFollowSignature = buildFollowSignature(
+              candidate,
+              currentSnapshot,
+              currentVmLayout,
+              activeMoves,
+              groupCarries,
+            );
+            const framing = computeAutoFollowFraming(
+              candidate,
+              currentSnapshot,
+              currentLayout,
+              lastViewportAspect,
+              currentVmLayout ?? undefined,
+              activeMoves,
+              groupCarries,
+            );
+            if (framing) {
+              const durations = computeVisualDurations(playbackSpeed);
+              startCameraTween(framing, durations.cameraFollowSeconds, true);
+            }
           }
         }
-      } else if (!on) {
+      } else {
         followedNodeId = null;
+        if (cameraTween?.isFollowTween) {
+          cameraTween = null;
+        }
       }
     },
 
@@ -1641,15 +1922,15 @@ export function createScene(container: HTMLElement): SceneController {
       podMat.dispose();
       podInstancedMesh.dispose();
 
-      evacOutlineEdgesGeo.dispose();
-      for (const slot of evacOutlineLines) {
-        slot.mat.dispose();
-      }
+      evacCageGeo.dispose();
+      evacCageMat.dispose();
+      evacCageMesh.dispose();
 
-      for (const slot of flightArcLines) {
-        slot.geo.dispose();
-        slot.mat.dispose();
-      }
+      arcSegmentGeo.dispose();
+      flightHeadGeo.dispose();
+      arcSegmentMat.dispose();
+      flightArcSegmentMesh.dispose();
+      flightHeadMesh.dispose();
 
       renderer.dispose();
       wrapper.remove();
@@ -1710,7 +1991,7 @@ function createRackVisual(
   const group = new THREE.Group();
   group.position.set(rp.centerX, 0, 0);
 
-  const innerHeight = Math.max(4, rp.rack.heightU || 42) * U_HEIGHT;
+  const innerHeight = Math.max(4, rp.displayHeightU) * rp.uHeight;
   const frameMat = new THREE.MeshStandardMaterial({
     color: "#1b2434",
     roughness: 0.58,
@@ -1840,9 +2121,9 @@ function createRackVisual(
   group.add(headerPlate);
   disposables.push(headerPlateGeo, headerPlateMat);
 
-  // Also mount a sleek rack-zone label right above the highest occupied server so
-  // occupied-U presets clearly identify Rack A / Rack B / Rack C (plus zone).
-  if (rp.occupiedMaxY < PLINTH_HEIGHT + innerHeight - 0.35) {
+  // Also mount a sleek rack-zone label right above the highest occupied server on full-height bare-metal racks
+  // so occupied-U presets clearly identify Rack A / Rack B / Rack C (plus zone).
+  if (!rp.hasVms && rp.occupiedMaxY < PLINTH_HEIGHT + innerHeight - 0.35) {
     const zoneLabelGeo = new THREE.PlaneGeometry(RACK_INNER_WIDTH * 0.72, 0.24);
     const zoneLabel = new THREE.Mesh(zoneLabelGeo, headerPlateMat);
     zoneLabel.position.set(
@@ -1962,6 +2243,49 @@ function createVmVisual(
   }
   disposables.push(hBarGeo, vBarGeo);
 
+  // Zoomed-out Follow:Off outer glowing beacon perimeter
+  const followGlowGroup = new THREE.Group();
+  followGlowGroup.position.z = vp.depth * 0.5 + 0.016;
+  followGlowGroup.visible = false;
+  bodyGroup.add(followGlowGroup);
+
+  const glowW = vp.width + 0.088;
+  const glowH = vp.height + 0.088;
+  const glowT = 0.042;
+  const gHBarGeo = new THREE.PlaneGeometry(glowW, glowT);
+  const gVBarGeo = new THREE.PlaneGeometry(glowT, glowH);
+  const followGlowMats: THREE.MeshBasicMaterial[] = [];
+  for (const [x, y, geo] of [
+    [0, glowH * 0.5, gHBarGeo],
+    [0, -glowH * 0.5, gHBarGeo],
+    [-glowW * 0.5, 0, gVBarGeo],
+    [glowW * 0.5, 0, gVBarGeo],
+  ] as const) {
+    const mat = new THREE.MeshBasicMaterial({ color: "#38bdf8" });
+    const bar = new THREE.Mesh(geo, mat);
+    bar.position.set(x, y, 0);
+    followGlowGroup.add(bar);
+    followGlowMats.push(mat);
+    disposables.push(mat);
+  }
+  disposables.push(gHBarGeo, gVBarGeo);
+
+  // Zoomed-out Follow:Off floating step label
+  const followMarkerTexture = createFollowMarkerTexture(anisotropy);
+  const markerW = Math.max(vp.width * 1.24, 1.42);
+  const markerH = markerW * (128 / 600);
+  const followMarkerGeo = new THREE.PlaneGeometry(markerW, markerH);
+  const followMarkerMat = new THREE.MeshBasicMaterial({
+    map: followMarkerTexture.texture,
+    transparent: true,
+  });
+  const followMarkerMesh = new THREE.Mesh(followMarkerGeo, followMarkerMat);
+  followMarkerMesh.position.set(0, vp.height * 0.5 + 0.24, vp.depth * 0.5 + 0.16);
+  followMarkerMesh.renderOrder = 25;
+  followMarkerMesh.visible = false;
+  group.add(followMarkerMesh);
+  disposables.push(followMarkerGeo, followMarkerMat);
+
   // Small activity label tag from NodeState.activity
   const activityTexture = createVmActivityTexture(anisotropy);
   const actW = Math.max(vp.width * 1.06, 0.72);
@@ -2004,6 +2328,12 @@ function createVmVisual(
     ghostMat,
     outlineGroup,
     outlineMats,
+    followGlowGroup,
+    followGlowMats,
+    followMarkerMesh,
+    followMarkerMat,
+    followMarkerTexture,
+    lastFollowMarkerKey: "",
     activityMesh,
     activityMat,
     activityTexture,
@@ -2189,6 +2519,47 @@ function createServerVisual(
   }
   disposables.push(hBarGeo, vBarGeo);
 
+  // Zoomed-out Follow:Off outer glowing beacon perimeter on bare-metal server
+  const followGlowGroup = new THREE.Group();
+  followGlowGroup.position.z = sp.frontZ + 0.036;
+  followGlowGroup.visible = false;
+  group.add(followGlowGroup);
+
+  const glowW = RACK_WIDTH + 0.08;
+  const glowH = sp.chassisHeight + 0.11;
+  const glowT = 0.052;
+  const gHBarGeo = new THREE.PlaneGeometry(glowW, glowT);
+  const gVBarGeo = new THREE.PlaneGeometry(glowT, glowH);
+  const followGlowMats: THREE.MeshBasicMaterial[] = [];
+  for (const [x, y, geo] of [
+    [0, glowH * 0.5, gHBarGeo],
+    [0, -glowH * 0.5, gHBarGeo],
+    [-glowW * 0.5, 0, gVBarGeo],
+    [glowW * 0.5, 0, gVBarGeo],
+  ] as const) {
+    const mat = new THREE.MeshBasicMaterial({ color: "#38bdf8" });
+    const bar = new THREE.Mesh(geo, mat);
+    bar.position.set(x, y, 0);
+    followGlowGroup.add(bar);
+    followGlowMats.push(mat);
+    disposables.push(mat);
+  }
+  disposables.push(gHBarGeo, gVBarGeo);
+
+  // Zoomed-out Follow:Off floating step label on bare-metal server
+  const followMarkerTexture = createFollowMarkerTexture(shared.anisotropy);
+  const followMarkerGeo = new THREE.PlaneGeometry(1.76, 1.76 * (128 / 600));
+  const followMarkerMat = new THREE.MeshBasicMaterial({
+    map: followMarkerTexture.texture,
+    transparent: true,
+  });
+  const followMarkerMesh = new THREE.Mesh(followMarkerGeo, followMarkerMat);
+  followMarkerMesh.position.set(0, sp.chassisHeight * 0.5 + 0.30, sp.frontZ + 0.14);
+  followMarkerMesh.renderOrder = 25;
+  followMarkerMesh.visible = false;
+  group.add(followMarkerMesh);
+  disposables.push(followMarkerGeo, followMarkerMat);
+
   // "SchedulingDisabled" tag (floating above left drive-bay zone)
   const cordonTagGeo = new THREE.PlaneGeometry(0.74, 0.135);
   const cordonTagMat = new THREE.MeshBasicMaterial({
@@ -2288,6 +2659,12 @@ function createServerVisual(
     writingTagMesh,
     outlineGroup,
     outlineMats,
+    followGlowGroup,
+    followGlowMats,
+    followMarkerMesh,
+    followMarkerMat,
+    followMarkerTexture,
+    lastFollowMarkerKey: "",
     cordonTagMesh,
     faultBadgeMesh,
     statusTagMesh,
@@ -2296,4 +2673,137 @@ function createServerVisual(
     shelfEdgeMat,
     hitMesh,
   };
+}
+
+function doesNodeGroupCarryInstances(
+  nodeId: Id,
+  snapshot: ClusterSnapshot,
+  activeMoves: readonly ActiveMoveEndpoint[],
+): boolean {
+  if (activeMoves.length > 0) return true;
+  const node = snapshot.nodes.find((n) => n.id === nodeId);
+  if (!node?.hostServerId) return false;
+  const rollingGroup = snapshot.groups.find(
+    (g) =>
+      (g.phase === "rolling" || g.phase === "canaries" || g.updatingCount > 0) &&
+      g.nodeIds.includes(nodeId),
+  );
+  if (!rollingGroup) {
+    return snapshot.pods.some((p) => p.nodeId === nodeId);
+  }
+  const groupSet = new Set(rollingGroup.nodeIds);
+  return snapshot.pods.some((p) => p.nodeId !== null && groupSet.has(p.nodeId));
+}
+
+function buildFollowSignature(
+  candidate: Id | null,
+  snapshot: ClusterSnapshot,
+  vmLayout: VmLayoutData | null,
+  activeMoves: readonly ActiveMoveEndpoint[],
+  groupCarries: boolean,
+): string {
+  if (!candidate) {
+    return snapshot.finished || snapshot.simSeconds <= 1 ? "IDLE_FINISH" : "IDLE";
+  }
+  if (!groupCarries || activeMoves.length === 0 || !vmLayout) {
+    return `N:${candidate}`;
+  }
+  const hosts = new Set<Id>();
+  const srcVm = vmLayout.vmById.get(candidate);
+  if (srcVm) hosts.add(srcVm.hostServerId);
+  let hasPending = false;
+  for (const m of activeMoves) {
+    const fVm = vmLayout.vmById.get(m.fromNodeId);
+    if (fVm) hosts.add(fVm.hostServerId);
+    if (m.toPending || !m.toNodeId) {
+      hasPending = true;
+    } else {
+      const tVm = vmLayout.vmById.get(m.toNodeId);
+      if (tVm) hosts.add(tVm.hostServerId);
+    }
+  }
+  return `M:${candidate}|${[...hosts].sort().join(",")}|${hasPending ? "P" : "0"}`;
+}
+
+function formatFollowStepLabel(node: NodeState): string {
+  if (isNodeFailedState(node)) {
+    return `${node.name} · FAILED`;
+  }
+  const act = node.activity?.trim();
+  if (act) {
+    return `${node.name} · ${act}`;
+  }
+  const stepByLifecycle: Record<string, string> = {
+    cordoned: "Cordoned",
+    draining: "Draining",
+    stopping: "Stopping",
+    recreating: "Recreating",
+    starting: "Starting",
+    updating: "Updating OS",
+    rebooting: "Rebooting",
+    post: "POST",
+    "not-ready": "NotReady",
+    failed: "FAILED",
+    ready: "Ready",
+  };
+  const step = stepByLifecycle[node.lifecycle] ?? node.lifecycle;
+  return `${node.name} · ${step}`;
+}
+
+/**
+ * Build a 12-edge 3D wireframe box geometry so wireframe outlines stay crisp and
+ * thick even in WebGL where LineSegments ignores linewidth.
+ */
+function createWireframeBoxGeometry(
+  size: number,
+  barThickness: number,
+): THREE.BufferGeometry {
+  const half = size * 0.5;
+  const full = size + barThickness;
+  const corners = [-half, half] as const;
+
+  const boxSpecs: [number, number, number, number, number, number][] = [];
+  for (const y of corners) {
+    for (const z of corners) {
+      boxSpecs.push([0, y, z, full, barThickness, barThickness]);
+    }
+  }
+  for (const x of corners) {
+    for (const z of corners) {
+      boxSpecs.push([x, 0, z, barThickness, full, barThickness]);
+    }
+  }
+  for (const x of corners) {
+    for (const y of corners) {
+      boxSpecs.push([x, y, 0, barThickness, barThickness, full]);
+    }
+  }
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const indices: number[] = [];
+  let vertexOffset = 0;
+
+  for (const [cx, cy, cz, sx, sy, sz] of boxSpecs) {
+    const part = new THREE.BoxGeometry(sx, sy, sz);
+    part.translate(cx, cy, cz);
+    const posAttr = part.getAttribute("position") as THREE.BufferAttribute;
+    const normAttr = part.getAttribute("normal") as THREE.BufferAttribute;
+    const idxAttr = part.getIndex()!;
+    for (let i = 0; i < posAttr.count; i++) {
+      positions.push(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i));
+      normals.push(normAttr.getX(i), normAttr.getY(i), normAttr.getZ(i));
+    }
+    for (let i = 0; i < idxAttr.count; i++) {
+      indices.push(vertexOffset + idxAttr.getX(i));
+    }
+    vertexOffset += posAttr.count;
+    part.dispose();
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  merged.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  merged.setIndex(indices);
+  return merged;
 }

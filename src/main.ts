@@ -14,6 +14,12 @@ import type {
 import { LESSONS, createSimulation } from "./lessons";
 import { createScene } from "./scene";
 import { createUI } from "./ui";
+import {
+  resolveFollowForRun,
+  toggleFollowState,
+  turnFollowOffOnManualCamera,
+  type FollowState,
+} from "./ui/viewModel";
 
 const DEFAULT_SEED = 20261207;
 const DEFAULT_SPEED = 60;
@@ -48,6 +54,7 @@ let latestSnapshot: ClusterSnapshot | null = null;
 let scene: SceneController | null = null;
 let debriefShown = false;
 let lastFrameMs = performance.now();
+let followState: FollowState = { autoFollow: true, hasUserPreference: false };
 
 const playback: PlaybackState = {
   playing: false,
@@ -55,6 +62,17 @@ const playback: PlaybackState = {
   captionsOn: true,
   autoFollow: true,
 };
+
+function handleManualCameraInteract(): void {
+  const res = turnFollowOffOnManualCamera(followState);
+  followState = res.next;
+  if (!res.becameOff) return;
+  playback.autoFollow = false;
+  if (latestSnapshot) {
+    ui.update(latestSnapshot, { ...playback });
+  }
+  ui.showFollowNotice("Follow off — press A to follow again");
+}
 
 function dispatchEvents(events: SimEvent[]): void {
   if (events.length === 0) return;
@@ -86,16 +104,19 @@ function startOrResetRun(
   activeScenarioId = scenarioId;
   debriefShown = false;
   playback.playing = true;
+  playback.autoFollow = resolveFollowForRun(followState, mode);
+  followState = { ...followState, autoFollow: playback.autoFollow };
 
   if (fromTitle) {
     activeCameraPreset = "room";
     playback.speed = DEFAULT_SPEED;
     playback.captionsOn = true;
-    playback.autoFollow = mode === "walkthrough";
 
     sceneContainer.style.visibility = "visible";
     scene?.dispose();
-    scene = createScene(sceneContainer);
+    scene = createScene(sceneContainer, {
+      onUserCameraInteract: handleManualCameraInteract,
+    });
   }
 
   sim = createSimulation(lesson.id, scenarioId, mode, DEFAULT_SEED);
@@ -183,11 +204,24 @@ const callbacks: UICallbacks = {
   onCameraPreset(preset: CameraPreset): void {
     activeCameraPreset = preset;
     scene?.setCameraPreset(preset);
+    const res = turnFollowOffOnManualCamera(followState);
+    followState = res.next;
+    if (res.becameOff) {
+      playback.autoFollow = false;
+      if (latestSnapshot) {
+        ui.update(latestSnapshot, { ...playback });
+      }
+      ui.showFollowNotice("Follow off — press A to follow again");
+    }
   },
 
   onToggleAutoFollow(): void {
-    playback.autoFollow = !playback.autoFollow;
+    followState = toggleFollowState(followState);
+    playback.autoFollow = followState.autoFollow;
     scene?.setAutoFollow(playback.autoFollow);
+    if (playback.autoFollow) {
+      ui.clearFollowNotice();
+    }
     if (latestSnapshot) {
       ui.update(latestSnapshot, { ...playback });
     }
