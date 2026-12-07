@@ -23,14 +23,17 @@ export interface RackLayout {
   label: string; // e.g. "Rack A"
   floorIndex: number; // left-to-right order on the data-hall floor, 0-based
   heightU: number; // 42 for a standard rack
+  zone?: string; // availability zone this rack represents, e.g. "z1"
 }
 
 export interface ServerLayout {
-  id: Id; // same id as the node that runs on this server
+  id: Id; // bare metal: same id as the node on this server; hypervisor host: the host's id
   rackId: Id;
   slotU: number; // lowest U the server occupies, 1-based from the bottom
   formFactor: FormFactor;
   model: string; // display text, e.g. "1U Gen11-class"; never a vendor logo
+  name?: string; // name plate for hypervisor hosts, e.g. "esxi-a1" (bare metal shows the node name)
+  zone?: string; // availability zone, e.g. "z1"
 }
 
 /** Power/firmware state of the physical server. */
@@ -51,7 +54,11 @@ export type NodeLifecycle =
   | "rebooting" // OS restarting
   | "post" // bare-metal firmware POST after the reboot
   | "not-ready" // back up but not yet Ready (e.g. kubelet starting)
-  | "failed"; // did not come back; needs an admin
+  | "failed" // did not come back; needs an admin
+  // VM-based platforms (BOSH): after "draining" a VM goes stopping -> recreating -> starting
+  | "stopping" // jobs stopping (monit stop, post-stop)
+  | "recreating" // VM being deleted and created again (e.g. new stemcell)
+  | "starting"; // jobs starting and being watched until healthy
 
 export interface NodeState {
   id: Id;
@@ -67,15 +74,26 @@ export interface NodeState {
   healthLed: HealthLed;
   capacityCpu: number;
   allocatedCpu: number;
+  /** Set when this node is a VM: the physical server (hypervisor host) it runs on. */
+  hostServerId?: Id;
+  zone?: string; // availability zone
+  /** The current step in the platform's own words, e.g. "executing drain", "starting jobs". */
+  activity?: string;
 }
 
-export type PodPhase = "running" | "terminating" | "pending" | "starting";
+/**
+ * "evacuating": an old copy that keeps serving while its replacement starts elsewhere
+ * (Diego evacuation). Platforms without that concept never use it.
+ */
+export type PodPhase = "running" | "terminating" | "pending" | "starting" | "evacuating";
 
 export interface PodState {
   id: Id;
   workloadId: Id;
   nodeId: Id | null; // null while pending
   phase: PodPhase;
+  /** Why a pending instance can't run, e.g. "insufficient resources: memory". */
+  reason?: string;
 }
 
 /** Kubernetes PodDisruptionBudget-style rule; other platforms map onto it. */
@@ -117,6 +135,11 @@ export interface UpdateGroupState {
   updatedCount: number;
   updatingCount: number;
   degradedCount: number;
+  order?: number; // position in the update sequence (BOSH instance groups)
+  canaries?: number;
+  serial?: boolean;
+  phase?: "waiting" | "canaries" | "rolling" | "done" | "failed";
+  currentZone?: string; // the AZ being updated now
 }
 
 export type Severity = "info" | "warning" | "critical";
@@ -178,6 +201,14 @@ export interface ClusterSnapshot {
   alerts: AlertState[]; // currently firing
   caption: Caption;
   pendingDecision?: Decision; // set when the simulation waits for the player
+  /** Task-log style lines (e.g. the Apply Changes log), oldest first, capped at ~200. */
+  operationLog?: LogLine[];
+}
+
+export interface LogLine {
+  at: number; // simSeconds
+  text: string; // real wording where the facts file gives it
+  level?: "info" | "warning" | "error";
 }
 
 // ---------------------------------------------------------------------------
@@ -192,6 +223,7 @@ export type SimEvent =
   | { type: "pod-evicted"; at: number; podId: Id; fromNodeId: Id }
   | { type: "pod-scheduled"; at: number; podId: Id; toNodeId: Id }
   | { type: "pod-pending"; at: number; podId: Id }
+  | { type: "pod-evacuating"; at: number; podId: Id; nodeId: Id }
   | { type: "drain-blocked"; at: number; nodeId: Id; workloadId: Id; reason: string }
   | { type: "alert-fired"; at: number; alert: AlertState }
   | { type: "alert-resolved"; at: number; alertId: Id }
@@ -235,6 +267,9 @@ export interface PlatformVocabulary {
   component: string; // "ClusterOperator"
   drain: string; // "Drain"
   disruptionRule: string; // "PodDisruptionBudget"
+  host?: string; // "vSphere host" (platforms whose nodes are VMs)
+  workloadInstance?: string; // "Pod" / "App instance"
+  operation?: string; // "Upgrade" / "Apply Changes"
 }
 
 export interface PlatformModule {
@@ -251,6 +286,10 @@ export interface ScenarioDefinition {
   summary: string;
 }
 
+/**
+ * A machine the platform manages: a bare-metal server, or (with hostServerId) a VM.
+ * For a VM, rackId/slotU/formFactor/model must mirror its host and are not drawn as a server.
+ */
 export interface MachineSpec {
   id: Id;
   name: string;
@@ -261,6 +300,19 @@ export interface MachineSpec {
   formFactor: FormFactor;
   model: string;
   capacityCpu: number;
+  hostServerId?: Id; // the HostSpec this VM runs on
+  zone?: string;
+}
+
+/** A physical hypervisor host (e.g. a vSphere host on a Gen11-class server). */
+export interface HostSpec {
+  id: Id;
+  name: string; // e.g. "esxi-a1"
+  rackId: Id;
+  slotU: number;
+  formFactor: FormFactor;
+  model: string;
+  zone?: string;
 }
 
 export interface WorkloadSpec {
@@ -279,6 +331,8 @@ export interface ClusterSpec {
   toVersion: string;
   channel?: string;
   racks: RackLayout[];
+  /** When set, datacenter.servers are these hosts and machines with hostServerId are VMs. */
+  hosts?: HostSpec[];
   machines: MachineSpec[];
   groups: { id: Id; name: string; maxUnavailable: number; paused?: boolean }[];
   workloads: WorkloadSpec[];

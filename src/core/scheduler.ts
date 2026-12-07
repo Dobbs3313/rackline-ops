@@ -378,7 +378,8 @@ export function scaleWorkload(
       pending: 0,
       starting: 1,
       terminating: 2,
-      running: 3,
+      evacuating: 3,
+      running: 4,
     };
     const sorted = [...existing].sort((a, b) => phasePriority[a.phase] - phasePriority[b.phase]);
     const removeIds = new Set<Id>();

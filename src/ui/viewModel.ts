@@ -386,6 +386,12 @@ function describeNodeLifecycle(lifecycle: NodeLifecycle, isTargetVersion: boolea
       return "Not Ready";
     case "failed":
       return "Failed";
+    case "stopping":
+      return "Stopping jobs";
+    case "recreating":
+      return "Recreating VM";
+    case "starting":
+      return "Starting jobs";
   }
 }
 

@@ -84,6 +84,8 @@ function formatSimEventSummary(event: SimEvent): string {
       return `Scheduled ${event.podId} on ${event.toNodeId}`;
     case "pod-pending":
       return `Workload unit ${event.podId} pending`;
+    case "pod-evacuating":
+      return `Evacuating ${event.podId} from ${event.nodeId}`;
     case "drain-blocked":
       return `Blocked on ${event.nodeId} (${event.workloadId}): ${event.reason}`;
     case "alert-fired":
