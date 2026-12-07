@@ -129,6 +129,7 @@ export function createRackHeaderTexture(
   label: string,
   accentHex: string,
   anisotropy: number,
+  zone?: string,
 ): THREE.CanvasTexture {
   const canvas = makeCanvas(512, 112);
   const ctx = canvas.getContext("2d")!;
@@ -145,9 +146,32 @@ export function createRackHeaderTexture(
 
   ctx.fillStyle = "#f8fafc";
   ctx.font = "800 60px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
-  ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(label.toUpperCase(), 256, 64, 470);
+
+  if (zone && zone.trim()) {
+    ctx.textAlign = "left";
+    ctx.fillText(label.toUpperCase(), 24, 64, 310);
+
+    // High-contrast availability zone pill on the right (keeps exact zone casing like "z1")
+    const pillX = 352;
+    const pillY = 22;
+    const pillW = 140;
+    const pillH = 74;
+    ctx.fillStyle = "#16263b";
+    roundRect(ctx, pillX, pillY, pillW, pillH, 14);
+    ctx.fill();
+    ctx.strokeStyle = accentHex;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    ctx.fillStyle = "#e0f2fe";
+    ctx.font = "800 50px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(zone.trim(), pillX + pillW * 0.5, pillY + pillH * 0.5 + 2, pillW - 20);
+  } else {
+    ctx.textAlign = "center";
+    ctx.fillText(label.toUpperCase(), 256, 64, 470);
+  }
 
   return finalizeTexture(canvas, anisotropy);
 }
@@ -454,6 +478,197 @@ export function createStatusTagTexture(
   return finalizeTexture(canvas, anisotropy);
 }
 
+export function drawHostPlate(
+  target: DynamicCanvasTexture,
+  name: string,
+  zone?: string,
+  vmCount = 0,
+  isFaulted = false,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+  const is1U = h <= 160;
+
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.fillStyle = isFaulted ? "#290b0f" : "#0e1624";
+  roundRect(ctx, 2, 2, w - 4, h - 4, is1U ? 14 : 18);
+  ctx.fill();
+
+  ctx.strokeStyle = isFaulted ? STATUS_COLORS.failed : "#38bdf8";
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  const splitX = is1U ? Math.round(w * 0.48) : Math.round(w * 0.50);
+  const nameFontPx = is1U ? 86 : 108;
+  ctx.fillStyle = "#ffffff";
+  ctx.font = `800 ${nameFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(name, is1U ? 18 : 16, h * 0.52, splitX - 24);
+
+  const badgeX = splitX + 4;
+  const badgeY = is1U ? 10 : 12;
+  const badgeW = w - badgeX - (is1U ? 10 : 12);
+  const badgeH = h - badgeY * 2;
+
+  ctx.fillStyle = isFaulted ? "#450a0a" : "#15263d";
+  roundRect(ctx, badgeX, badgeY, badgeW, badgeH, is1U ? 12 : 16);
+  ctx.fill();
+
+  ctx.strokeStyle = isFaulted ? STATUS_COLORS.failed : "#38bdf8";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  const label = zone ? `HOST · ${zone}` : vmCount > 0 ? `HOST · ${vmCount} VMs` : "HOST";
+  const tagFontPx = is1U ? 66 : 74;
+  ctx.fillStyle = isFaulted ? "#fecaca" : "#bae6fd";
+  ctx.font = `800 ${tagFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, badgeX + badgeW * 0.5, h * 0.52, badgeW - 20);
+
+  texture.needsUpdate = true;
+}
+
+export function createVmBlockTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(512, 256);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawVmBlockPlate(
+  target: DynamicCanvasTexture,
+  name: string,
+  version: string,
+  isNewVersion: boolean,
+  lifecycle: NodeLifecycle,
+  isFailed = false,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const isDimmed = lifecycle === "stopping" || lifecycle === "recreating";
+  const isWorking =
+    !isFailed &&
+    lifecycle !== "ready" &&
+    lifecycle !== "failed";
+
+  ctx.fillStyle = isFailed ? "#2c0b10" : isDimmed ? "#0b111c" : "#101929";
+  roundRect(ctx, 3, 3, w - 6, h - 6, 18);
+  ctx.fill();
+
+  ctx.strokeStyle = isFailed
+    ? STATUS_COLORS.failed
+    : isWorking
+      ? STATUS_COLORS.working
+      : isNewVersion
+        ? STATUS_COLORS.newVersion
+        : "#475569";
+  ctx.lineWidth = 8;
+  ctx.stroke();
+
+  // Top half: VM instance name (large bold typography for 16px+ legibility in workers preset)
+  const nameFontPx = name.length > 22 ? 72 : name.length > 14 ? 92 : 116;
+  ctx.fillStyle = isFailed ? "#fee2e2" : isDimmed ? "#cbd5e1" : "#ffffff";
+  ctx.font = `800 ${nameFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(name, w * 0.5, 68, w - 28);
+
+  // Bottom half: Version badge pill (old/new colors)
+  const pillX = 16;
+  const pillY = 128;
+  const pillW = w - 32;
+  const pillH = 112;
+  const badgeColor = isFailed
+    ? "#7f1d1d"
+    : isDimmed
+      ? "#1e293b"
+      : isNewVersion
+        ? STATUS_COLORS.newVersion
+        : STATUS_COLORS.oldVersion;
+
+  ctx.fillStyle = badgeColor;
+  roundRect(ctx, pillX, pillY, pillW, pillH, 14);
+  ctx.fill();
+
+  const checkReserve = isNewVersion && !isFailed && !isDimmed ? 56 : 0;
+  if (checkReserve > 0) {
+    const cx = pillX + 34;
+    const cy = pillY + pillH * 0.5;
+    const s = 16;
+    ctx.strokeStyle = "#04110b";
+    ctx.lineWidth = 9;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(cx - s, cy + 1);
+    ctx.lineTo(cx - s * 0.2, cy + s * 0.78);
+    ctx.lineTo(cx + s * 0.95, cy - s * 0.78);
+    ctx.stroke();
+  }
+
+  const verFontPx = version.length > 10 ? 86 : 110;
+  ctx.fillStyle = isFailed ? "#fecaca" : isDimmed ? "#cbd5e1" : "#040a14";
+  ctx.font = `800 ${verFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const textCenterX = pillX + checkReserve + (pillW - checkReserve) * 0.5;
+  ctx.fillText(version, textCenterX, pillY + pillH * 0.54, pillW - checkReserve - 20);
+
+  texture.needsUpdate = true;
+}
+
+export function createVmActivityTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(512, 88);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawVmActivityTag(
+  target: DynamicCanvasTexture,
+  text: string,
+  tone: "working" | "failed" | "info",
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const bg = tone === "failed" ? "#2d090e" : tone === "info" ? "#0f1c2e" : "#1f1706";
+  const border =
+    tone === "failed"
+      ? STATUS_COLORS.failed
+      : tone === "info"
+        ? "#60a5fa"
+        : STATUS_COLORS.working;
+  const fg = tone === "failed" ? "#fecaca" : tone === "info" ? "#dbeafe" : "#fef08a";
+
+  ctx.fillStyle = bg;
+  roundRect(ctx, 3, 3, w - 6, h - 6, 14);
+  ctx.fill();
+
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 6;
+  ctx.stroke();
+
+  ctx.fillStyle = fg;
+  ctx.font = "800 44px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, w * 0.5, h * 0.52, w - 28);
+
+  texture.needsUpdate = true;
+}
+
 export function createPendingSignTexture(anisotropy: number): DynamicCanvasTexture {
   const canvas = makeCanvas(512, 192);
   const ctx = canvas.getContext("2d")!;
@@ -464,11 +679,14 @@ export function createPendingSignTexture(anisotropy: number): DynamicCanvasTextu
 export function drawPendingSign(
   target: DynamicCanvasTexture,
   pendingCount: number,
+  reason?: string,
+  unitLabel?: string,
 ): void {
   const { ctx, canvas, texture } = target;
   const w = canvas.width;
   const h = canvas.height;
   const active = pendingCount > 0;
+  const hasReason = Boolean(active && reason && reason.trim());
 
   ctx.clearRect(0, 0, w, h);
 
@@ -476,40 +694,76 @@ export function drawPendingSign(
   roundRect(ctx, 4, 4, w - 8, h - 8, 18);
   ctx.fill();
 
-  ctx.strokeStyle = active ? STATUS_COLORS.cordoned : "#334155";
+  ctx.strokeStyle = hasReason
+    ? STATUS_COLORS.failed
+    : active
+      ? STATUS_COLORS.cordoned
+      : "#334155";
   ctx.lineWidth = 6;
   ctx.stroke();
 
+  const headerY = hasReason ? 52 : 72;
   ctx.strokeStyle = active ? STATUS_COLORS.cordoned : "#64748b";
   ctx.lineWidth = 6;
   ctx.beginPath();
-  ctx.arc(68, 72, 28, 0, Math.PI * 2);
+  ctx.arc(68, headerY, 24, 0, Math.PI * 2);
   ctx.stroke();
   ctx.beginPath();
-  ctx.moveTo(68, 56);
-  ctx.lineTo(68, 74);
-  ctx.lineTo(82, 82);
+  ctx.moveTo(68, headerY - 14);
+  ctx.lineTo(68, headerY + 2);
+  ctx.lineTo(80, headerY + 10);
   ctx.stroke();
 
   ctx.fillStyle = active ? "#fef3c7" : "#cbd5e1";
-  ctx.font = "800 62px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.font = `800 ${hasReason ? 52 : 62}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText("PENDING", 116, 72, 366);
+  ctx.fillText("PENDING", 110, headerY, 372);
 
-  const pillColor = active ? STATUS_COLORS.cordoned : "#1e293b";
-  const textColor = active ? "#0d0902" : "#cbd5e1";
-  ctx.fillStyle = pillColor;
-  roundRect(ctx, 26, 120, w - 52, 50, 10);
-  ctx.fill();
+  const unitWord = unitLabel?.trim()
+    ? unitLabel.trim().toUpperCase()
+    : "POD";
+  const pluralUnit = pendingCount === 1 ? unitWord : `${unitWord}S`;
+  const subtitle = unitLabel?.trim()
+    ? `${pendingCount} ${pluralUnit} PENDING`
+    : pendingCount === 1
+      ? "1 POD UNSCHEDULED"
+      : `${pendingCount} PODS UNSCHEDULED`;
 
-  const subtitle =
-    pendingCount === 1 ? "1 POD UNSCHEDULED" : `${pendingCount} PODS UNSCHEDULED`;
-  ctx.fillStyle = textColor;
-  ctx.font = "800 34px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText(subtitle, w * 0.5, 146, w - 76);
+  if (hasReason && reason) {
+    ctx.fillStyle = STATUS_COLORS.cordoned;
+    roundRect(ctx, 24, 88, w - 48, 42, 10);
+    ctx.fill();
+
+    ctx.fillStyle = "#0d0902";
+    ctx.font = "800 30px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(subtitle, w * 0.5, 110, w - 70);
+
+    ctx.fillStyle = "#450a0a";
+    roundRect(ctx, 24, 138, w - 48, 40, 8);
+    ctx.fill();
+    ctx.strokeStyle = STATUS_COLORS.failed;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    ctx.fillStyle = "#fecaca";
+    ctx.font = "700 24px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillText(reason.trim(), w * 0.5, 159, w - 68);
+  } else {
+    const pillColor = active ? STATUS_COLORS.cordoned : "#1e293b";
+    const textColor = active ? "#0d0902" : "#cbd5e1";
+    ctx.fillStyle = pillColor;
+    roundRect(ctx, 26, 120, w - 52, 50, 10);
+    ctx.fill();
+
+    ctx.fillStyle = textColor;
+    ctx.font = "800 34px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(subtitle, w * 0.5, 146, w - 76);
+  }
 
   texture.needsUpdate = true;
 }

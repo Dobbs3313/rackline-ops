@@ -24,20 +24,24 @@ import {
   SERVER_DEPTH,
   U_HEIGHT,
   clamp,
-  computeAllPodTargets,
+  computeAllPodPlacements,
   computeDatacenterLayout,
   computeNodeFollowFraming,
   computePresetCameraFraming,
   computeVisualDurations,
+  computeVmPlacements,
   easeInOutCubic,
   evaluateFlightArc,
   isNodeCordoned,
+  isNodeFailedState,
   isNodeNewVersion,
   pickAutoFollowNodeId,
   type CameraFraming,
   type DatacenterLayout,
   type RackPlacement,
   type ServerPlacement,
+  type VmLayoutData,
+  type VmPlacement,
 } from "./layout";
 import {
   createBlankingPanelTexture,
@@ -52,14 +56,40 @@ import {
   createRackRailTexture,
   createServerFrontTexture,
   createStatusTagTexture,
+  createVmActivityTexture,
+  createVmBlockTexture,
+  drawHostPlate,
   drawNodePlate,
   drawPendingSign,
+  drawVmActivityTag,
+  drawVmBlockPlate,
   type DynamicCanvasTexture,
 } from "./textures";
 
 const FLIGHT_ARC_POOL_SIZE = 32;
 const FLIGHT_ARC_POINTS = 18;
+const EVAC_OUTLINE_POOL_SIZE = 32;
 const INITIAL_POD_CAPACITY = 256;
+
+interface VmVisual {
+  nodeId: Id;
+  placement: VmPlacement;
+  group: THREE.Group;
+  bodyGroup: THREE.Group;
+  bodyMat: THREE.MeshStandardMaterial;
+  plateMat: THREE.MeshBasicMaterial;
+  plateTexture: DynamicCanvasTexture;
+  lastPlateKey: string;
+  ghostLine: THREE.LineSegments;
+  ghostMat: THREE.LineBasicMaterial;
+  outlineGroup: THREE.Group;
+  outlineMats: THREE.MeshBasicMaterial[];
+  activityMesh: THREE.Mesh;
+  activityMat: THREE.MeshBasicMaterial;
+  activityTexture: DynamicCanvasTexture;
+  lastActivityKey: string;
+  hitMesh: THREE.Mesh;
+}
 
 interface ServerVisual {
   nodeId: Id;
@@ -369,16 +399,51 @@ export function createScene(container: HTMLElement): SceneController {
     flightArcLines.push({ line, geo, mat, positions });
   }
 
+  // Pooled outline cages for "evacuating" pods
+  const evacOutlineBaseGeo = new THREE.BoxGeometry(
+    POD_SIZE * 1.26,
+    POD_SIZE * 1.26,
+    POD_SIZE * 1.26,
+  );
+  const evacOutlineEdgesGeo = new THREE.EdgesGeometry(evacOutlineBaseGeo);
+  evacOutlineBaseGeo.dispose();
+  const evacOutlineLines: {
+    line: THREE.LineSegments;
+    mat: THREE.LineBasicMaterial;
+  }[] = [];
+  for (let i = 0; i < EVAC_OUTLINE_POOL_SIZE; i++) {
+    const mat = new THREE.LineBasicMaterial({
+      color: "#fef08a",
+      transparent: true,
+      opacity: 0.95,
+    });
+    const line = new THREE.LineSegments(evacOutlineEdgesGeo, mat);
+    line.visible = false;
+    line.frustumCulled = false;
+    scene.add(line);
+    evacOutlineLines.push({ line, mat });
+  }
+
+  // VM shelf & VM block layer (separate from physical rack/server group)
+  const vmLayerGroup = new THREE.Group();
+  scene.add(vmLayerGroup);
+
   // Dynamic state
   const anim = new SceneAnimationState();
   let currentSnapshot: ClusterSnapshot | null = null;
   let currentLayout: DatacenterLayout | null = null;
+  let currentVmLayout: VmLayoutData | null = null;
   let currentTopologyKey = "";
+  let currentVmTopologyKey = "";
   let targetPodPositions = new Map<Id, THREE.Vector3>();
+  let targetPodScales = new Map<Id, number>();
+  let lastPendingKey = "";
 
   const rackVisuals = new Map<Id, RackVisual>();
   const serverVisuals = new Map<Id, ServerVisual>();
+  const vmVisuals = new Map<Id, VmVisual>();
   const disposableTopologyObjects: { dispose: () => void }[] = [];
+  const disposableVmObjects: { dispose: () => void }[] = [];
 
   let activePreset: CameraPreset = "room";
   let hasFramedInitial = false;
@@ -440,8 +505,8 @@ export function createScene(container: HTMLElement): SceneController {
     // Check pod instances first using ray-sphere distance for snappy hit testing
     let hitPod: RenderedPodInstance | null = null;
     let bestDist = Infinity;
-    const hitRadius = POD_SIZE * 0.95;
     for (const pod of renderedPodsCache) {
+      const hitRadius = POD_SIZE * Math.max(0.55, pod.scale) * 0.95;
       const distSq = raycaster.ray.distanceSqToPoint(pod.position);
       if (distSq <= hitRadius * hitRadius) {
         const camDist = camera.position.distanceToSquared(pod.position);
@@ -457,14 +522,60 @@ export function createScene(container: HTMLElement): SceneController {
       const wl = currentSnapshot.workloads.find(
         (w) => w.id === hitPod!.workloadId,
       );
-      const locLabel = podState?.nodeId ? `on ${podState.nodeId}` : "Pending";
+      const nodeForPod = podState?.nodeId
+        ? currentSnapshot.nodes.find((n) => n.id === podState.nodeId)
+        : undefined;
+      const locLabel = nodeForPod
+        ? `on ${nodeForPod.name}`
+        : podState?.nodeId
+          ? `on ${podState.nodeId}`
+          : "Pending";
       const phaseLabel = podState?.phase ?? "running";
-      const text = `${wl?.name ?? hitPod.workloadId} (${hitPod.podId}) · ${phaseLabel} · ${locLabel}`;
+      const reasonSuffix = podState?.reason ? ` · ${podState.reason}` : "";
+      const text = `${wl?.name ?? hitPod.workloadId} (${hitPod.podId}) · ${phaseLabel} · ${locLabel}${reasonSuffix}`;
       showTooltip(text, hitPod.colorHex, localX, localY);
       return;
     }
 
-    // Check server front hit boxes
+    // Check VM blocks next (they sit in front of host servers)
+    if (vmVisuals.size > 0) {
+      const vmHitMeshes: THREE.Object3D[] = [];
+      for (const vv of vmVisuals.values()) {
+        vmHitMeshes.push(vv.hitMesh);
+      }
+      const vmHits = raycaster.intersectObjects(vmHitMeshes, false);
+      if (vmHits.length > 0) {
+        const vmNodeId = vmHits[0]!.object.userData["nodeId"] as Id | undefined;
+        if (vmNodeId) {
+          const node = currentSnapshot.nodes.find((n) => n.id === vmNodeId);
+          if (node) {
+            const isFailed = isNodeFailedState(node);
+            const badgeColor = isFailed
+              ? STATUS_COLORS.failed
+              : isNodeNewVersion(
+                    node,
+                    currentSnapshot.fromVersion,
+                    currentSnapshot.toVersion,
+                  )
+                ? STATUS_COLORS.newVersion
+                : STATUS_COLORS.oldVersion;
+            const hostSrv = currentSnapshot.datacenter.servers.find(
+              (s) => s.id === node.hostServerId,
+            );
+            const hostLabel = hostSrv?.name ?? node.hostServerId ?? "";
+            const activitySuffix = node.activity ? ` · ${node.activity}` : "";
+            const hostSuffix = hostLabel
+              ? ` · on ${hostLabel}${node.zone ? ` (${node.zone})` : ""}`
+              : "";
+            const text = `${node.name} · ${node.version} · ${node.lifecycle}${activitySuffix}${hostSuffix}`;
+            showTooltip(text, badgeColor, localX, localY);
+            return;
+          }
+        }
+      }
+    }
+
+    // Check server front hit boxes (bare metal nodes or hypervisor hosts)
     const serverHitMeshes: THREE.Object3D[] = [];
     for (const sv of serverVisuals.values()) {
       serverHitMeshes.push(sv.hitMesh);
@@ -472,19 +583,34 @@ export function createScene(container: HTMLElement): SceneController {
     const hits = raycaster.intersectObjects(serverHitMeshes, false);
     if (hits.length > 0) {
       const hitObj = hits[0]!.object;
-      const nodeId = hitObj.userData["nodeId"] as Id | undefined;
-      if (nodeId) {
-        const node = currentSnapshot.nodes.find((n) => n.id === nodeId);
-        if (node) {
+      const serverId = hitObj.userData["nodeId"] as Id | undefined;
+      if (serverId) {
+        const bareMetalNode = currentSnapshot.nodes.find(
+          (n) => n.id === serverId && !n.hostServerId,
+        );
+        if (bareMetalNode) {
           const badgeColor = isNodeNewVersion(
-            node,
+            bareMetalNode,
             currentSnapshot.fromVersion,
             currentSnapshot.toVersion,
           )
             ? STATUS_COLORS.newVersion
             : STATUS_COLORS.oldVersion;
-          const text = `${node.name} · ${node.version} · ${node.lifecycle} · ${node.allocatedCpu}/${node.capacityCpu} CPU`;
+          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
           showTooltip(text, badgeColor, localX, localY);
+          return;
+        }
+        const srv = currentSnapshot.datacenter.servers.find(
+          (s) => s.id === serverId,
+        );
+        if (srv) {
+          const hostedCount = currentSnapshot.nodes.filter(
+            (n) => n.hostServerId === srv.id,
+          ).length;
+          const hostTitle = currentSnapshot.vocabulary.host ?? "Host";
+          const zoneSuffix = srv.zone ? ` · ${srv.zone}` : "";
+          const text = `${srv.name ?? srv.id}${zoneSuffix} · ${hostTitle} · ${hostedCount} VMs`;
+          showTooltip(text, "#38bdf8", localX, localY);
           return;
         }
       }
@@ -533,8 +659,23 @@ export function createScene(container: HTMLElement): SceneController {
   const onWindowResize = () => applyResize();
   window.addEventListener("resize", onWindowResize);
 
-  // Topology building
+  function clearVmLayer(): void {
+    for (const vv of vmVisuals.values()) {
+      vv.plateTexture.texture.dispose();
+      vv.activityTexture.texture.dispose();
+    }
+    for (const d of disposableVmObjects) {
+      d.dispose();
+    }
+    disposableVmObjects.length = 0;
+    vmVisuals.clear();
+    while (vmLayerGroup.children.length > 0) {
+      vmLayerGroup.remove(vmLayerGroup.children[0]!);
+    }
+  }
+
   function clearTopology(): void {
+    clearVmLayer();
     for (const sv of serverVisuals.values()) {
       sv.plateTexture.texture.dispose();
     }
@@ -549,6 +690,97 @@ export function createScene(container: HTMLElement): SceneController {
     rackVisuals.clear();
     while (rackGroup.children.length > 0) {
       rackGroup.remove(rackGroup.children[0]!);
+    }
+  }
+
+  function rebuildVmLayer(snapshot: ClusterSnapshot): void {
+    clearVmLayer();
+    if (!currentLayout) {
+      currentVmLayout = null;
+      return;
+    }
+
+    currentVmLayout = computeVmPlacements(currentLayout, snapshot.nodes);
+    if (currentVmLayout.vms.length === 0) {
+      return;
+    }
+
+    const shelfMat = new THREE.MeshStandardMaterial({
+      color: "#141d2c",
+      roughness: 0.56,
+      metalness: 0.36,
+    });
+    const shelfEdgeMat = new THREE.MeshBasicMaterial({ color: "#334155" });
+    const bracketMat = new THREE.MeshStandardMaterial({
+      color: "#1e293b",
+      roughness: 0.52,
+      metalness: 0.45,
+    });
+    disposableVmObjects.push(shelfMat, shelfEdgeMat, bracketMat);
+
+    // Build VM shelf trays in front of each hypervisor host
+    for (const shelf of currentVmLayout.shelves) {
+      for (const row of shelf.rows) {
+        const trayGeo = new THREE.BoxGeometry(
+          row.width,
+          POD_SHELF_THICKNESS,
+          row.depth,
+        );
+        const tray = new THREE.Mesh(trayGeo, shelfMat);
+        tray.position.set(shelf.centerX, row.centerY, row.centerZ);
+        tray.receiveShadow = true;
+        vmLayerGroup.add(tray);
+        disposableVmObjects.push(trayGeo);
+
+        const edgeGeo = new THREE.BoxGeometry(row.width, 0.012, 0.016);
+        const edge = new THREE.Mesh(edgeGeo, shelfEdgeMat);
+        edge.position.set(
+          shelf.centerX,
+          row.centerY + 0.002,
+          row.centerZ + row.depth * 0.5 + 0.002,
+        );
+        vmLayerGroup.add(edge);
+        disposableVmObjects.push(edgeGeo);
+      }
+
+      // Subtle side support arms connecting shelf back to rack front
+      const deepestRow = shelf.rows[shelf.rows.length - 1];
+      if (deepestRow) {
+        const armDepth = Math.max(0.25, deepestRow.centerZ - RACK_DEPTH * 0.5);
+        const armGeo = new THREE.BoxGeometry(0.032, 0.036, armDepth);
+        disposableVmObjects.push(armGeo);
+        for (const side of [-1, 1]) {
+          const arm = new THREE.Mesh(armGeo, bracketMat);
+          arm.position.set(
+            shelf.centerX + side * (deepestRow.width * 0.46),
+            deepestRow.centerY - 0.01,
+            RACK_DEPTH * 0.5 + armDepth * 0.5,
+          );
+          vmLayerGroup.add(arm);
+        }
+      }
+    }
+
+    const nodeById = new Map(snapshot.nodes.map((n) => [n.id, n]));
+    const shelfHasTwoRowsByHost = new Map<Id, boolean>();
+    for (const shelf of currentVmLayout.shelves) {
+      shelfHasTwoRowsByHost.set(shelf.serverId, shelf.rows.length > 1);
+    }
+
+    for (const vp of currentVmLayout.vms) {
+      const node = nodeById.get(vp.nodeId);
+      if (!node) continue;
+      const hasTwoRows = shelfHasTwoRowsByHost.get(vp.hostServerId) ?? false;
+      const vv = createVmVisual(
+        vp,
+        node,
+        snapshot,
+        hasTwoRows,
+        anisotropy,
+        disposableVmObjects,
+      );
+      vmLayerGroup.add(vv.group);
+      vmVisuals.set(vp.nodeId, vv);
     }
   }
 
@@ -618,7 +850,11 @@ export function createScene(container: HTMLElement): SceneController {
 
     // Build servers
     for (const sp of currentLayout.servers) {
-      const node = nodeById.get(sp.server.id);
+      const bareMetalCandidate = nodeById.get(sp.server.id);
+      const node =
+        bareMetalCandidate && !bareMetalCandidate.hostServerId
+          ? bareMetalCandidate
+          : undefined;
       const sv = createServerVisual(
         sp,
         node,
@@ -655,6 +891,17 @@ export function createScene(container: HTMLElement): SceneController {
 
   function applyServerStates(snapshot: ClusterSnapshot): void {
     const nodeById = new Map(snapshot.nodes.map((n) => [n.id, n]));
+    const vmsByHost = new Map<Id, NodeState[]>();
+    for (const node of snapshot.nodes) {
+      if (!node.hostServerId) continue;
+      let list = vmsByHost.get(node.hostServerId);
+      if (!list) {
+        list = [];
+        vmsByHost.set(node.hostServerId, list);
+      }
+      list.push(node);
+    }
+
     const podCountByNode = new Map<Id, number>();
     for (const pod of snapshot.pods) {
       if (pod.nodeId && pod.phase !== "pending") {
@@ -663,28 +910,87 @@ export function createScene(container: HTMLElement): SceneController {
     }
     const postBlinkOn = anim.getPostBlinkOn();
 
-    for (const [nodeId, sv] of serverVisuals) {
-      const node = nodeById.get(nodeId);
-      if (!node) continue;
+    for (const [serverId, sv] of serverVisuals) {
+      const candidate = nodeById.get(serverId);
+      const node = candidate && !candidate.hostServerId ? candidate : undefined;
+      if (!node) {
+        // Hypervisor host server (no single bare-metal node matching serverId)
+        sv.shelfGroup.visible = false;
+        sv.progressGroup.visible = false;
+        sv.writingTagMesh.visible = false;
+        sv.cordonTagMesh.visible = false;
+        sv.statusTagMesh.visible = false;
+        sv.plateMesh.scale.set(1, 1, 1);
 
+        const hosted = vmsByHost.get(serverId) ?? [];
+        const hostName = sv.placement.server.name ?? sv.placement.server.id;
+        const hostZone = sv.placement.server.zone;
+        const anyFaulted = hosted.some((v) => v.power === "faulted");
+        const anyFailed = hosted.some((v) => isNodeFailedState(v));
+        const anyActive = hosted.some((v) => v.lifecycle !== "ready");
+
+        const plateKey = `HOST|${hostName}|${hostZone ?? ""}|${hosted.length}|${anyFaulted ? "1" : "0"}`;
+        if (sv.lastPlateKey !== plateKey) {
+          sv.lastPlateKey = plateKey;
+          drawHostPlate(sv.plateTexture, hostName, hostZone, hosted.length, anyFaulted);
+        }
+
+        sv.chassisMat.color.set(anyFaulted ? "#36171c" : "#1c2432");
+        sv.driveLedMat.color.set(anyFaulted ? STATUS_COLORS.failed : "#22c55e");
+
+        if (anyFaulted) {
+          const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 8.5);
+          sv.healthLedMat.color
+            .set(STATUS_COLORS.failed)
+            .lerp(new THREE.Color("#451015"), 1 - pulse);
+        } else if (anyFailed || anyActive) {
+          sv.healthLedMat.color.set(STATUS_COLORS.working);
+        } else {
+          sv.healthLedMat.color.set(STATUS_COLORS.newVersion);
+        }
+
+        sv.identifyLedMat.color.set(anyActive || anyFailed ? "#38bdf8" : "#1e4e8c");
+        sv.faultBadgeMesh.visible = anyFaulted;
+        if (anyFaulted) {
+          const faultScale = 1 + 0.07 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 7));
+          sv.faultBadgeMesh.scale.set(faultScale, faultScale, 1);
+          sv.outlineGroup.visible = true;
+          const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 8);
+          const col = new THREE.Color(STATUS_COLORS.failed).lerp(
+            new THREE.Color("#7f1d1d"),
+            1 - pulse,
+          );
+          for (const m of sv.outlineMats) {
+            m.map = null;
+            m.color.copy(col);
+            m.needsUpdate = true;
+          }
+        } else {
+          sv.outlineGroup.visible = false;
+        }
+        continue;
+      }
+
+      // Bare-metal server node
       // Hide empty pod shelves on control-plane servers unless pods are placed there
       sv.shelfGroup.visible =
-        node.role !== "control-plane" || (podCountByNode.get(nodeId) ?? 0) > 0;
+        node.role !== "control-plane" || (podCountByNode.get(serverId) ?? 0) > 0;
 
       const isNew = isNodeNewVersion(
         node,
         snapshot.fromVersion,
         snapshot.toVersion,
       );
-      const plateKey = `${node.name}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}`;
+      const plateName = sv.placement.server.name ?? node.name;
+      const plateKey = `${plateName}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}`;
       if (sv.lastPlateKey !== plateKey) {
         sv.lastPlateKey = plateKey;
-        drawNodePlate(sv.plateTexture, node.name, node.version, isNew, node.lifecycle);
+        drawNodePlate(sv.plateTexture, plateName, node.version, isNew, node.lifecycle);
       }
 
-      const vFlash = anim.getVersionFlashStrength(nodeId);
-      const rFlash = anim.getReadyFlashStrength(nodeId);
-      const drainPulse = anim.getDrainBlockStrength(nodeId);
+      const vFlash = anim.getVersionFlashStrength(serverId);
+      const rFlash = anim.getReadyFlashStrength(serverId);
+      const drainPulse = anim.getDrainBlockStrength(serverId);
 
       // Subtle nameplate pop when version changes
       const plateScale = 1 + vFlash * 0.14;
@@ -756,7 +1062,7 @@ export function createScene(container: HTMLElement): SceneController {
       sv.progressGroup.visible = isUpdating;
       sv.writingTagMesh.visible = isUpdating;
       if (isUpdating) {
-        const progress = clamp(anim.getNodeProgress(nodeId, node.progress), 0.02, 1);
+        const progress = clamp(anim.getNodeProgress(serverId, node.progress), 0.02, 1);
         sv.progressFillMesh.scale.x = progress;
         sv.progressFillMesh.position.x = -0.27 + 0.27 * progress;
       }
@@ -862,17 +1168,134 @@ export function createScene(container: HTMLElement): SceneController {
     }
   }
 
+  function applyVmStates(snapshot: ClusterSnapshot): void {
+    if (vmVisuals.size === 0) return;
+    const nodeById = new Map(snapshot.nodes.map((n) => [n.id, n]));
+
+    for (const [nodeId, vv] of vmVisuals) {
+      const node = nodeById.get(nodeId);
+      if (!node) continue;
+
+      const isNew = isNodeNewVersion(
+        node,
+        snapshot.fromVersion,
+        snapshot.toVersion,
+      );
+      const isFailed = isNodeFailedState(node);
+      const isActive = !isFailed && node.lifecycle !== "ready";
+
+      const plateKey = `${node.name}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}|${isFailed ? "1" : "0"}`;
+      if (vv.lastPlateKey !== plateKey) {
+        vv.lastPlateKey = plateKey;
+        drawVmBlockPlate(
+          vv.plateTexture,
+          node.name,
+          node.version,
+          isNew,
+          node.lifecycle,
+          isFailed,
+        );
+      }
+
+      const vmAnim = anim.getVmVisualState(node);
+      const vFlash = anim.getVersionFlashStrength(nodeId);
+      const rFlash = anim.getReadyFlashStrength(nodeId);
+      const popScale = 1 + vFlash * 0.1;
+
+      vv.bodyGroup.scale.setScalar(vmAnim.scale * popScale);
+      vv.bodyMat.opacity = vmAnim.opacity;
+      vv.plateMat.opacity = vmAnim.opacity;
+
+      if (isFailed) {
+        vv.bodyMat.color.set("#42141a");
+      } else if (node.lifecycle === "stopping" || node.lifecycle === "recreating") {
+        vv.bodyMat.color.set("#121926");
+      } else {
+        vv.bodyMat.color.set("#1c2638");
+      }
+
+      vv.ghostLine.visible = vmAnim.ghostOpacity > 0.02;
+      if (vv.ghostLine.visible) {
+        vv.ghostMat.opacity = vmAnim.ghostOpacity;
+        vv.ghostMat.color.set(
+          node.lifecycle === "recreating" ? "#38bdf8" : STATUS_COLORS.newVersion,
+        );
+      }
+
+      if (isFailed) {
+        vv.outlineGroup.visible = true;
+        const col = new THREE.Color(STATUS_COLORS.failed).lerp(
+          new THREE.Color("#7f1d1d"),
+          1 - vmAnim.pulse,
+        );
+        for (const m of vv.outlineMats) {
+          m.color.copy(col);
+        }
+      } else if (isActive) {
+        vv.outlineGroup.visible = true;
+        const col =
+          node.lifecycle === "recreating"
+            ? new THREE.Color("#38bdf8").lerp(new THREE.Color("#bae6fd"), vmAnim.pulse * 0.4)
+            : node.lifecycle === "starting" || node.lifecycle === "not-ready"
+              ? new THREE.Color("#60a5fa").lerp(new THREE.Color("#bfdbfe"), vmAnim.pulse * 0.35)
+              : new THREE.Color(STATUS_COLORS.working).lerp(new THREE.Color("#fef08a"), vmAnim.pulse * 0.3);
+        for (const m of vv.outlineMats) {
+          m.color.copy(col);
+        }
+      } else if (vFlash > 0 || rFlash > 0) {
+        vv.outlineGroup.visible = true;
+        for (const m of vv.outlineMats) {
+          m.color.set(STATUS_COLORS.newVersion);
+        }
+      } else {
+        vv.outlineGroup.visible = false;
+      }
+
+      const rawActivity = node.activity?.trim();
+      const activityText =
+        rawActivity ||
+        (isFailed
+          ? "failing"
+          : node.lifecycle !== "ready"
+            ? node.lifecycle
+            : "");
+      if (activityText) {
+        vv.activityMesh.visible = true;
+        const tone: "working" | "failed" | "info" = isFailed
+          ? "failed"
+          : node.lifecycle === "starting" || node.lifecycle === "not-ready"
+            ? "info"
+            : "working";
+        const actKey = `${activityText}|${tone}`;
+        if (vv.lastActivityKey !== actKey) {
+          vv.lastActivityKey = actKey;
+          drawVmActivityTag(vv.activityTexture, activityText, tone);
+        }
+      } else {
+        vv.activityMesh.visible = false;
+      }
+    }
+  }
+
   function updatePendingVisuals(snapshot: ClusterSnapshot): void {
-    const pendingCount = snapshot.pods.reduce(
-      (acc, p) => (p.nodeId === null || p.phase === "pending" ? acc + 1 : acc),
-      0,
+    const pendingPods = snapshot.pods.filter(
+      (p) => p.nodeId === null || p.phase === "pending",
     );
-    if (pendingCount !== lastPendingCount) {
+    const pendingCount = pendingPods.length;
+    const reason = pendingPods.find((p) => p.reason?.trim())?.reason?.trim();
+    const unitLabel = snapshot.vocabulary.workloadInstance;
+    const pendingKey = `${pendingCount}|${reason ?? ""}|${unitLabel ?? ""}`;
+    if (pendingKey !== lastPendingKey || pendingCount !== lastPendingCount) {
+      lastPendingKey = pendingKey;
       lastPendingCount = pendingCount;
-      drawPendingSign(pendingSignTex, pendingCount);
+      drawPendingSign(pendingSignTex, pendingCount, reason, unitLabel);
     }
     pendingRimMat.color.set(
-      pendingCount > 0 ? STATUS_COLORS.cordoned : "#334155",
+      reason
+        ? STATUS_COLORS.failed
+        : pendingCount > 0
+          ? STATUS_COLORS.cordoned
+          : "#334155",
     );
   }
 
@@ -896,6 +1319,7 @@ export function createScene(container: HTMLElement): SceneController {
   ): void {
     ensurePodCapacity(pods.length);
 
+    const evacPods: RenderedPodInstance[] = [];
     for (let i = 0; i < pods.length; i++) {
       const pod = pods[i]!;
       dummyObj.position.copy(pod.position);
@@ -909,7 +1333,11 @@ export function createScene(container: HTMLElement): SceneController {
       podInstancedMesh.setMatrixAt(i, dummyObj.matrix);
 
       tempColor.set(pod.colorHex);
-      if (pod.highlighted) {
+      if (pod.evacuating) {
+        const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 8.5);
+        tempColor.lerp(new THREE.Color("#ffffff"), 0.25 + 0.35 * pulse);
+        evacPods.push(pod);
+      } else if (pod.highlighted) {
         tempColor.lerp(new THREE.Color("#ffffff"), 0.25);
       }
       podInstancedMesh.setColorAt(i, tempColor);
@@ -918,6 +1346,25 @@ export function createScene(container: HTMLElement): SceneController {
     podInstancedMesh.instanceMatrix.needsUpdate = true;
     if (podInstancedMesh.instanceColor) {
       podInstancedMesh.instanceColor.needsUpdate = true;
+    }
+
+    // Update pulsing outlines around "evacuating" pods
+    const evacCount = Math.min(evacOutlineLines.length, evacPods.length);
+    const evacPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 8.5);
+    for (let i = 0; i < evacOutlineLines.length; i++) {
+      const slot = evacOutlineLines[i]!;
+      if (i >= evacCount) {
+        slot.line.visible = false;
+        continue;
+      }
+      const pod = evacPods[i]!;
+      slot.line.visible = true;
+      slot.line.position.copy(pod.position);
+      slot.line.scale.setScalar(pod.scale);
+      slot.mat.color
+        .set(STATUS_COLORS.cordoned)
+        .lerp(new THREE.Color("#ffffff"), evacPulse);
+      slot.mat.opacity = 0.72 + 0.28 * evacPulse;
     }
 
     // Update flight arc trail pool
@@ -962,6 +1409,7 @@ export function createScene(container: HTMLElement): SceneController {
           candidate,
           currentLayout,
           lastViewportAspect,
+          currentVmLayout ?? undefined,
         );
         if (framing) {
           const durations = computeVisualDurations(playbackSpeed);
@@ -973,6 +1421,7 @@ export function createScene(container: HTMLElement): SceneController {
           currentLayout,
           currentSnapshot.nodes,
           lastViewportAspect,
+          currentVmLayout ?? undefined,
         );
         startCameraTween(framing, 0.85);
       }
@@ -1011,11 +1460,13 @@ export function createScene(container: HTMLElement): SceneController {
       dt,
       currentSnapshot,
       targetPodPositions,
+      targetPodScales,
     );
     renderedPodsCache = pods;
 
     if (currentSnapshot) {
       applyServerStates(currentSnapshot);
+      applyVmStates(currentSnapshot);
     }
     renderPodsAndArcs(pods, flightArcs);
 
@@ -1031,13 +1482,37 @@ export function createScene(container: HTMLElement): SceneController {
 
       const topoKey = computeTopologyKey(snapshot);
       if (topoKey !== currentTopologyKey) {
+        const hadPrevious = currentTopologyKey !== "";
         currentTopologyKey = topoKey;
+        currentVmTopologyKey = "";
+        if (hadPrevious) {
+          anim.reset();
+          hasFramedInitial = false;
+        }
         buildTopology(snapshot);
       }
 
+      const vmTopoKey = computeVmTopologyKey(snapshot);
+      if (vmTopoKey !== currentVmTopologyKey) {
+        currentVmTopologyKey = vmTopoKey;
+        rebuildVmLayer(snapshot);
+      }
+
       if (currentLayout) {
-        targetPodPositions = computeAllPodTargets(snapshot, currentLayout);
-        anim.syncSnapshot(snapshot, currentLayout, targetPodPositions);
+        const placements = computeAllPodPlacements(
+          snapshot,
+          currentLayout,
+          currentVmLayout ?? undefined,
+        );
+        targetPodPositions = placements.targets;
+        targetPodScales = placements.scales;
+        anim.syncSnapshot(
+          snapshot,
+          currentLayout,
+          targetPodPositions,
+          currentVmLayout,
+          targetPodScales,
+        );
 
         if (!hasFramedInitial) {
           hasFramedInitial = true;
@@ -1046,6 +1521,7 @@ export function createScene(container: HTMLElement): SceneController {
             currentLayout,
             snapshot.nodes,
             lastViewportAspect,
+            currentVmLayout ?? undefined,
           );
           camera.position.copy(framing.position);
           controls.target.copy(framing.target);
@@ -1055,12 +1531,13 @@ export function createScene(container: HTMLElement): SceneController {
 
       updatePendingVisuals(snapshot);
       applyServerStates(snapshot);
+      applyVmStates(snapshot);
       checkAutoFollow();
     },
 
     handleEvents(events): void {
       if (disposed) return;
-      anim.handleEvents(events, currentSnapshot, currentLayout);
+      anim.handleEvents(events, currentSnapshot, currentLayout, currentVmLayout);
       checkAutoFollow();
     },
 
@@ -1074,6 +1551,7 @@ export function createScene(container: HTMLElement): SceneController {
         currentLayout,
         currentSnapshot.nodes,
         lastViewportAspect,
+        currentVmLayout ?? undefined,
       );
       const durations = computeVisualDurations(playbackSpeed);
       startCameraTween(framing, durations.cameraPresetSeconds);
@@ -1095,6 +1573,7 @@ export function createScene(container: HTMLElement): SceneController {
             candidate,
             currentLayout,
             lastViewportAspect,
+            currentVmLayout ?? undefined,
           );
           if (framing) {
             const durations = computeVisualDurations(playbackSpeed);
@@ -1160,6 +1639,11 @@ export function createScene(container: HTMLElement): SceneController {
       podMat.dispose();
       podInstancedMesh.dispose();
 
+      evacOutlineEdgesGeo.dispose();
+      for (const slot of evacOutlineLines) {
+        slot.mat.dispose();
+      }
+
       for (const slot of flightArcLines) {
         slot.geo.dispose();
         slot.mat.dispose();
@@ -1192,13 +1676,26 @@ function createPodInstancedMesh(
 
 function computeTopologyKey(snapshot: ClusterSnapshot): string {
   const racksPart = snapshot.datacenter.racks
-    .map((r) => `${r.id}:${r.label}:${r.floorIndex}:${r.heightU}`)
+    .map((r) => `${r.id}:${r.label}:${r.floorIndex}:${r.heightU}:${r.zone ?? ""}`)
     .join(";");
   const serversPart = snapshot.datacenter.servers
-    .map((s) => `${s.id}:${s.rackId}:${s.slotU}:${s.formFactor}`)
+    .map(
+      (s) =>
+        `${s.id}:${s.rackId}:${s.slotU}:${s.formFactor}:${s.name ?? ""}:${s.zone ?? ""}`,
+    )
     .join(";");
-  const rolesPart = snapshot.nodes.map((n) => `${n.id}:${n.role}`).join(";");
-  return `${racksPart}|${serversPart}|${rolesPart}`;
+  const bareMetalRoles = snapshot.nodes
+    .filter((n) => !n.hostServerId)
+    .map((n) => `${n.id}:${n.role}`)
+    .join(";");
+  return `${racksPart}|${serversPart}|${bareMetalRoles}`;
+}
+
+function computeVmTopologyKey(snapshot: ClusterSnapshot): string {
+  return snapshot.nodes
+    .filter((n) => n.hostServerId)
+    .map((n) => `${n.id}:${n.hostServerId ?? ""}:${n.role}`)
+    .join(";");
 }
 
 function createRackVisual(
@@ -1320,7 +1817,7 @@ function createRackVisual(
       .map((s) => s.id),
   );
   const hasCp = snapshot.nodes.some(
-    (n) => serverIdsInRack.has(n.id) && n.role === "control-plane",
+    (n) => serverIdsInRack.has(n.hostServerId ?? n.id) && n.role === "control-plane",
   );
   const accentHex = hasCp ? "#38bdf8" : STATUS_COLORS.oldVersion;
 
@@ -1328,6 +1825,7 @@ function createRackVisual(
     rp.rack.label,
     accentHex,
     anisotropy,
+    rp.rack.zone,
   );
   const headerPlateMat = new THREE.MeshBasicMaterial({ map: headerTex });
   const headerPlateGeo = new THREE.PlaneGeometry(RACK_WIDTH * 0.88, 0.26);
@@ -1341,7 +1839,7 @@ function createRackVisual(
   disposables.push(headerPlateGeo, headerPlateMat);
 
   // Also mount a sleek rack-zone label right above the highest occupied server so
-  // occupied-U presets clearly identify Rack A / Rack B / Rack C.
+  // occupied-U presets clearly identify Rack A / Rack B / Rack C (plus zone).
   if (rp.occupiedMaxY < PLINTH_HEIGHT + innerHeight - 0.35) {
     const zoneLabelGeo = new THREE.PlaneGeometry(RACK_INNER_WIDTH * 0.72, 0.24);
     const zoneLabel = new THREE.Mesh(zoneLabelGeo, headerPlateMat);
@@ -1360,8 +1858,155 @@ function createRackVisual(
     group,
     headerMat: headerPlateMat,
     headerTex,
-    lastHeaderKey: `${rp.rack.label}|${accentHex}`,
+    lastHeaderKey: `${rp.rack.label}|${rp.rack.zone ?? ""}|${accentHex}`,
     accentMat,
+  };
+}
+
+function createVmVisual(
+  vp: VmPlacement,
+  node: NodeState,
+  snapshot: ClusterSnapshot,
+  hasTwoRows: boolean,
+  anisotropy: number,
+  disposables: { dispose: () => void }[],
+): VmVisual {
+  const group = new THREE.Group();
+  group.position.set(vp.centerX, vp.centerY, vp.centerZ);
+
+  const bodyGroup = new THREE.Group();
+  group.add(bodyGroup);
+
+  const bodyGeo = new THREE.BoxGeometry(vp.width, vp.height, vp.depth);
+  const bodyMat = new THREE.MeshStandardMaterial({
+    color: "#1c2638",
+    roughness: 0.48,
+    metalness: 0.3,
+    transparent: true,
+    opacity: 1,
+  });
+  const bodyMesh = new THREE.Mesh(bodyGeo, bodyMat);
+  bodyMesh.castShadow = true;
+  bodyMesh.receiveShadow = true;
+  bodyGroup.add(bodyMesh);
+  disposables.push(bodyGeo, bodyMat);
+
+  const plateTexture = createVmBlockTexture(anisotropy);
+  const initIsNew = isNodeNewVersion(node, snapshot.fromVersion, snapshot.toVersion);
+  const initFailed = isNodeFailedState(node);
+  drawVmBlockPlate(
+    plateTexture,
+    node.name,
+    node.version,
+    initIsNew,
+    node.lifecycle,
+    initFailed,
+  );
+
+  const plateGeo = new THREE.PlaneGeometry(vp.width * 0.96, vp.height * 0.94);
+  const plateMat = new THREE.MeshBasicMaterial({
+    map: plateTexture.texture,
+    transparent: true,
+    opacity: 1,
+  });
+  const plateMesh = new THREE.Mesh(plateGeo, plateMat);
+  plateMesh.position.set(0, 0, vp.depth * 0.5 + 0.003);
+  bodyGroup.add(plateMesh);
+  disposables.push(plateGeo, plateMat);
+
+  // Wireframe ghost box shown when VM dissolves/materializes during recreate
+  const ghostBaseGeo = new THREE.BoxGeometry(
+    vp.width * 1.03,
+    vp.height * 1.03,
+    vp.depth * 1.03,
+  );
+  const ghostEdgesGeo = new THREE.EdgesGeometry(ghostBaseGeo);
+  ghostBaseGeo.dispose();
+  const ghostMat = new THREE.LineBasicMaterial({
+    color: "#38bdf8",
+    transparent: true,
+    opacity: 0,
+  });
+  const ghostLine = new THREE.LineSegments(ghostEdgesGeo, ghostMat);
+  ghostLine.visible = false;
+  group.add(ghostLine);
+  disposables.push(ghostEdgesGeo, ghostMat);
+
+  // Perimeter status outline (working amber / recreating cyan / failed red / ready green)
+  const outlineGroup = new THREE.Group();
+  outlineGroup.position.z = vp.depth * 0.5 + 0.008;
+  outlineGroup.visible = false;
+  bodyGroup.add(outlineGroup);
+
+  const outW = vp.width + 0.036;
+  const outH = vp.height + 0.036;
+  const barT = 0.02;
+  const hBarGeo = new THREE.PlaneGeometry(outW, barT);
+  const vBarGeo = new THREE.PlaneGeometry(barT, outH);
+  const outlineMats: THREE.MeshBasicMaterial[] = [];
+
+  for (const [x, y, geo] of [
+    [0, outH * 0.5, hBarGeo],
+    [0, -outH * 0.5, hBarGeo],
+    [-outW * 0.5, 0, vBarGeo],
+    [outW * 0.5, 0, vBarGeo],
+  ] as const) {
+    const mat = new THREE.MeshBasicMaterial({ color: STATUS_COLORS.working });
+    const bar = new THREE.Mesh(geo, mat);
+    bar.position.set(x, y, 0);
+    outlineGroup.add(bar);
+    outlineMats.push(mat);
+    disposables.push(mat);
+  }
+  disposables.push(hBarGeo, vBarGeo);
+
+  // Small activity label tag from NodeState.activity
+  const activityTexture = createVmActivityTexture(anisotropy);
+  const actW = Math.max(vp.width * 1.06, 0.72);
+  const actH = 0.132;
+  const activityGeo = new THREE.PlaneGeometry(actW, actH);
+  const activityMat = new THREE.MeshBasicMaterial({
+    map: activityTexture.texture,
+    transparent: true,
+  });
+  const activityMesh = new THREE.Mesh(activityGeo, activityMat);
+  const placeAbove = vp.row === 0 && hasTwoRows;
+  activityMesh.position.set(
+    0,
+    placeAbove ? vp.height * 0.5 + 0.072 : -vp.height * 0.5 - 0.064,
+    vp.depth * 0.5 + 0.042,
+  );
+  activityMesh.visible = false;
+  group.add(activityMesh);
+  disposables.push(activityGeo, activityMat);
+
+  // Invisible hit-test plane for hover tooltip
+  const hitGeo = new THREE.PlaneGeometry(vp.width + 0.04, vp.height + 0.04);
+  const hitMat = new THREE.MeshBasicMaterial({ visible: false });
+  const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+  hitMesh.position.z = vp.depth * 0.5 + 0.025;
+  hitMesh.userData["nodeId"] = vp.nodeId;
+  group.add(hitMesh);
+  disposables.push(hitGeo, hitMat);
+
+  return {
+    nodeId: vp.nodeId,
+    placement: vp,
+    group,
+    bodyGroup,
+    bodyMat,
+    plateMat,
+    plateTexture,
+    lastPlateKey: `${node.name}|${node.version}|${initIsNew ? "1" : "0"}|${node.lifecycle}|${initFailed ? "1" : "0"}`,
+    ghostLine,
+    ghostMat,
+    outlineGroup,
+    outlineMats,
+    activityMesh,
+    activityMat,
+    activityTexture,
+    lastActivityKey: "",
+    hitMesh,
   };
 }
 
@@ -1428,13 +2073,19 @@ function createServerVisual(
 
   // Nameplate + Version Badge dynamic canvas plate (sized for projector readability)
   const plateTexture = createNodePlateTexture(sp.server.formFactor, shared.anisotropy);
-  const initName = node?.name ?? sp.server.id;
+  const initName = sp.server.name ?? node?.name ?? sp.server.id;
   const initVersion = node?.version ?? snapshot.fromVersion;
   const initIsNew = node
     ? isNodeNewVersion(node, snapshot.fromVersion, snapshot.toVersion)
     : false;
   const initLifecycle = node?.lifecycle ?? "ready";
-  drawNodePlate(plateTexture, initName, initVersion, initIsNew, initLifecycle);
+  let initPlateKey = "";
+  if (node) {
+    drawNodePlate(plateTexture, initName, initVersion, initIsNew, initLifecycle);
+    initPlateKey = `${initName}|${initVersion}|${initIsNew ? "1" : "0"}|${initLifecycle}`;
+  } else {
+    drawHostPlate(plateTexture, initName, sp.server.zone, 0, false);
+  }
 
   const plateHeight =
     sp.server.formFactor === "2U"
@@ -1626,7 +2277,7 @@ function createServerVisual(
     plateMat,
     plateMesh,
     plateTexture,
-    lastPlateKey: `${initName}|${initVersion}|${initIsNew ? "1" : "0"}|${initLifecycle}`,
+    lastPlateKey: initPlateKey,
     healthLedMat,
     identifyLedMat,
     progressGroup,
