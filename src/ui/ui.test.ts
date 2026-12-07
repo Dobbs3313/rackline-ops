@@ -695,7 +695,7 @@ describe("createUI", () => {
       expect(notice.classList.contains("ui-hidden")).toBe(false);
       expect(notice.textContent).toBe("Follow off — press A to follow again");
 
-      vi.advanceTimersByTime(4100);
+      vi.advanceTimersByTime(5100);
       expect(notice.classList.contains("ui-hidden")).toBe(true);
 
       // Notice is immediately dismissed if Follow turns back On

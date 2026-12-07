@@ -417,7 +417,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     followNoticeTimer = setTimeout(() => {
       followNotice.classList.add("ui-hidden");
       followNoticeTimer = null;
-    }, 4000);
+    }, 5000);
   }
 
   function clearFollowNotice(): void {

@@ -80,7 +80,7 @@ export function computeVisualDurations(speed: number): VisualDurations {
   const logSpeed = Math.log10(safeSpeed);
 
   return {
-    podFlightSeconds: clamp(0.95 - 0.28 * logSpeed, 0.22, 0.95),
+    podFlightSeconds: clamp(1.35 - 0.385 * logSpeed, 0.34, 1.35),
     versionFlashSeconds: clamp(0.95 - 0.22 * logSpeed, 0.28, 0.95),
     readyFlashSeconds: clamp(0.85 - 0.20 * logSpeed, 0.25, 0.85),
     drainPulseSeconds: clamp(1.1 - 0.24 * logSpeed, 0.35, 1.1),
