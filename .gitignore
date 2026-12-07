@@ -3,3 +3,5 @@ dist/
 .DS_Store
 .claude/
 agent-briefs/conversations*.txt
+.firebase/
+firebase-debug.log
