@@ -4,7 +4,9 @@ import {
   AvailabilityTracker,
   buildCoreCluster,
   canEvictPod,
+  computeDesiredHealthy,
   DEFAULT_POD_TIMING,
+  DisruptionMonitor,
   evictDrainablePods,
   formatSimDuration,
   placeInitialPods,
@@ -223,5 +225,70 @@ describe("core primitives", () => {
     expect(cluster.pods.filter((p) => p.workloadId === "db")).toHaveLength(2);
     stepPods(20, 20, cluster, DEFAULT_POD_TIMING, events);
     expect(cluster.workloads.find((w) => w.id === "db")?.availableReplicas).toBe(2);
+  });
+
+  it("evaluates disruption at-limit (60m) and below-limit (15m) rules generically", () => {
+    const cluster = buildCoreCluster(makeTestSpec());
+    placeInitialPods(cluster);
+    const appA = cluster.workloads.find((w) => w.id === "app-a")!; // replicas 2, maxUnavailable 1 -> desired 1
+    const db = cluster.workloads.find((w) => w.id === "db")!; // replicas 1, minAvailable 1 -> desired 1
+
+    expect(computeDesiredHealthy(appA)).toBe(1);
+    expect(computeDesiredHealthy(db)).toBe(1);
+
+    // Pre-existing steady state activates at-limit at t=0 for db, not for app-a (2 > 1).
+    const preMonitor = new DisruptionMonitor(cluster.workloads, {
+      atLimitSeconds: 3600,
+      belowLimitSeconds: 900,
+      preExistingAtLimitSeconds: 10800,
+    });
+    const activeAtZero = preMonitor.getActiveConditions(cluster.workloads);
+    expect(activeAtZero).toHaveLength(1);
+    expect(activeAtZero[0]?.workloadId).toBe("db");
+    expect(activeAtZero[0]?.kind).toBe("at-limit");
+    expect(activeAtZero[0]?.firedAtSimSeconds).toBe(-7200);
+
+    // Without pre-existing duration, timers enforce exact 60m and 15m windows.
+    const monitor = new DisruptionMonitor(cluster.workloads);
+
+    // Drop app-a to 1 === desiredHealthy 1 for 59m59s (no fire), then +1s -> at-limit fires.
+    appA.availableReplicas = 1;
+    expect(monitor.step(3599, 3599, cluster.workloads)).toHaveLength(0);
+    const at60m = monitor.step(1, 3600, cluster.workloads);
+    expect(at60m.some((t) => t.workloadId === "app-a" && t.kind === "at-limit" && t.active)).toBe(true);
+    expect(at60m.some((t) => t.workloadId === "db" && t.kind === "at-limit" && t.active)).toBe(true);
+
+    // Dropping app-a below desiredHealthy (0 < 1) resolves at-limit immediately and starts 15m timer.
+    appA.availableReplicas = 0;
+    const dropEvents = monitor.step(1, 3601, cluster.workloads);
+    expect(dropEvents.some((t) => t.workloadId === "app-a" && t.kind === "at-limit" && !t.active)).toBe(true);
+    expect(monitor.step(898, 4499, cluster.workloads)).toHaveLength(0);
+    const belowEvents = monitor.step(1, 4500, cluster.workloads);
+    expect(belowEvents).toEqual([
+      expect.objectContaining({ workloadId: "app-a", kind: "below-limit", active: true }),
+    ]);
+
+    // Recovering app-a resolves below-limit immediately.
+    appA.availableReplicas = 2;
+    const recovered = monitor.step(1, 4501, cluster.workloads);
+    expect(recovered).toEqual([
+      expect.objectContaining({ workloadId: "app-a", kind: "below-limit", active: false }),
+    ]);
+  });
+
+  it("marks pods on failed nodes unavailable so below-limit triggers after 15m", () => {
+    const cluster = buildCoreCluster(makeTestSpec());
+    placeInitialPods(cluster, { db: "w-0" });
+    const monitor = new DisruptionMonitor(cluster.workloads);
+
+    const w0 = cluster.nodes.find((n) => n.id === "w-0")!;
+    setNodeLifecycleState(cluster, w0, "failed");
+    expect(cluster.workloads.find((w) => w.id === "db")?.availableReplicas).toBe(0);
+
+    expect(monitor.step(899, 899, cluster.workloads)).toHaveLength(0);
+    const transitions = monitor.step(1, 900, cluster.workloads);
+    expect(transitions).toEqual([
+      expect.objectContaining({ workloadId: "db", kind: "below-limit", active: true }),
+    ]);
   });
 });

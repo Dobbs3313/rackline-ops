@@ -157,6 +157,10 @@ describe("OpenShiftSimulation", () => {
 
   it("stalls scenario 2 on PDB, progresses masters, fires MCCDrainError at 1h, and compares fixes", () => {
     const simScale = createSimulation("openshift-upgrade", "pdb-blocks-drain", "walkthrough", 10);
+    runUntilStop(simScale, 5_000, 15);
+    expect(simScale.snapshot().pendingDecision?.id).toBe("precheck-pdb-risk");
+    simScale.act({ type: "choose", decisionId: "precheck-pdb-risk", optionId: "proceed-anyway" });
+
     const run = runUntilStop(simScale, 25_000, 15);
     const stalledSnap = simScale.snapshot();
 
@@ -185,7 +189,8 @@ describe("OpenShiftSimulation", () => {
     expect(mccAlertEv).toBeDefined();
     expect(mccAlertEv!.at - drainStartEv!.at).toBe(3600);
     expect(mccAlertEv!.alert.message).toContain("1h0m0s");
-    expect(stalledSnap.alerts.some((a) => a.name === "PodDisruptionBudgetLimit")).toBe(true);
+    expect(stalledSnap.alerts.some((a) => a.name === "PodDisruptionBudgetAtLimit")).toBe(true);
+    expect(stalledSnap.alerts.some((a) => a.name === "PodDisruptionBudgetLimit")).toBe(false);
     expect(stalledSnap.groups.find((g) => g.id === "worker")?.degradedCount).toBe(1);
 
     // Advancing further while stalled makes zero progress.
@@ -203,6 +208,8 @@ describe("OpenShiftSimulation", () => {
 
     // Fix 2: Relax PDB to minAvailable 0 -> finishes, but causes brief postgres outage & lower score.
     const simRelax = createSimulation("openshift-upgrade", "pdb-blocks-drain", "walkthrough", 10);
+    runUntilStop(simRelax, 5_000, 15);
+    simRelax.act({ type: "choose", decisionId: "precheck-pdb-risk", optionId: "proceed-anyway" });
     runUntilStop(simRelax, 25_000, 15);
     simRelax.act({ type: "choose", decisionId: "resolve-pdb-drain", optionId: "relax-pdb-0" });
     runUntilStop(simRelax, 25_000, 30);
@@ -427,9 +434,18 @@ describe("OpenShiftSimulation", () => {
     expect(sim.snapshot().finished).toBe(true);
     expect(steps).toBeLessThan(200);
 
-    // Scenario 2 reaches the 1h MCCDrainError decision cleanly via nextStep() as well.
+    // Scenario 2 reaches pre-check PDB decision, then 1h MCCDrainError decision cleanly via nextStep().
     const sim2 = createSimulation("openshift-upgrade", "pdb-blocks-drain", "walkthrough", 2);
     let steps2 = 0;
+    while (!sim2.snapshot().stalled && !sim2.snapshot().finished && steps2 < 300) {
+      const ev = sim2.nextStep();
+      if (ev.length === 0) break;
+      steps2++;
+    }
+    expect(sim2.snapshot().stalled).toBe(true);
+    expect(sim2.snapshot().pendingDecision?.id).toBe("precheck-pdb-risk");
+
+    sim2.act({ type: "choose", decisionId: "precheck-pdb-risk", optionId: "proceed-anyway" });
     while (!sim2.snapshot().stalled && !sim2.snapshot().finished && steps2 < 300) {
       const ev = sim2.nextStep();
       if (ev.length === 0) break;
@@ -521,5 +537,162 @@ describe("OpenShiftSimulation", () => {
     runUntilStop(sim6b, 25_000, 30);
     expect(sim6b.snapshot().finished).toBe(true);
     expect(sim6b.snapshot().nodes.every((n) => n.version === "4.22.24")).toBe(true);
+  });
+
+  it("fires PodDisruptionBudgetAtLimit at t=0 and never fires PodDisruptionBudgetLimit in scenario 2", () => {
+    for (const mode of ["walkthrough", "challenge"] as const) {
+      const sim = createSimulation("openshift-upgrade", "pdb-blocks-drain", mode, 7);
+      const t0 = sim.snapshot();
+      const atLimit = t0.alerts.find((a) => a.name === "PodDisruptionBudgetAtLimit");
+      expect(atLimit).toBeDefined();
+      expect(atLimit!.severity).toBe("warning");
+      expect(atLimit!.firedAtSimSeconds).toBeLessThanOrEqual(0);
+      expect(atLimit!.message).toMatch(/postgres/i);
+      expect(atLimit!.message).toMatch(/hours/i);
+      expect(t0.alerts.some((a) => a.name === "PodDisruptionBudgetLimit")).toBe(false);
+    }
+
+    // Even when proceeding to 1h MCCDrainError and resolving either way, PodDisruptionBudgetLimit never fires.
+    for (const drainFix of ["scale-postgres-2", "relax-pdb-0"] as const) {
+      const sim = createSimulation("openshift-upgrade", "pdb-blocks-drain", "walkthrough", 7);
+      const run1 = runUntilStop(sim, 5_000, 15);
+      sim.act({ type: "choose", decisionId: "precheck-pdb-risk", optionId: "proceed-anyway" });
+      const run2 = runUntilStop(sim, 25_000, 15);
+      sim.act({ type: "choose", decisionId: "resolve-pdb-drain", optionId: drainFix });
+      const run3 = runUntilStop(sim, 25_000, 30);
+
+      const allEvents = [...run1.events, ...run2.events, ...run3.events];
+      const allSnapshots = [...run1.snapshots, ...run2.snapshots, ...run3.snapshots];
+      expect(
+        allEvents.some((e) => e.type === "alert-fired" && e.alert.name === "PodDisruptionBudgetLimit"),
+      ).toBe(false);
+      expect(
+        allSnapshots.some((s) => s.alerts.some((a) => a.name === "PodDisruptionBudgetLimit")),
+      ).toBe(false);
+      expect(sim.snapshot().finished).toBe(true);
+    }
+  });
+
+  it("surfaces postgres PDB risk at pre-check in scenario 2 walkthrough mode and supports fixing first", () => {
+    const sim = createSimulation("openshift-upgrade", "pdb-blocks-drain", "walkthrough", 3);
+    runUntilStop(sim, 5_000, 15);
+
+    const precheckSnap = sim.snapshot();
+    expect(precheckSnap.currentPhaseId).toBe("pre-checks");
+    expect(precheckSnap.stalled).toBe(true);
+    expect(precheckSnap.pendingDecision?.id).toBe("precheck-pdb-risk");
+    expect(precheckSnap.caption.title + " " + precheckSnap.caption.body).toMatch(/postgres/i);
+    expect(precheckSnap.caption.body).toMatch(/PodDisruptionBudgetAtLimit/i);
+    expect(precheckSnap.pendingDecision?.options.map((o) => o.label)).toEqual([
+      "Proceed anyway (show what happens)",
+      "Fix first: scale postgres to 2",
+    ]);
+
+    // Presenter chooses "Fix first: scale postgres to 2" -> alert clears and upgrade completes with zero stall.
+    sim.act({ type: "choose", decisionId: "precheck-pdb-risk", optionId: "fix-scale-postgres-2" });
+    const postFixRun = runUntilStop(sim, 25_000, 15);
+    const end = sim.snapshot();
+    expect(end.finished).toBe(true);
+    expect(end.alerts).toHaveLength(0);
+    expect(postFixRun.events.some((e) => e.type === "drain-blocked")).toBe(false);
+    expect(
+      postFixRun.events.some((e) => e.type === "alert-fired" && e.alert.name === "MCCDrainError"),
+    ).toBe(false);
+    expect(sim.score().availabilityByWorkload["postgres"]).toBe(1);
+  });
+
+  it("scores fixing postgres at pre-check as best path in scenario 2 challenge mode and explains it in debrief", () => {
+    // Path 1: Fix at pre-check -> highest score (100), zero mistakes, debrief highlights best path.
+    const simFix = createSimulation("openshift-upgrade", "pdb-blocks-drain", "challenge", 5);
+    simFix.act({ type: "choose", decisionId: "select-target-version", optionId: "target-4.22.24" });
+    runUntilStop(simFix, 5_000, 15);
+
+    const precheckSnap = simFix.snapshot();
+    expect(precheckSnap.currentPhaseId).toBe("pre-checks");
+    expect(precheckSnap.pendingDecision?.id).toBe("precheck-pdb-risk");
+    expect(precheckSnap.caption.title + " " + precheckSnap.caption.body).toMatch(/postgres/i);
+
+    simFix.act({ type: "choose", decisionId: "precheck-pdb-risk", optionId: "fix-scale-postgres-2" });
+    runUntilStop(simFix, 25_000, 30);
+    expect(simFix.snapshot().finished).toBe(true);
+
+    const bestScore = simFix.score();
+    expect(bestScore.mistakes).toHaveLength(0);
+    expect(bestScore.sloMet["postgres"]).toBe(true);
+    expect(bestScore.total).toBe(100);
+    expect(bestScore.debrief.some((d) => /best-scoring path/i.test(d.body) && /pre-check/i.test(d.body))).toBe(
+      true,
+    );
+
+    // Path 2: Ignore pre-check warning, scale at 1h drain -> mistake recorded, strictly lower score.
+    const simLateScale = createSimulation("openshift-upgrade", "pdb-blocks-drain", "challenge", 5);
+    simLateScale.act({ type: "choose", decisionId: "select-target-version", optionId: "target-4.22.24" });
+    runUntilStop(simLateScale, 5_000, 15);
+    simLateScale.act({ type: "choose", decisionId: "precheck-pdb-risk", optionId: "proceed-anyway" });
+    runUntilStop(simLateScale, 25_000, 15);
+    expect(simLateScale.snapshot().pendingDecision?.id).toBe("resolve-pdb-drain");
+    simLateScale.act({ type: "choose", decisionId: "resolve-pdb-drain", optionId: "scale-postgres-2" });
+    runUntilStop(simLateScale, 25_000, 30);
+
+    const lateScaleScore = simLateScale.score();
+    expect(lateScaleScore.mistakes).toHaveLength(1);
+    expect(lateScaleScore.total).toBeLessThan(bestScore.total);
+    expect(
+      lateScaleScore.debrief.some((d) => /best-scoring path/i.test(d.body) && /pre-check/i.test(d.body)),
+    ).toBe(true);
+
+    // Path 3: Ignore pre-check warning, relax PDB at 1h drain -> lowest score (mistake + SLO miss).
+    const simRelax = createSimulation("openshift-upgrade", "pdb-blocks-drain", "challenge", 5);
+    simRelax.act({ type: "choose", decisionId: "select-target-version", optionId: "target-4.22.24" });
+    runUntilStop(simRelax, 5_000, 15);
+    simRelax.act({ type: "choose", decisionId: "precheck-pdb-risk", optionId: "proceed-anyway" });
+    runUntilStop(simRelax, 25_000, 15);
+    simRelax.act({ type: "choose", decisionId: "resolve-pdb-drain", optionId: "relax-pdb-0" });
+    runUntilStop(simRelax, 25_000, 30);
+
+    const relaxScore = simRelax.score();
+    expect(relaxScore.sloMet["postgres"]).toBe(false);
+    expect(relaxScore.total).toBeLessThan(lateScaleScore.total);
+  });
+
+  it("fires generic PodDisruptionBudgetLimit after 15m only when healthy < desiredHealthy holds", () => {
+    const customLesson = {
+      ...OPENSHIFT_UPGRADE_LESSON,
+      cluster: {
+        ...OPENSHIFT_UPGRADE_LESSON.cluster,
+        machines: OPENSHIFT_UPGRADE_LESSON.cluster.machines.filter(
+          (m) => m.role === "control-plane" || m.id === "worker-0",
+        ),
+        workloads: [
+          {
+            id: "db",
+            name: "db",
+            kind: "app" as const,
+            replicas: 2,
+            cpuPerReplica: 4,
+            disruption: { kind: "minAvailable" as const, value: 2 },
+            colorIndex: 0,
+            sloTarget: 0.99,
+          },
+        ],
+      },
+    };
+    // Shrink worker-0 to 4 CPU so db-1 starts Pending -> healthy (1) < desiredHealthy (2).
+    customLesson.cluster.machines = customLesson.cluster.machines.map((m) =>
+      m.id === "worker-0" ? { ...m, capacityCpu: 4 } : m,
+    );
+
+    const sim = new OpenShiftSimulation(customLesson, "happy-path", "walkthrough", 1);
+    expect(sim.snapshot().alerts).toHaveLength(0);
+
+    sim.advance(899);
+    expect(sim.snapshot().alerts.some((a) => a.name === "PodDisruptionBudgetLimit")).toBe(false);
+
+    const events = sim.advance(1);
+    expect(
+      events.some((e) => e.type === "alert-fired" && e.alert.name === "PodDisruptionBudgetLimit"),
+    ).toBe(true);
+    const limitAlert = sim.snapshot().alerts.find((a) => a.name === "PodDisruptionBudgetLimit");
+    expect(limitAlert?.severity).toBe("critical");
   });
 });

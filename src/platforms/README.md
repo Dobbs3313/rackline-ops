@@ -8,7 +8,7 @@ Each supported platform lives in its own subdirectory (`src/platforms/<platform>
 Owns generic primitives that have no knowledge of OpenShift, Cloud Foundry, or Kubernetes:
 - **Cluster state (`cluster.ts`)**: builds `NodeState`, `PodState`, `WorkloadState`, `UpdateGroupState`, `RackLayout`, and `ServerLayout` from `ClusterSpec`.
 - **Clock & RNG (`clock.ts`, `rng.ts`)**: tracks `simSeconds` and provides deterministic seedable randomness (`SeededRng`).
-- **Scheduler & disruption rules (`scheduler.ts`)**: places workloads respecting node capacity, schedulability, role exclusion, rack/node spread, and soft update taints (`preferNoSchedule`); enforces `minAvailable` and `maxUnavailable` disruption budgets during drains; drives `terminating → starting/pending → running` transitions.
+- **Scheduler & disruption rules (`scheduler.ts`, `disruption.ts`)**: places workloads respecting node capacity, schedulability, role exclusion, rack/node spread, and soft update taints (`preferNoSchedule`); enforces `minAvailable` and `maxUnavailable` disruption budgets during drains; evaluates continuous at-limit (`healthy === desiredHealthy` for 60m) and below-limit (`healthy < desiredHealthy` for 15m) conditions generically across workloads; drives `terminating → starting/pending → running` transitions.
 - **Availability & scoring (`scoring.ts`)**: integrates per-workload uptime over simulated time, compares against `sloTarget`, and produces `ScoreReport`.
 
 ### `src/platforms/<platform>/` (platform-specific behavior)

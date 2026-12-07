@@ -143,9 +143,21 @@ export function recomputeNodeAllocations(cluster: CoreCluster): void {
 }
 
 export function recomputeWorkloadAvailability(cluster: CoreCluster): void {
+  const unavailableNodeIds = new Set<Id>();
+  for (const node of cluster.nodes) {
+    if (
+      node.lifecycle === "failed" ||
+      node.lifecycle === "rebooting" ||
+      node.lifecycle === "post" ||
+      node.lifecycle === "not-ready"
+    ) {
+      unavailableNodeIds.add(node.id);
+    }
+  }
+
   const runningByWorkload = new Map<Id, number>();
   for (const pod of cluster.pods) {
-    if (pod.phase === "running") {
+    if (pod.phase === "running" && pod.nodeId !== null && !unavailableNodeIds.has(pod.nodeId)) {
       runningByWorkload.set(pod.workloadId, (runningByWorkload.get(pod.workloadId) ?? 0) + 1);
     }
   }
@@ -193,6 +205,7 @@ export function setNodeLifecycleState(
   }
 
   node.healthLed = defaultHealthForLifecycle(nextLifecycle, cluster.degradedNodeIds.has(node.id));
+  recomputeWorkloadAvailability(cluster);
   return prev;
 }
 

@@ -62,6 +62,22 @@ export const OPENSHIFT_CAPTIONS = {
     };
   },
 
+  precheckPdbAtLimit(workloadNames: readonly string[]): Caption {
+    const names = workloadNames.join(", ");
+    return {
+      title: `Pre-check warning: PodDisruptionBudgetAtLimit on ${names}`,
+      body:
+        `"oc adm upgrade recommend" flagged an active PodDisruptionBudgetAtLimit alert on ${names} ` +
+        `that has been firing for hours before this upgrade. Zero disruptions are allowed — draining the worker ` +
+        `hosting ${names} will stall for 1 hour and fire MCCDrainError unless fixed first.`,
+      term: {
+        word: "oc adm upgrade recommend",
+        meaning:
+          "OpenShift's pre-update command that checks critical, node, PDB, image pull, and upgrade precondition alerts before starting.",
+      },
+    };
+  },
+
   cvoResolve(toVersion: string): Caption {
     return {
       title: `CVO resolving target ${toVersion}`,

@@ -9,6 +9,9 @@ import {
   type CoreCluster,
   type DebriefEntry,
   DEFAULT_POD_TIMING,
+  type DisruptionConditionKind,
+  type DisruptionConditionSnapshot,
+  DisruptionMonitor,
   evictDrainablePods,
   formatSimDuration,
   markNodeDegraded,
@@ -63,7 +66,8 @@ export interface OpenShiftTimingConfig extends PodTimingConfig {
   drainRetryShortSeconds: number;
   drainRetryLongSeconds: number;
   drainRetryLongAfterSeconds: number;
-  drainPdbCriticalAlertSeconds: number;
+  pdbAtLimitAlertSeconds: number;
+  pdbLimitAlertSeconds: number;
   drainDegradedSeconds: number;
   writeOsSeconds: number;
   rebootSeconds: number;
@@ -86,7 +90,8 @@ export const DEFAULT_OPENSHIFT_TIMINGS: OpenShiftTimingConfig = {
   drainRetryShortSeconds: 60,
   drainRetryLongSeconds: 300,
   drainRetryLongAfterSeconds: 600,
-  drainPdbCriticalAlertSeconds: 900,
+  pdbAtLimitAlertSeconds: 3600,
+  pdbLimitAlertSeconds: 900,
   drainDegradedSeconds: 3600,
   writeOsSeconds: 120,
   rebootSeconds: 120,
@@ -118,7 +123,6 @@ interface NodeUpdateTracker {
   drainBackoffRemaining: number;
   drainInBackoff: boolean;
   drainBlockedEmitted: boolean;
-  drainPdbCriticalFired: boolean;
   drain1hDegradedFired: boolean;
   // Hardware fault injection (Scenario 4).
   failDuringPost: boolean;
@@ -198,6 +202,7 @@ export class OpenShiftSimulation implements Simulation {
   private readonly cluster: CoreCluster;
   private readonly operators: InternalOperator[];
   private readonly availability: AvailabilityTracker;
+  private readonly disruptionMonitor: DisruptionMonitor;
   private readonly fromVersion: string;
   private readonly finalTargetVersion: string;
   private readonly channel: string;
@@ -222,11 +227,13 @@ export class OpenShiftSimulation implements Simulation {
   private pendingDecision?: Decision;
   private caption: Caption;
 
-  // Challenge state flags
+  // Challenge & precheck state flags
   private challengeVersionChosen = false;
   private challengeRolloutChosen = false;
   private challengeCapacityChosen = false;
   private challengeCanaryChosen = false;
+  private precheckPdbDecided = false;
+  private precheckPdbFixed = false;
   private canaryVerifyElapsed = 0;
   private eusPauseElapsed = 0;
   private workersUnpausedForCanary = false;
@@ -273,6 +280,13 @@ export class OpenShiftSimulation implements Simulation {
     }
 
     this.availability = new AvailabilityTracker(this.cluster.workloads);
+    this.disruptionMonitor = new DisruptionMonitor(this.cluster.workloads, {
+      atLimitSeconds: this.timings.pdbAtLimitAlertSeconds,
+      belowLimitSeconds: this.timings.pdbLimitAlertSeconds,
+      // Steady-state blocking PDBs (e.g., 1 replica with minAvailable 1) have fired for hours pre-upgrade.
+      preExistingAtLimitSeconds: this.timings.pdbAtLimitAlertSeconds + 7200,
+    });
+    this.seedInitialDisruptionAlerts();
     this.initNodeTrackers();
 
     this.stageRemaining = this.timings.precheckSeconds;
@@ -377,7 +391,6 @@ export class OpenShiftSimulation implements Simulation {
         drainBackoffRemaining: 0,
         drainInBackoff: false,
         drainBlockedEmitted: false,
-        drainPdbCriticalFired: false,
         drain1hDegradedFired: false,
         failDuringPost: this.scenarioId === "node-reboot-failure" && node.id === "worker-1",
         postFailureAtElapsed: Math.round(this.timings.postSeconds * 0.35),
@@ -485,6 +498,9 @@ export class OpenShiftSimulation implements Simulation {
       case "configure-rollout":
         this.handleRolloutDecision(action.optionId, at, events);
         break;
+      case "precheck-pdb-risk":
+        this.handlePrecheckPdbDecision(action.optionId, at, events);
+        break;
       case "resolve-pdb-drain":
         this.handlePdbDrainDecision(action.optionId, at, events);
         break;
@@ -507,6 +523,7 @@ export class OpenShiftSimulation implements Simulation {
         break;
     }
 
+    this.syncDisruptionAlerts(0, at, events);
     return events;
   }
 
@@ -586,12 +603,20 @@ export class OpenShiftSimulation implements Simulation {
         at,
         events,
       );
+      this.syncDisruptionAlerts(dt, at, events);
       return;
     }
 
+    const handledInNodes = this.stepStage(dt, at, events);
+    if (!handledInNodes) {
+      this.syncDisruptionAlerts(dt, at, events);
+    }
+  }
+
+  private stepStage(dt: number, at: number, events: SimEvent[]): boolean {
     if (this.stage === "pre-checks") {
       this.stepPreChecks(dt, at, events);
-      return;
+      return false;
     }
 
     if (this.stage === "cvo-resolve") {
@@ -601,7 +626,7 @@ export class OpenShiftSimulation implements Simulation {
         this.stageRemaining = this.timings.cvoSelfUpdateSeconds;
         this.setCaption(OPENSHIFT_CAPTIONS.cvoSelfUpdate(this.activeTargetVersion), at, events);
       }
-      return;
+      return false;
     }
 
     if (this.stage === "cvo-self-update") {
@@ -609,18 +634,17 @@ export class OpenShiftSimulation implements Simulation {
       if (this.stageRemaining <= 1e-6) {
         this.enterOperatorsStage(at, events);
       }
-      return;
+      return false;
     }
 
     if (this.stage === "operators") {
       this.stepOperators(dt, at, events);
-      return;
+      return false;
     }
 
     if (this.stage === "nodes") {
       // Keep machine-config operator elapsed counter ticking while masters update.
-      this.stepNodes(dt, at, events);
-      return;
+      return this.stepNodes(dt, at, events);
     }
 
     if (this.stage === "canary-verify") {
@@ -638,7 +662,7 @@ export class OpenShiftSimulation implements Simulation {
           events,
         );
       }
-      return;
+      return false;
     }
 
     if (this.stage === "eus-between-hops") {
@@ -647,6 +671,7 @@ export class OpenShiftSimulation implements Simulation {
         this.startEusHop2(at, events);
       }
     }
+    return false;
   }
 
   private stepPreChecks(dt: number, at: number, events: SimEvent[]): void {
@@ -692,11 +717,26 @@ export class OpenShiftSimulation implements Simulation {
 
     this.stageRemaining -= dt;
     if (this.stageRemaining <= 1e-6) {
-      this.setCaption(
-        OPENSHIFT_CAPTIONS.prechecksPassed(this.fromVersion, this.activeTargetVersion),
-        at,
-        events,
-      );
+      if (!this.precheckPdbDecided) {
+        const atLimit = this.disruptionMonitor
+          .getActiveConditions(this.cluster.workloads)
+          .filter((c) => c.kind === "at-limit");
+        if (atLimit.length > 0) {
+          this.openPrecheckPdbDecision(atLimit, at, events);
+          return;
+        }
+      }
+
+      if (this.precheckPdbFixed) {
+        this.syncDisruptionAlerts(0, at, events);
+      }
+      if (!this.precheckPdbDecided || this.precheckPdbFixed) {
+        this.setCaption(
+          OPENSHIFT_CAPTIONS.prechecksPassed(this.fromVersion, this.activeTargetVersion),
+          at,
+          events,
+        );
+      }
       this.enterCvoResolve(at, events);
     }
   }
@@ -841,7 +881,6 @@ export class OpenShiftSimulation implements Simulation {
           tracker.phase = "idle";
           tracker.drainElapsed = 0;
           tracker.drainBlockedEmitted = false;
-          tracker.drainPdbCriticalFired = false;
           tracker.drain1hDegradedFired = false;
           node.targetVersion = this.activeTargetVersion;
         }
@@ -855,7 +894,7 @@ export class OpenShiftSimulation implements Simulation {
     this.scheduleEligibleNodes(at, events);
   }
 
-  private stepNodes(dt: number, at: number, events: SimEvent[]): void {
+  private stepNodes(dt: number, at: number, events: SimEvent[]): boolean {
     // Tick machine-config slow timer if master rollout is still active.
     const mco = this.operators.find((o) => o.state.id === "machine-config");
     if (mco && !mco.doneForTarget) {
@@ -885,7 +924,7 @@ export class OpenShiftSimulation implements Simulation {
       this.isGroupUpdated("worker-canary", this.activeTargetVersion)
     ) {
       this.handleCanaryCompleted(at, events);
-      return;
+      return false;
     }
 
     // Check Scenario 6b EUS control-plane hop transitions.
@@ -896,11 +935,11 @@ export class OpenShiftSimulation implements Simulation {
     ) {
       if (this.eusHop === 1) {
         this.handleEusHop1Completed(at, events);
-        return;
+        return false;
       }
       if (this.eusHop === 2) {
         this.handleEusHop2Completed(at, events);
-        return;
+        return false;
       }
     }
 
@@ -914,16 +953,18 @@ export class OpenShiftSimulation implements Simulation {
     const allPodsRunning = this.cluster.pods.every((p) => p.phase === "running");
 
     if (allNodesDone && allOperatorsDone && allPodsRunning) {
+      this.syncDisruptionAlerts(dt, at, events);
       this.finished = true;
       this.stalled = false;
       this.stage = "finished";
       this.setCaption(OPENSHIFT_CAPTIONS.finishedSuccess(this.finalTargetVersion), at, events);
       events.push({ type: "finished", at, success: true });
-      return;
+      return true;
     }
 
     // Check if all non-finished pools are halted / blocked (e.g. Scenario 4 while master already finished).
     this.checkGlobalStall(at, events);
+    return false;
   }
 
   private orderedGroupNodeIds(groupId: Id): Id[] {
@@ -991,7 +1032,6 @@ export class OpenShiftSimulation implements Simulation {
     tracker.drainBackoffRemaining = 0;
     tracker.drainInBackoff = false;
     tracker.drainBlockedEmitted = false;
-    tracker.drainPdbCriticalFired = false;
     tracker.drain1hDegradedFired = false;
     tracker.postElapsed = 0;
 
@@ -1161,25 +1201,7 @@ export class OpenShiftSimulation implements Simulation {
   ): void {
     tracker.drainElapsed += dt;
 
-    // Alert thresholds per docs/openshift-upgrade-facts.md.
-    if (
-      !tracker.drainPdbCriticalFired &&
-      tracker.drainElapsed >= this.timings.drainPdbCriticalAlertSeconds - 1e-6
-    ) {
-      tracker.drainPdbCriticalFired = true;
-      this.fireAlert(
-        {
-          id: `pdb-limit-${node.id}`,
-          name: "PodDisruptionBudgetLimit",
-          severity: "critical",
-          message: `PodDisruptionBudget has zero allowed disruptions while draining ${node.name} for 15m.`,
-          firedAtSimSeconds: at,
-          nodeId: node.id,
-        },
-        events,
-      );
-    }
-
+    // 1h drain timeout threshold per docs/openshift-upgrade-facts.md.
     if (
       !tracker.drain1hDegradedFired &&
       tracker.drainElapsed >= this.timings.drainDegradedSeconds - 1e-6
@@ -1195,18 +1217,6 @@ export class OpenShiftSimulation implements Simulation {
 
       this.fireAlert(
         {
-          id: `pdb-at-limit-${node.id}`,
-          name: "PodDisruptionBudgetAtLimit",
-          severity: "warning",
-          message: `PodDisruptionBudget has remained at its minimum limit for 60m on ${node.name}.`,
-          firedAtSimSeconds: at,
-          nodeId: node.id,
-        },
-        events,
-      );
-
-      this.fireAlert(
-        {
           id: `mcc-drain-error-${node.id}`,
           name: "MCCDrainError",
           severity: "warning",
@@ -1217,7 +1227,9 @@ export class OpenShiftSimulation implements Simulation {
         events,
       );
 
-      const blockerPod = this.cluster.pods.find((p) => p.nodeId === node.id);
+      const blockerPod = this.cluster.pods.find(
+        (p) => p.nodeId === node.id && p.phase !== "terminating",
+      );
       const blockerName =
         this.cluster.workloads.find((w) => w.id === blockerPod?.workloadId)?.name ?? "workload";
       this.setCaption(OPENSHIFT_CAPTIONS.drainTimedOut1h(node.name, blockerName), at, events);
@@ -1812,9 +1824,157 @@ export class OpenShiftSimulation implements Simulation {
     const mco = this.operators.find((o) => o.state.id === "machine-config");
     if (mco) mco.state.message = undefined;
     this.resolveAlert(`mcc-drain-error-${worker0.id}`, at, events);
-    this.resolveAlert(`pdb-limit-${worker0.id}`, at, events);
-    this.resolveAlert(`pdb-at-limit-${worker0.id}`, at, events);
     events.push({ type: "group-updated", at, groupId: worker0.groupId });
+  }
+
+  private openPrecheckPdbDecision(
+    atLimitConditions: readonly DisruptionConditionSnapshot[],
+    at: number,
+    events: SimEvent[],
+  ): void {
+    const primary = atLimitConditions[0]!;
+    const workloadNames = atLimitConditions.map((c) => c.workloadName);
+    const targetReplicas = Math.max(2, primary.desiredHealthy + 1);
+    const fixOptionId = `fix-scale-${primary.workloadId}-${targetReplicas}`;
+    const fixLabel = `Fix first: scale ${primary.workloadName} to ${targetReplicas}`;
+
+    this.stalled = true;
+    this.setCaption(OPENSHIFT_CAPTIONS.precheckPdbAtLimit(workloadNames), at, events);
+
+    const prompt =
+      `oc adm upgrade recommend flagged PodDisruptionBudgetAtLimit on ${workloadNames.join(", ")} ` +
+      `(${primary.currentHealthy} replica, minAvailable: ${primary.desiredHealthy}, firing for hours). ` +
+      `Zero voluntary disruptions are allowed; draining its worker will stall. How do you proceed?`;
+
+    const options =
+      this.mode === "walkthrough"
+        ? [
+            {
+              id: "proceed-anyway",
+              label: "Proceed anyway (show what happens)",
+              detail:
+                `Start the upgrade with PodDisruptionBudgetAtLimit active so worker-0 stalls on ${primary.workloadName} ` +
+                `and fires MCCDrainError at 1 hour.`,
+            },
+            {
+              id: fixOptionId,
+              label: fixLabel,
+              detail:
+                `Scale ${primary.workloadName} to ${targetReplicas} replicas before upgrading so the PDB allows ` +
+                `eviction with zero downtime.`,
+            },
+          ]
+        : [
+            {
+              id: fixOptionId,
+              label: fixLabel,
+              detail:
+                `Best-scoring path: scales ${primary.workloadName} to ${targetReplicas} replicas during pre-checks ` +
+                `so PodDisruptionBudgetAtLimit clears and drains proceed with zero stall or outage.`,
+            },
+            {
+              id: "proceed-anyway",
+              label: "Proceed anyway",
+              detail:
+                `Ignore the oc adm upgrade recommend warning. Draining the node hosting ${primary.workloadName} ` +
+                `will stall for 1 hour and fire MCCDrainError.`,
+            },
+          ];
+
+    this.openDecision(
+      {
+        id: "precheck-pdb-risk",
+        prompt,
+        options,
+      },
+      at,
+      events,
+    );
+  }
+
+  private handlePrecheckPdbDecision(optionId: Id, at: number, events: SimEvent[]): void {
+    const atLimit = this.disruptionMonitor
+      .getActiveConditions(this.cluster.workloads)
+      .filter((c) => c.kind === "at-limit");
+
+    if (optionId.startsWith("fix-scale-")) {
+      this.precheckPdbDecided = true;
+      this.precheckPdbFixed = true;
+      this.pendingDecision = undefined;
+      this.stalled = false;
+
+      const scaledNames: string[] = [];
+      for (const cond of atLimit) {
+        const targetReplicas = Math.max(2, cond.desiredHealthy + 1);
+        scaleWorkload(cond.workloadId, targetReplicas, at, this.cluster, this.timings, events, this.rng);
+        scaledNames.push(`${cond.workloadName} to ${targetReplicas}`);
+      }
+      const summary = scaledNames.length > 0 ? scaledNames.join(", ") : "postgres to 2";
+
+      this.decisionLog.push({
+        title: `Pre-check Decision: Fixed PDB Risk (Scaled ${summary})`,
+        body:
+          `Best-scoring path! You caught the PodDisruptionBudgetAtLimit alert via oc adm upgrade recommend during pre-checks ` +
+          `and scaled ${summary} replicas before starting the upgrade — avoiding a 1-hour worker drain stall (MCCDrainError) ` +
+          `and preserving 100% SLO availability.`,
+      });
+      this.setCaption(
+        {
+          title: `Pre-check fix: scaling ${summary} replicas`,
+          body:
+            `Adding spare capacity before the upgrade clears PodDisruptionBudgetAtLimit so node drains proceed with zero outage.`,
+        },
+        at,
+        events,
+      );
+      this.stageRemaining = Math.max(1, this.timings.startingSeconds);
+      return;
+    }
+
+    if (optionId === "proceed-anyway") {
+      this.precheckPdbDecided = true;
+      this.precheckPdbFixed = false;
+      this.pendingDecision = undefined;
+      this.stalled = false;
+
+      const names = atLimit.map((c) => c.workloadName).join(", ") || "postgres";
+      const scaleTargets =
+        atLimit.map((c) => `${c.workloadName} to ${Math.max(2, c.desiredHealthy + 1)}`).join(", ") ||
+        "postgres to 2";
+      if (this.mode === "challenge") {
+        this.mistakes.push({
+          decisionId: "precheck-pdb-risk",
+          note:
+            `Ignored PodDisruptionBudgetAtLimit pre-check alert on ${names}; fixing it at pre-check (scaling ${scaleTargets}) ` +
+            `is the best-scoring path to avoid a 1-hour drain stall and MCCDrainError.`,
+        });
+        this.decisionLog.push({
+          title: "Pre-check Decision: Proceeded Past PDB Warning",
+          body:
+            `You ignored the PodDisruptionBudgetAtLimit alert flagged by oc adm upgrade recommend on ${names}. ` +
+            `Fixing it at pre-check (scaling ${scaleTargets}) is the best-scoring path because it avoids the 1-hour MCCDrainError stall ` +
+            `and mid-upgrade intervention.`,
+        });
+      } else {
+        this.decisionLog.push({
+          title: "Pre-check Decision: Proceeded with PDB Warning (Demo)",
+          body:
+            `Proceeded with PodDisruptionBudgetAtLimit active on ${names} to demonstrate how a blocking PDB stalls worker drain ` +
+            `and triggers MCCDrainError after 1 hour.`,
+        });
+      }
+
+      this.setCaption(
+        {
+          title: `Proceeding despite ${names} PodDisruptionBudgetAtLimit warning`,
+          body:
+            `Starting the upgrade while ${names} has zero allowed disruptions. Watch worker-0 stall when drain reaches ${names}.`,
+        },
+        at,
+        events,
+      );
+      this.stageRemaining = 10;
+    }
   }
 
   private handleCapacityDecision(optionId: Id, at: number, events: SimEvent[]): void {
@@ -2001,6 +2161,70 @@ export class OpenShiftSimulation implements Simulation {
   private setCaption(caption: Caption, at: number, events: SimEvent[]): void {
     this.caption = caption;
     events.push({ type: "caption", at, caption });
+  }
+
+  private alertIdForDisruption(workloadId: Id, kind: DisruptionConditionKind): Id {
+    return kind === "at-limit" ? `pdb-at-limit-${workloadId}` : `pdb-limit-${workloadId}`;
+  }
+
+  private buildDisruptionAlert(cond: {
+    workloadId: Id;
+    workloadName: string;
+    kind: DisruptionConditionKind;
+    expectedPods: number;
+    currentHealthy: number;
+    desiredHealthy: number;
+    firedAtSimSeconds: number;
+  }): AlertState {
+    if (cond.kind === "at-limit") {
+      const preExisting = cond.firedAtSimSeconds < 0;
+      return {
+        id: this.alertIdForDisruption(cond.workloadId, "at-limit"),
+        name: "PodDisruptionBudgetAtLimit",
+        severity: "warning",
+        message: preExisting
+          ? `PodDisruptionBudget for ${cond.workloadName} has been at its limit for hours (${cond.currentHealthy}/${cond.expectedPods} healthy, desired healthy ${cond.desiredHealthy}) — zero voluntary disruptions allowed.`
+          : `PodDisruptionBudget for ${cond.workloadName} has remained at its limit for 60m (${cond.currentHealthy}/${cond.expectedPods} healthy, desired healthy ${cond.desiredHealthy}) — zero voluntary disruptions allowed.`,
+        firedAtSimSeconds: cond.firedAtSimSeconds,
+      };
+    }
+
+    return {
+      id: this.alertIdForDisruption(cond.workloadId, "below-limit"),
+      name: "PodDisruptionBudgetLimit",
+      severity: "critical",
+      message: `PodDisruptionBudget for ${cond.workloadName} is not satisfied for 15m (${cond.currentHealthy}/${cond.expectedPods} healthy < desired healthy ${cond.desiredHealthy}).`,
+      firedAtSimSeconds: cond.firedAtSimSeconds,
+    };
+  }
+
+  private seedInitialDisruptionAlerts(): void {
+    for (const cond of this.disruptionMonitor.getActiveConditions(this.cluster.workloads)) {
+      const alert = this.buildDisruptionAlert({
+        workloadId: cond.workloadId,
+        workloadName: cond.workloadName,
+        kind: cond.kind,
+        expectedPods: cond.expectedPods,
+        currentHealthy: cond.currentHealthy,
+        desiredHealthy: cond.desiredHealthy,
+        firedAtSimSeconds: cond.firedAtSimSeconds ?? 0,
+      });
+      if (!this.alerts.some((a) => a.id === alert.id)) {
+        this.alerts.push(alert);
+      }
+    }
+  }
+
+  private syncDisruptionAlerts(dt: number, at: number, events: SimEvent[]): void {
+    const transitions = this.disruptionMonitor.step(dt, at, this.cluster.workloads);
+    for (const tr of transitions) {
+      const alertId = this.alertIdForDisruption(tr.workloadId, tr.kind);
+      if (tr.active) {
+        this.fireAlert(this.buildDisruptionAlert(tr), events);
+      } else {
+        this.resolveAlert(alertId, at, events);
+      }
+    }
   }
 
   private fireAlert(alert: AlertState, events: SimEvent[]): void {
