@@ -7,12 +7,16 @@ import {
   formatDurationSince,
   groupComponents,
   pluralize,
+  resolveFollowForRun,
   resolveKeyAction,
   summarizeAlerts,
   summarizeControlPlane,
   summarizeGroups,
   summarizeOperationLog,
   summarizeWorkloads,
+  toggleFollowState,
+  turnFollowOffOnManualCamera,
+  type FollowState,
 } from "./viewModel";
 
 function makeSnapshot(overrides: Partial<ClusterSnapshot> = {}): ClusterSnapshot {
@@ -523,5 +527,59 @@ describe("debrief and keyboard resolution", () => {
     expect(logRows[0]!.level).toBe("info");
     expect(logRows[1]!.icon).toBe("warning");
     expect(logRows[2]!.icon).toBe("error");
+  });
+
+  it("handles A shortcut, auto-off on manual camera actions, and session persistence for Follow", () => {
+    const scenarios = [
+      { id: "happy", title: "Happy path", summary: "ok", hotkey: "1" },
+    ];
+    expect(
+      resolveKeyAction({
+        key: "a",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "run",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toEqual({ type: "toggle-auto-follow" });
+    expect(
+      resolveKeyAction({
+        key: "A",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "run",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toEqual({ type: "toggle-auto-follow" });
+
+    // Initial session defaults: walkthrough = true, challenge = false
+    let state: FollowState = { autoFollow: true, hasUserPreference: false };
+    expect(resolveFollowForRun(state, "walkthrough")).toBe(true);
+    expect(resolveFollowForRun(state, "challenge")).toBe(false);
+
+    // Manual camera preset or orbit turns Follow off once and remembers the setting
+    const firstManual = turnFollowOffOnManualCamera(state);
+    expect(firstManual.becameOff).toBe(true);
+    expect(firstManual.next.autoFollow).toBe(false);
+    expect(resolveFollowForRun(firstManual.next, "walkthrough")).toBe(false);
+
+    // Subsequent manual zoom/pan while already off does not re-emit the notice
+    const repeatManual = turnFollowOffOnManualCamera(firstManual.next);
+    expect(repeatManual.becameOff).toBe(false);
+    expect(repeatManual.next.autoFollow).toBe(false);
+
+    // Pressing A / clicking toggle turns Follow back on and remembers across challenge/restart
+    state = toggleFollowState(repeatManual.next);
+    expect(state.autoFollow).toBe(true);
+    expect(resolveFollowForRun(state, "challenge")).toBe(true);
+    expect(resolveFollowForRun(state, "walkthrough")).toBe(true);
   });
 });

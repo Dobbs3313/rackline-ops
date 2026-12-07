@@ -31,6 +31,11 @@ import {
 
 const SPEED_OPTIONS = [1, 10, 60, 300] as const;
 
+export interface ExtendedUIController extends UIController {
+  showFollowNotice(message: string): void;
+  clearFollowNotice(): void;
+}
+
 const CAMERA_PRESETS: readonly { id: CameraPreset; label: string }[] = [
   { id: "room", label: "Whole room" },
   { id: "control-plane", label: "Control plane" },
@@ -109,7 +114,7 @@ function formatSimEventSummary(event: SimEvent, vocab?: PlatformVocabulary): str
   }
 }
 
-export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
+export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIController {
   const shell = el("div", "ui-shell");
   root.replaceChildren(shell);
 
@@ -392,12 +397,36 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
     syncRightPanelMode();
   });
 
-  // Center Area (Clear over 3D scene; hosts Decision Dialog when pendingDecision exists)
+  // Center Area (Clear over 3D scene; hosts Decision Dialog & follow notice)
   const centerArea = el("div", "hud-center");
+  const followNotice = el("div", "follow-notice ui-hidden");
+  followNotice.setAttribute("role", "status");
+  followNotice.setAttribute("aria-live", "polite");
   const decisionDialog = el("div", "decision-dialog ui-hidden");
   decisionDialog.setAttribute("role", "dialog");
   decisionDialog.setAttribute("aria-modal", "false");
-  centerArea.appendChild(decisionDialog);
+  centerArea.append(followNotice, decisionDialog);
+  let followNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function showFollowNotice(message: string): void {
+    if (followNoticeTimer !== null) {
+      clearTimeout(followNoticeTimer);
+    }
+    followNotice.textContent = message;
+    followNotice.classList.remove("ui-hidden");
+    followNoticeTimer = setTimeout(() => {
+      followNotice.classList.add("ui-hidden");
+      followNoticeTimer = null;
+    }, 4000);
+  }
+
+  function clearFollowNotice(): void {
+    if (followNoticeTimer !== null) {
+      clearTimeout(followNoticeTimer);
+      followNoticeTimer = null;
+    }
+    followNotice.classList.add("ui-hidden");
+  }
 
   // Bottom Area (Operation Log + Caption + Timeline + Controls)
   const bottomArea = el("footer", "hud-bottom");
@@ -568,7 +597,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
 
   const autoFollowBtn = el("button", "ui-btn ui-btn-compact");
   autoFollowBtn.type = "button";
-  autoFollowBtn.title = "Toggle automatic camera follow on active node";
+  autoFollowBtn.title = "Toggle automatic camera follow on active node (A)";
   autoFollowBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(autoFollowBtn, ev);
     cb.onToggleAutoFollow();
@@ -815,6 +844,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       ["L", "Op Log"],
       ["1-9", "Scenario"],
       ["R", "Restart"],
+      ["A", "Follow"],
       ["C", "Captions"],
       ["F", "Fullscreen"],
       ["Esc", "Title"],
@@ -1613,9 +1643,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
     autoFollowBtn.replaceChildren(
       createIcon("follow"),
       el("span", undefined, `Follow: ${playback.autoFollow ? "On" : "Off"}`),
+      el("kbd", "ui-kbd", "A"),
     );
     autoFollowBtn.classList.toggle("ui-btn-success-active", playback.autoFollow);
     autoFollowBtn.setAttribute("aria-pressed", String(playback.autoFollow));
+    if (playback.autoFollow) {
+      clearFollowNotice();
+    }
 
     captionsBtn.replaceChildren(
       createIcon("captions"),
@@ -1887,6 +1921,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
         }
         cb.onRestart();
         break;
+      case "toggle-auto-follow":
+        cb.onToggleAutoFollow();
+        break;
       case "toggle-captions":
         cb.onToggleCaptions();
         break;
@@ -1929,6 +1966,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
 
   return {
     showTitle(nextLessons: LessonDefinition[]): void {
+      clearFollowNotice();
       lessons = nextLessons;
       if (!lessons.some((l) => l.id === titleSelectedLessonId && l.available)) {
         const firstAvailable = lessons.find((l) => l.available);
@@ -2030,12 +2068,16 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       }
     },
 
+    showFollowNotice,
+    clearFollowNotice,
+
     showDebrief(report: ScoreReport): void {
       setScreen("debrief");
       renderDebriefScreen(report);
     },
 
     dispose(): void {
+      clearFollowNotice();
       if (typeof document !== "undefined") {
         document.removeEventListener("keydown", onKeyDown);
         document.removeEventListener("fullscreenchange", onFullscreenChange);

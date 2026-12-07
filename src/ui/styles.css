@@ -1175,11 +1175,30 @@
 
 .hud-center {
   grid-area: center;
+  position: relative;
   pointer-events: none;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 8px;
+}
+
+.follow-notice {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 20;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(10, 15, 28, 0.92);
+  border: 1px solid rgba(125, 211, 252, 0.45);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  color: #e0f2fe;
+  font-size: clamp(12px, 0.92vw, 17px);
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .decision-dialog {
@@ -1342,7 +1361,7 @@
 }
 
 .op-log-compact .op-log-list {
-  max-height: clamp(58px, 6.2vh, 88px);
+  max-height: clamp(54px, 5.6vh, 80px);
 }
 
 .op-log-expanded .op-log-list {
@@ -1413,7 +1432,7 @@
   border-radius: var(--ui-radius);
   box-shadow: var(--ui-shadow);
   backdrop-filter: blur(10px);
-  padding: clamp(10px, 0.9vw, 18px) clamp(14px, 1.2vw, 24px);
+  padding: clamp(8px, 0.78vw, 15px) clamp(14px, 1.2vw, 24px);
   display: flex;
   flex-wrap: wrap;
   align-items: stretch;

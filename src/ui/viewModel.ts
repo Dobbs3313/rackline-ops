@@ -6,6 +6,7 @@ import {
   type ComponentState,
   type Id,
   type LogLine,
+  type Mode,
   type NodeLifecycle,
   type NodeState,
   type PlatformVocabulary,
@@ -191,6 +192,7 @@ export type KeyAction =
   | { type: "play-pause" }
   | { type: "next-step" }
   | { type: "restart" }
+  | { type: "toggle-auto-follow" }
   | { type: "toggle-captions" }
   | { type: "toggle-fullscreen" }
   | { type: "toggle-left-panel" }
@@ -199,6 +201,35 @@ export type KeyAction =
   | { type: "exit-to-title" }
   | { type: "select-scenario"; scenarioId: Id }
   | { type: "select-title-scenario"; scenarioId: Id };
+
+export interface FollowState {
+  autoFollow: boolean;
+  hasUserPreference: boolean;
+}
+
+export function resolveFollowForRun(state: FollowState, mode: Mode): boolean {
+  return state.hasUserPreference ? state.autoFollow : mode === "walkthrough";
+}
+
+export function toggleFollowState(state: FollowState): FollowState {
+  return {
+    autoFollow: !state.autoFollow,
+    hasUserPreference: true,
+  };
+}
+
+export function turnFollowOffOnManualCamera(state: FollowState): {
+  next: FollowState;
+  becameOff: boolean;
+} {
+  if (!state.autoFollow) {
+    return { next: state, becameOff: false };
+  }
+  return {
+    next: { autoFollow: false, hasUserPreference: true },
+    becameOff: true,
+  };
+}
 
 export interface KeyContext {
   key: string;
@@ -993,6 +1024,9 @@ export function resolveKeyAction(ctx: KeyContext): KeyAction | null {
   }
   if (ctx.key === "r" || ctx.key === "R") {
     return { type: "restart" };
+  }
+  if (ctx.key === "a" || ctx.key === "A") {
+    return { type: "toggle-auto-follow" };
   }
   if (ctx.key === "c" || ctx.key === "C") {
     return { type: "toggle-captions" };
