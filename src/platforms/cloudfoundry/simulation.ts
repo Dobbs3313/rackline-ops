@@ -346,7 +346,7 @@ export class CloudFoundrySimulation implements Simulation {
           this.fireAlert(
             {
               id: `bosh-canary-fail-${vm.id}`,
-              name: "BoshInstanceFailing",
+              name: "bosh instances: failing",
               severity: "critical",
               message: `Error: '${vm.name}' is not running after update. Review logs for failed jobs: ${failedJob}`,
               firedAtSimSeconds: at,
@@ -372,7 +372,7 @@ export class CloudFoundrySimulation implements Simulation {
           this.fireAlert(
             {
               id: `bosh-unresponsive-${vm.id}`,
-              name: "BoshUnresponsiveAgent",
+              name: "bosh instances: unresponsive agent",
               severity: "critical",
               message: `Timed out pinging VM '${vmCid}' with agent '${agentId}' after 600 seconds (${vm.name} on ${hostName}).`,
               firedAtSimSeconds: at,
