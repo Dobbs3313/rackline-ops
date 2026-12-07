@@ -11,6 +11,7 @@ import {
   summarizeAlerts,
   summarizeControlPlane,
   summarizeGroups,
+  summarizeOperationLog,
   summarizeWorkloads,
 } from "./viewModel";
 
@@ -431,5 +432,96 @@ describe("debrief and keyboard resolution", () => {
         scenarios,
       }),
     ).toEqual({ type: "toggle-right-panel" });
+
+    expect(
+      resolveKeyAction({
+        key: "l",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "run",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toEqual({ type: "toggle-operation-log" });
+  });
+
+  it("summarizes BOSH VM lifecycles, group canary/AZ rollout details, pod phases, and operation logs", () => {
+    const snap = makeSnapshot({
+      platformId: "cloudfoundry",
+      platformName: "Cloud Foundry",
+      toVersion: "11.0.5",
+      vocabulary: {
+        node: "VM",
+        group: "Instance group",
+        component: "Tile",
+        drain: "Drain",
+        disruptionRule: "none (Diego evacuation)",
+        host: "vSphere host",
+        workloadInstance: "App instance",
+        operation: "Apply Changes",
+      },
+      datacenter: {
+        racks: [{ id: "rack-a", label: "Rack A", zone: "z1", floorIndex: 0, heightU: 42 }],
+        servers: [{ id: "esxi-a1", name: "esxi-a1", rackId: "rack-a", slotU: 20, formFactor: "2U", model: "2U", zone: "z1" }],
+      },
+      nodes: [
+        { id: "n0", name: "diego_cell/0", role: "worker", groupId: "diego", lifecycle: "recreating", schedulable: false, version: "10.4.11", targetVersion: "11.0.5", power: "off", healthLed: "amber", capacityCpu: 16, allocatedCpu: 0, hostServerId: "esxi-a1", zone: "z1", activity: "creating VM" },
+        { id: "n1", name: "diego_cell/1", role: "worker", groupId: "diego", lifecycle: "stopping", schedulable: false, version: "10.4.11", targetVersion: "11.0.5", power: "on", healthLed: "amber", capacityCpu: 16, allocatedCpu: 0, hostServerId: "esxi-a1", zone: "z2", activity: "stopping jobs" },
+        { id: "n2", name: "diego_cell/2", role: "worker", groupId: "diego", lifecycle: "starting", schedulable: false, version: "11.0.5", targetVersion: "11.0.5", power: "on", healthLed: "amber", capacityCpu: 16, allocatedCpu: 4, hostServerId: "esxi-a1", zone: "z2", activity: "starting jobs" },
+      ],
+      groups: [
+        { id: "canary-grp", name: "canary_group", maxUnavailable: 1, paused: false, nodeIds: ["n0"], updatedCount: 0, updatingCount: 1, degradedCount: 0, order: 1, canaries: 1, serial: true, phase: "canaries", currentZone: "z1" },
+        { id: "diego", name: "diego_cell", maxUnavailable: 3, paused: false, nodeIds: ["n0", "n1", "n2"], updatedCount: 0, updatingCount: 1, degradedCount: 0, order: 2, canaries: 1, phase: "rolling", currentZone: "z2" },
+      ],
+      workloads: [
+        { id: "app", name: "storefront", kind: "app", replicas: 3, cpuPerReplica: 2, colorIndex: 0, availableReplicas: 2 },
+      ],
+      pods: [
+        { id: "p1", workloadId: "app", nodeId: "n0", phase: "evacuating" },
+        { id: "p2", workloadId: "app", nodeId: "n2", phase: "starting" },
+        { id: "p3", workloadId: "app", nodeId: null, phase: "pending", reason: "insufficient resources: memory" },
+      ],
+      operationLog: [
+        { at: 10, text: "Preparing deployment" },
+        { at: 20, level: "warning", text: "Placement warning" },
+        { at: 30, level: "error", text: "Error: rep failed" },
+      ],
+    });
+
+    const groups = summarizeGroups(snap);
+    expect(groups[0]!.rolloutDetailText).toBe("canary in z1");
+    expect(groups[1]!.rolloutDetailText).toBe("z2: 2 of 2 in flight");
+    expect(groups[1]!.nodes[0]!.phaseLabel).toBe("Recreating VM");
+    expect(groups[1]!.nodes[1]!.phaseLabel).toBe("Stopping jobs");
+    expect(groups[1]!.nodes[2]!.phaseLabel).toBe("Starting jobs");
+    expect(groups[1]!.nodes[0]!.hostName).toBe("esxi-a1");
+
+    const oneOfThreeSnap = makeSnapshot({
+      ...snap,
+      nodes: [
+        { id: "n0", name: "diego_cell/0", role: "worker", groupId: "diego", lifecycle: "ready", schedulable: true, version: "11.0.5", power: "on", healthLed: "green", capacityCpu: 16, allocatedCpu: 4, hostServerId: "esxi-a1", zone: "z2" },
+        { id: "n1", name: "diego_cell/1", role: "worker", groupId: "diego", lifecycle: "stopping", schedulable: false, version: "10.4.11", power: "on", healthLed: "amber", capacityCpu: 16, allocatedCpu: 0, hostServerId: "esxi-a1", zone: "z2" },
+        { id: "n2", name: "diego_cell/2", role: "worker", groupId: "diego", lifecycle: "ready", schedulable: true, version: "10.4.11", power: "on", healthLed: "green", capacityCpu: 16, allocatedCpu: 4, hostServerId: "esxi-a1", zone: "z2" },
+      ],
+      groups: [
+        { id: "diego", name: "diego_cell", maxUnavailable: 3, paused: false, nodeIds: ["n0", "n1", "n2"], updatedCount: 1, updatingCount: 1, degradedCount: 0, order: 2, canaries: 1, phase: "rolling", currentZone: "z2" },
+      ],
+    });
+    expect(summarizeGroups(oneOfThreeSnap)[0]!.rolloutDetailText).toBe("z2: 1 of 3 in flight");
+
+    const workloads = summarizeWorkloads(snap);
+    expect(workloads[0]!.evacuatingCount).toBe(1);
+    expect(workloads[0]!.startingCount).toBe(1);
+    expect(workloads[0]!.pendingCount).toBe(1);
+    expect(workloads[0]!.pendingReasons).toEqual(["insufficient resources: memory"]);
+
+    const logRows = summarizeOperationLog(snap.operationLog);
+    expect(logRows).toHaveLength(3);
+    expect(logRows[0]!.level).toBe("info");
+    expect(logRows[1]!.icon).toBe("warning");
+    expect(logRows[2]!.icon).toBe("error");
   });
 });

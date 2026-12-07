@@ -5,18 +5,29 @@ import {
   type ClusterSnapshot,
   type ComponentState,
   type Id,
+  type LogLine,
   type NodeLifecycle,
   type NodeState,
   type PlatformVocabulary,
   type ScenarioDefinition,
   type ScoreReport,
   type Severity,
+  type UpdateGroupState,
   type WorkloadState,
 } from "../core/contracts";
 
 export type ScreenMode = "title" | "run" | "debrief";
 
-export type StatusIconKind = "check" | "working" | "warning" | "error" | "info" | "pause" | "cordon";
+export type StatusIconKind =
+  | "check"
+  | "working"
+  | "warning"
+  | "error"
+  | "info"
+  | "pause"
+  | "cordon"
+  | "power"
+  | "evacuate";
 
 export interface ComponentViewModel {
   component: ComponentState;
@@ -67,7 +78,12 @@ export interface NodeRowViewModel {
   assessmentIcon: StatusIconKind;
   assessmentColor: string;
   phaseLabel: string;
+  phaseIcon: StatusIconKind;
   phaseColor: string;
+  activity?: string;
+  hostName?: string;
+  zone?: string;
+  cordoned: boolean;
   progressPct?: number;
   versionText: string;
   isTargetVersion: boolean;
@@ -90,6 +106,15 @@ export interface GroupViewModel {
   assessmentLabel: string;
   assessmentIcon: StatusIconKind;
   assessmentColor: string;
+  order?: number;
+  canaries?: number;
+  serial?: boolean;
+  phase?: UpdateGroupState["phase"];
+  currentZone?: string;
+  rolloutDetailText?: string;
+  rolloutDetailIcon?: StatusIconKind;
+  rolloutDetailColor?: string;
+  hasVms: boolean;
   nodes: NodeRowViewModel[];
 }
 
@@ -114,9 +139,23 @@ export interface WorkloadViewModel {
   color: string;
   availableReplicas: number;
   replicas: number;
+  runningCount: number;
+  startingCount: number;
+  evacuatingCount: number;
+  terminatingCount: number;
   pendingCount: number;
+  pendingReasons: string[];
+  readyIcon: StatusIconKind;
+  readyColor: string;
   disruptionText?: string;
   sloTargetText?: string;
+}
+
+export interface OperationLogRowViewModel {
+  atText: string;
+  text: string;
+  level: "info" | "warning" | "error";
+  icon: StatusIconKind;
 }
 
 export interface DebriefAvailabilityRow {
@@ -156,6 +195,7 @@ export type KeyAction =
   | { type: "toggle-fullscreen" }
   | { type: "toggle-left-panel" }
   | { type: "toggle-right-panel" }
+  | { type: "toggle-operation-log" }
   | { type: "exit-to-title" }
   | { type: "select-scenario"; scenarioId: Id }
   | { type: "select-title-scenario"; scenarioId: Id };
@@ -313,7 +353,11 @@ export function summarizeControlPlane(snapshot: ClusterSnapshot): ControlPlaneSu
     if (comp.progressing) {
       updatingCount++;
       updatingNames.push(comp.name);
-    } else if (comp.version === snapshot.toVersion && comp.available && !comp.degraded) {
+    } else if (
+      (comp.version === snapshot.toVersion || snapshot.finished) &&
+      comp.available &&
+      !comp.degraded
+    ) {
       updatedCount++;
     }
   }
@@ -395,15 +439,44 @@ function describeNodeLifecycle(lifecycle: NodeLifecycle, isTargetVersion: boolea
   }
 }
 
+function getNodeLifecycleIcon(lifecycle: NodeLifecycle, isTargetVersion: boolean): StatusIconKind {
+  switch (lifecycle) {
+    case "ready":
+      return isTargetVersion ? "check" : "info";
+    case "cordoned":
+      return "cordon";
+    case "draining":
+      return "evacuate";
+    case "stopping":
+      return "pause";
+    case "rebooting":
+      return "power";
+    case "failed":
+      return "error";
+    case "updating":
+    case "post":
+    case "not-ready":
+    case "recreating":
+    case "starting":
+      return "working";
+  }
+}
+
 function summarizeNodeRow(
   node: NodeState,
   snapshot: ClusterSnapshot,
   podCount: number,
+  hostNameById: ReadonlyMap<Id, string>,
 ): NodeRowViewModel {
-  const isTargetVersion = node.version === snapshot.toVersion;
-  const isFailed = node.lifecycle === "failed" || node.power === "faulted";
+  const isTargetVersion = node.targetVersion
+    ? node.version === node.targetVersion
+    : node.version === snapshot.toVersion;
+  const isFailed =
+    node.lifecycle === "failed" ||
+    node.power === "faulted" ||
+    Boolean(node.activity && /\bfail/i.test(node.activity));
   const isCordoned =
-    node.role === "control-plane" ? node.lifecycle !== "ready" : !node.schedulable;
+    node.role === "worker" ? !node.schedulable : node.lifecycle !== "ready";
   const isCompleted = isTargetVersion && node.lifecycle === "ready" && !isCordoned && !isFailed;
   const isProgressing = !isFailed && !isCompleted && (node.lifecycle !== "ready" || isCordoned);
 
@@ -436,12 +509,18 @@ function summarizeNodeRow(
     phaseColor = STATUS_COLORS.cordoned;
   } else if (node.lifecycle === "rebooting") {
     phaseColor = STATUS_COLORS.off;
-  } else if (node.lifecycle !== "ready" || !node.schedulable) {
+  } else if (node.lifecycle !== "ready" || (node.role === "worker" && !node.schedulable)) {
     phaseColor = STATUS_COLORS.working;
   }
 
   const progressPct =
-    node.progress !== undefined && (node.lifecycle === "updating" || node.lifecycle === "post" || node.lifecycle === "draining")
+    node.progress !== undefined &&
+    (node.lifecycle === "updating" ||
+      node.lifecycle === "post" ||
+      node.lifecycle === "draining" ||
+      node.lifecycle === "stopping" ||
+      node.lifecycle === "recreating" ||
+      node.lifecycle === "starting")
       ? Math.round(clamp01(node.progress) * 100)
       : undefined;
 
@@ -450,6 +529,10 @@ function summarizeNodeRow(
       ? `${node.version} → ${node.targetVersion}`
       : node.version;
 
+  const hostName = node.hostServerId
+    ? hostNameById.get(node.hostServerId) ?? node.hostServerId
+    : undefined;
+
   return {
     node,
     assessmentKey,
@@ -457,7 +540,12 @@ function summarizeNodeRow(
     assessmentIcon,
     assessmentColor,
     phaseLabel: describeNodeLifecycle(node.lifecycle, isTargetVersion, snapshot.vocabulary),
+    phaseIcon: isFailed ? "error" : getNodeLifecycleIcon(node.lifecycle, isTargetVersion),
     phaseColor,
+    activity: node.activity,
+    hostName,
+    zone: node.zone,
+    cordoned: isCordoned,
     progressPct,
     versionText,
     isTargetVersion,
@@ -471,6 +559,11 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
   const nodeById = new Map<Id, NodeState>();
   for (const node of snapshot.nodes) {
     nodeById.set(node.id, node);
+  }
+
+  const hostNameById = new Map<Id, string>();
+  for (const srv of snapshot.datacenter.servers) {
+    hostNameById.set(srv.id, srv.name ?? srv.id);
   }
 
   const podCountByNode = new Map<Id, number>();
@@ -501,7 +594,9 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
     const totalNodes = Math.max(group.nodeIds.length, groupNodes.length);
     const completionPct = totalNodes > 0 ? Math.round((group.updatedCount / totalNodes) * 100) : 0;
     const completionText = `${completionPct}% (${group.updatedCount}/${totalNodes})`;
-    const nodeRows = groupNodes.map((n) => summarizeNodeRow(n, snapshot, podCountByNode.get(n.id) ?? 0));
+    const nodeRows = groupNodes.map((n) =>
+      summarizeNodeRow(n, snapshot, podCountByNode.get(n.id) ?? 0, hostNameById),
+    );
 
     const hasFault = group.degradedCount > 0 || nodeRows.some((r) => r.assessmentKey === "degraded");
     const hasProgress = group.updatingCount > 0 || nodeRows.some((r) => r.assessmentKey === "progressing");
@@ -510,7 +605,7 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
     let assessmentIcon: StatusIconKind = "info";
     let assessmentColor: string = STATUS_COLORS.oldVersion;
 
-    if (hasFault) {
+    if (hasFault || group.phase === "failed") {
       assessmentLabel = "Degraded";
       assessmentIcon = "error";
       assessmentColor = STATUS_COLORS.failed;
@@ -518,14 +613,76 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
       assessmentLabel = "Paused";
       assessmentIcon = "pause";
       assessmentColor = STATUS_COLORS.cordoned;
-    } else if (totalNodes > 0 && group.updatedCount === totalNodes && group.updatingCount === 0) {
+    } else if (
+      group.phase === "done" ||
+      (totalNodes > 0 && group.updatedCount === totalNodes && group.updatingCount === 0)
+    ) {
       assessmentLabel = "Completed";
       assessmentIcon = "check";
       assessmentColor = STATUS_COLORS.newVersion;
-    } else if (hasProgress) {
-      assessmentLabel = "Progressing";
+    } else if (group.phase === "canaries") {
+      assessmentLabel = "Canaries";
       assessmentIcon = "working";
       assessmentColor = STATUS_COLORS.working;
+    } else if (group.phase === "rolling" || hasProgress) {
+      assessmentLabel = group.phase === "rolling" ? "Rolling" : "Progressing";
+      assessmentIcon = "working";
+      assessmentColor = STATUS_COLORS.working;
+    } else if (group.phase === "waiting") {
+      assessmentLabel = "Waiting";
+      assessmentIcon = "pause";
+      assessmentColor = "#94a3b8";
+    }
+
+    let rolloutDetailText: string | undefined;
+    let rolloutDetailIcon: StatusIconKind | undefined;
+    let rolloutDetailColor: string | undefined;
+
+    if (group.phase !== undefined || group.currentZone !== undefined) {
+      if (group.phase === "canaries") {
+        rolloutDetailText = group.currentZone ? `canary in ${group.currentZone}` : "canary";
+        rolloutDetailIcon = "working";
+        rolloutDetailColor = STATUS_COLORS.working;
+      } else if (group.phase === "rolling") {
+        if (group.currentZone) {
+          const zoneNodes = groupNodes.filter((n) => n.zone === group.currentZone);
+          const totalInZone = zoneNodes.length > 0 ? zoneNodes.length : totalNodes;
+          const inFlightInZone =
+            zoneNodes.length > 0
+              ? zoneNodes.filter((n) => n.lifecycle !== "ready" && n.lifecycle !== "failed").length
+              : group.updatingCount;
+          if (inFlightInZone > 0) {
+            rolloutDetailText = `${group.currentZone}: ${inFlightInZone} of ${totalInZone} in flight`;
+          } else {
+            const doneInZone = zoneNodes.filter(
+              (n) =>
+                n.lifecycle === "ready" &&
+                (n.targetVersion ? n.version === n.targetVersion : n.version === snapshot.toVersion),
+            ).length;
+            rolloutDetailText = `${group.currentZone}: ${doneInZone}/${totalInZone} updated`;
+          }
+        } else {
+          rolloutDetailText = `${group.updatingCount} of ${totalNodes} in flight`;
+        }
+        rolloutDetailIcon = "working";
+        rolloutDetailColor = STATUS_COLORS.working;
+      } else if (group.phase === "waiting") {
+        rolloutDetailText = "waiting";
+        rolloutDetailIcon = "pause";
+        rolloutDetailColor = "#94a3b8";
+      } else if (group.phase === "done") {
+        rolloutDetailText = "done";
+        rolloutDetailIcon = "check";
+        rolloutDetailColor = STATUS_COLORS.newVersion;
+      } else if (group.phase === "failed") {
+        rolloutDetailText = group.currentZone ? `failed in ${group.currentZone}` : "failed";
+        rolloutDetailIcon = "error";
+        rolloutDetailColor = STATUS_COLORS.failed;
+      } else if (group.currentZone) {
+        rolloutDetailText = `zone ${group.currentZone}`;
+        rolloutDetailIcon = "info";
+        rolloutDetailColor = STATUS_COLORS.oldVersion;
+      }
     }
 
     return {
@@ -542,6 +699,15 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
       assessmentLabel,
       assessmentIcon,
       assessmentColor,
+      order: group.order,
+      canaries: group.canaries,
+      serial: group.serial,
+      phase: group.phase,
+      currentZone: group.currentZone,
+      rolloutDetailText,
+      rolloutDetailIcon,
+      rolloutDetailColor,
+      hasVms: groupNodes.some((n) => Boolean(n.hostServerId)),
       nodes: nodeRows,
     };
   });
@@ -600,14 +766,48 @@ export function summarizeAlerts(snapshot: ClusterSnapshot): AlertViewModel[] {
 }
 
 export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel[] {
-  const pendingByWorkload = new Map<Id, number>();
+  const countsByWorkload = new Map<
+    Id,
+    { running: number; starting: number; evacuating: number; terminating: number; pending: number; reasons: Set<string> }
+  >();
   for (const pod of snapshot.pods) {
-    if (pod.phase === "pending") {
-      pendingByWorkload.set(pod.workloadId, (pendingByWorkload.get(pod.workloadId) ?? 0) + 1);
+    let entry = countsByWorkload.get(pod.workloadId);
+    if (!entry) {
+      entry = { running: 0, starting: 0, evacuating: 0, terminating: 0, pending: 0, reasons: new Set() };
+      countsByWorkload.set(pod.workloadId, entry);
+    }
+    switch (pod.phase) {
+      case "running":
+        entry.running++;
+        break;
+      case "starting":
+        entry.starting++;
+        break;
+      case "evacuating":
+        entry.evacuating++;
+        break;
+      case "terminating":
+        entry.terminating++;
+        break;
+      case "pending":
+        entry.pending++;
+        if (pod.reason?.trim()) {
+          entry.reasons.add(pod.reason.trim());
+        }
+        break;
     }
   }
 
   return snapshot.workloads.map((w: WorkloadState) => {
+    const counts = countsByWorkload.get(w.id) ?? {
+      running: 0,
+      starting: 0,
+      evacuating: 0,
+      terminating: 0,
+      pending: 0,
+      reasons: new Set<string>(),
+    };
+
     let disruptionText: string | undefined;
     if (w.disruption) {
       disruptionText =
@@ -615,6 +815,20 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
           ? `${snapshot.vocabulary.disruptionRule}: min ${w.disruption.value}`
           : `${snapshot.vocabulary.disruptionRule}: maxUnavail ${w.disruption.value}`;
     }
+
+    let readyIcon: StatusIconKind = "check";
+    let readyColor: string = STATUS_COLORS.newVersion;
+    if (w.availableReplicas === 0 && w.replicas > 0) {
+      readyIcon = "error";
+      readyColor = STATUS_COLORS.failed;
+    } else if (w.availableReplicas < w.replicas || counts.pending > 0) {
+      readyIcon = "warning";
+      readyColor = STATUS_COLORS.cordoned;
+    } else if (counts.evacuating > 0 || counts.starting > 0 || counts.terminating > 0) {
+      readyIcon = "working";
+      readyColor = STATUS_COLORS.newVersion;
+    }
+
     return {
       id: w.id,
       name: w.name,
@@ -622,9 +836,31 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       color: getWorkloadColor(w.colorIndex),
       availableReplicas: w.availableReplicas,
       replicas: w.replicas,
-      pendingCount: pendingByWorkload.get(w.id) ?? 0,
+      runningCount: counts.running,
+      startingCount: counts.starting,
+      evacuatingCount: counts.evacuating,
+      terminatingCount: counts.terminating,
+      pendingCount: counts.pending,
+      pendingReasons: [...counts.reasons],
+      readyIcon,
+      readyColor,
       disruptionText,
       sloTargetText: w.sloTarget !== undefined ? `${(w.sloTarget * 100).toFixed(1)}%` : undefined,
+    };
+  });
+}
+
+export function summarizeOperationLog(logLines: readonly LogLine[] | undefined): OperationLogRowViewModel[] {
+  if (!logLines || logLines.length === 0) return [];
+  return logLines.map((line) => {
+    const level = line.level ?? "info";
+    const icon: StatusIconKind =
+      level === "error" ? "error" : level === "warning" ? "warning" : "info";
+    return {
+      atText: formatClock(line.at),
+      text: line.text,
+      level,
+      icon,
     };
   });
 }
@@ -766,6 +1002,9 @@ export function resolveKeyAction(ctx: KeyContext): KeyAction | null {
   }
   if (ctx.key === "]" || ctx.code === "BracketRight") {
     return { type: "toggle-right-panel" };
+  }
+  if (ctx.key === "l" || ctx.key === "L") {
+    return { type: "toggle-operation-log" };
   }
   if (ctx.key >= "1" && ctx.key <= "9") {
     const match = ctx.scenarios.find((s) => s.hotkey === ctx.key);

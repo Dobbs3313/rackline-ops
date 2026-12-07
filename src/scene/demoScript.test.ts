@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { NodeLifecycle, SimEvent } from "../core/contracts";
-import { DEMO_TOTAL_SIM_SECONDS, DemoTimeline } from "./demoScript";
+import {
+  DEMO_TOTAL_SIM_SECONDS,
+  DemoTimeline,
+  VM_DEMO_TOTAL_SIM_SECONDS,
+  VmDemoTimeline,
+} from "./demoScript";
 
 describe("scene/demoScript", () => {
   it("builds 3 control-plane + 6 worker nodes and 20 pods", () => {
@@ -56,5 +61,35 @@ describe("scene/demoScript", () => {
     expect(seenEventTypes.has("node-version")).toBe(true);
     expect(sawPendingPod).toBe(true);
     expect(sawUpdatingProgress).toBe(true);
+  });
+
+  it("exercises VM-on-host timeline with zoned racks, BOSH lifecycles, evacuations, failed VM, and logs", () => {
+    const timeline = new VmDemoTimeline();
+    const initial = timeline.snapshot();
+    expect(initial.datacenter.racks.every((r) => Boolean(r.zone))).toBe(true);
+    expect(initial.datacenter.servers).toHaveLength(6);
+    expect(initial.nodes.every((n) => Boolean(n.hostServerId))).toBe(true);
+
+    const seenLifecycles = new Set<NodeLifecycle>();
+    let sawEvacuation = false;
+    let sawPendingReason = false;
+    let sawLogError = false;
+
+    for (let t = 0; t <= VM_DEMO_TOTAL_SIM_SECONDS; t += 120) {
+      const { snapshot } = timeline.advanceTo(t);
+      for (const n of snapshot.nodes) seenLifecycles.add(n.lifecycle);
+      if (snapshot.pods.some((p) => p.phase === "evacuating")) sawEvacuation = true;
+      if (snapshot.pods.some((p) => p.phase === "pending" && Boolean(p.reason))) sawPendingReason = true;
+      if (snapshot.operationLog?.some((l) => l.level === "error")) sawLogError = true;
+    }
+
+    expect(seenLifecycles.has("draining")).toBe(true);
+    expect(seenLifecycles.has("stopping")).toBe(true);
+    expect(seenLifecycles.has("recreating")).toBe(true);
+    expect(seenLifecycles.has("starting")).toBe(true);
+    expect(seenLifecycles.has("failed")).toBe(true);
+    expect(sawEvacuation).toBe(true);
+    expect(sawPendingReason).toBe(true);
+    expect(sawLogError).toBe(true);
   });
 });

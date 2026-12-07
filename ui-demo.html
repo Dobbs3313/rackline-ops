@@ -118,10 +118,16 @@
   <body>
     <div id="demo-shell">
       <div id="demo-bar" role="region" aria-label="UI Dev Demo Controls">
+        <div class="demo-group" id="demo-mock-buttons">
+          <span class="demo-label">Mock:</span>
+          <button type="button" class="demo-btn demo-btn-active" data-demo-mock="baremetal">Bare-Metal</button>
+          <button type="button" class="demo-btn" data-demo-mock="vm">VM-on-Host</button>
+        </div>
         <div class="demo-group" id="demo-stage-buttons">
-          <span class="demo-label">UI Demo Stages:</span>
+          <span class="demo-label">Stages:</span>
         </div>
         <div class="demo-group">
+          <button type="button" class="demo-btn" id="demo-mode-btn">Mode: Challenge</button>
           <button type="button" class="demo-btn" id="demo-autocycle-btn">Auto-cycle: Off</button>
           <span id="demo-callback-log">Last callback: (none)</span>
         </div>

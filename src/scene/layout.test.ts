@@ -7,10 +7,12 @@ import {
   computeAllPodTargets,
   computeDatacenterLayout,
   computeNodeFollowFraming,
+  computePendingPodPosition,
   computePodShelfPosition,
   computePresetCameraFraming,
   computeRackBlankingPanels,
   computeVisualDurations,
+  computeVmPlacements,
   evaluateFlightArc,
   isNodeCordoned,
   isNodeNewVersion,
@@ -293,5 +295,101 @@ describe("scene/layout", () => {
     expect(pickAutoFollowNodeId(nodes, ["cp-0", "worker-0"], "cp-0")).toBe("cp-0");
     nodes[0] = makeNode({ id: "cp-0", lifecycle: "ready" });
     expect(pickAutoFollowNodeId(nodes, ["cp-0", "worker-0"], "cp-0")).toBe("worker-0");
+  });
+
+  it("places ~40 VMs across 9 hosts in 3 zoned racks with non-overlapping shelves and >= 16px worker glyphs", () => {
+    const racks = [
+      { id: "rack-a", label: "Rack A", zone: "z1", floorIndex: 0, heightU: 42 },
+      { id: "rack-b", label: "Rack B", zone: "z2", floorIndex: 1, heightU: 42 },
+      { id: "rack-c", label: "Rack C", zone: "z3", floorIndex: 2, heightU: 42 },
+    ];
+    const servers = [
+      { id: "esxi-a1", name: "esxi-a1", rackId: "rack-a", slotU: 32, formFactor: "2U" as const, model: "2U", zone: "z1" },
+      { id: "esxi-a2", name: "esxi-a2", rackId: "rack-a", slotU: 20, formFactor: "2U" as const, model: "2U", zone: "z1" },
+      { id: "esxi-a3", name: "esxi-a3", rackId: "rack-a", slotU: 8, formFactor: "2U" as const, model: "2U", zone: "z1" },
+      { id: "esxi-b1", name: "esxi-b1", rackId: "rack-b", slotU: 32, formFactor: "2U" as const, model: "2U", zone: "z2" },
+      { id: "esxi-b2", name: "esxi-b2", rackId: "rack-b", slotU: 20, formFactor: "2U" as const, model: "2U", zone: "z2" },
+      { id: "esxi-b3", name: "esxi-b3", rackId: "rack-b", slotU: 8, formFactor: "2U" as const, model: "2U", zone: "z2" },
+      { id: "esxi-c1", name: "esxi-c1", rackId: "rack-c", slotU: 32, formFactor: "2U" as const, model: "2U", zone: "z3" },
+      { id: "esxi-c2", name: "esxi-c2", rackId: "rack-c", slotU: 20, formFactor: "2U" as const, model: "2U", zone: "z3" },
+      { id: "esxi-c3", name: "esxi-c3", rackId: "rack-c", slotU: 8, formFactor: "2U" as const, model: "2U", zone: "z3" },
+    ];
+
+    const nodes: NodeState[] = [];
+    for (let i = 0; i < 40; i++) {
+      const host = servers[i % servers.length]!;
+      const isWorker = i >= 12;
+      nodes.push(
+        makeNode({
+          id: `vm-${i}`,
+          name: isWorker ? `diego_cell/${i}` : `ctrl/${i}`,
+          role: isWorker ? "worker" : "control-plane",
+          schedulable: isWorker,
+          hostServerId: host.id,
+          zone: host.zone,
+          version: "10.4.11",
+          targetVersion: i === 0 ? "11.0.4" : "11.0.5",
+        }),
+      );
+    }
+
+    const layout = computeDatacenterLayout(racks, servers);
+    const vmLayout = computeVmPlacements(layout, nodes);
+    expect(vmLayout.vms).toHaveLength(40);
+    expect(vmLayout.shelves).toHaveLength(9);
+
+    // Every VM fits in bounds without colliding with sibling VMs on the same host
+    for (let i = 0; i < vmLayout.vms.length; i++) {
+      for (let j = i + 1; j < vmLayout.vms.length; j++) {
+        const a = vmLayout.vms[i]!;
+        const b = vmLayout.vms[j]!;
+        if (a.hostServerId === b.hostServerId && Math.abs(a.centerY - b.centerY) < 0.05) {
+          expect(Math.abs(a.centerX - b.centerX)).toBeGreaterThanOrEqual((a.width + b.width) * 0.5 - 0.001);
+        }
+      }
+    }
+
+    // Check workers camera preset frames across all 3 zoned racks & keeps VM glyph height >= 16px at 1080p
+    const workersCam = computePresetCameraFraming("workers", layout, nodes, 1920 / 1080, vmLayout);
+    const sampleVm = vmLayout.vmById.get("vm-15")!;
+    const camDir = workersCam.target.clone().sub(workersCam.position).normalize();
+    const depth = new THREE.Vector3(sampleVm.centerX, sampleVm.centerY, sampleVm.centerZ + sampleVm.depth * 0.5)
+      .sub(workersCam.position)
+      .dot(camDir);
+    const visibleHeightWorld = 2 * depth * Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV_DEG) * 0.5);
+    const pxPerWorldUnit = 1080 / visibleHeightWorld;
+    // Name font in drawVmBlockPlate is 116px on 256px canvas (~0.326 cap-height fraction)
+    const vmNameGlyphPx = sampleVm.height * pxPerWorldUnit * (116 * 0.72 / 256);
+    expect(vmNameGlyphPx).toBeGreaterThanOrEqual(16);
+
+    // Per-node targetVersion override & non-worker schedulable=false cordon suppression
+    expect(isNodeCordoned(nodes[0]!)).toBe(false);
+    expect(isNodeNewVersion(makeNode({ id: "om-0", version: "11.0.4", targetVersion: "11.0.4" }), "3.3.11", "11.0.5")).toBe(true);
+
+    // Auto-follow resolves BOSH recreating/starting states & frames VM block directly
+    nodes[15] = makeNode({ ...nodes[15]!, lifecycle: "recreating" });
+    const followId = pickAutoFollowNodeId(nodes, [], null);
+    expect(followId).toBe("vm-15");
+    const followFraming = computeNodeFollowFraming("vm-15", layout, 1920 / 1080, vmLayout)!;
+    expect(followFraming.target.x).toBeCloseTo(sampleVm.centerX, 1);
+  });
+
+  it("maps pods hosted on VM nodes onto their VM top surface while routing pending pods to Pending", () => {
+    const snap = makeTestSnapshot();
+    snap.datacenter.racks = [{ id: "rack-a", label: "Rack A", zone: "z1", floorIndex: 0, heightU: 42 }];
+    snap.datacenter.servers = [{ id: "esxi-a1", name: "esxi-a1", rackId: "rack-a", slotU: 20, formFactor: "2U", model: "2U", zone: "z1" }];
+    snap.nodes = [makeNode({ id: "cell-0", name: "diego_cell/0", hostServerId: "esxi-a1", zone: "z1" })];
+    snap.pods = [
+      { id: "app-0", workloadId: "web", nodeId: "cell-0", phase: "running" },
+      { id: "app-1", workloadId: "web", nodeId: null, phase: "pending", reason: "insufficient resources: memory" },
+    ];
+
+    const layout = computeDatacenterLayout(snap.datacenter.racks, snap.datacenter.servers);
+    const vmLayout = computeVmPlacements(layout, snap.nodes);
+    const vm = vmLayout.vmById.get("cell-0")!;
+    const targets = computeAllPodTargets(snap, layout, vmLayout);
+
+    expect(targets.get("app-0")!.y).toBeCloseTo(vm.topY + 0.06, 1);
+    expect(targets.get("app-1")!.x).toBeCloseTo(computePendingPodPosition(layout.pendingOrigin, 0).x, 4);
   });
 });

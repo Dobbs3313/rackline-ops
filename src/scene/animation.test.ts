@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ClusterSnapshot, NodeState } from "../core/contracts";
 import { SceneAnimationState } from "./animation";
-import { computeAllPodTargets, computeDatacenterLayout } from "./layout";
+import { computeAllPodTargets, computeDatacenterLayout, computeVmPlacements } from "./layout";
 
 function makeNode(overrides: Partial<NodeState> & { id: string }): NodeState {
   return {
@@ -245,5 +245,84 @@ describe("scene/animation", () => {
     const snap0 = makeSnapshot(0);
     anim.syncSnapshot(snap0, layout, targets10);
     expect(anim.getVersionFlashStrength("worker-0")).toBe(0);
+  });
+
+  it("keeps evacuating pods anchored in place while launching replacement flights and animates VM recreating", () => {
+    const anim = new SceneAnimationState();
+    const snap0 = makeSnapshot(0);
+    snap0.datacenter.servers = [
+      { id: "esxi-a1", name: "esxi-a1", rackId: "rack-b", slotU: 24, formFactor: "2U", model: "2U" },
+      { id: "esxi-b1", name: "esxi-b1", rackId: "rack-c", slotU: 24, formFactor: "2U", model: "2U" },
+    ];
+    snap0.nodes = [
+      makeNode({ id: "cell-0", hostServerId: "esxi-a1" }),
+      makeNode({ id: "cell-1", hostServerId: "esxi-b1" }),
+    ];
+    snap0.pods = [{ id: "app-old", workloadId: "web", nodeId: "cell-0", phase: "running" }];
+
+    const layout = computeDatacenterLayout(snap0.datacenter.racks, snap0.datacenter.servers);
+    const vmLayout = computeVmPlacements(layout, snap0.nodes);
+    const targets0 = computeAllPodTargets(snap0, layout, vmLayout);
+    anim.syncSnapshot(snap0, layout, targets0);
+    anim.step(0.016, snap0, targets0);
+
+    // Cell-0 enters draining -> old pod becomes evacuating & replacement arrives on cell-1
+    const snap1 = { ...snap0, simSeconds: 100 };
+    snap1.nodes = [
+      makeNode({ id: "cell-0", hostServerId: "esxi-a1", lifecycle: "draining" }),
+      makeNode({ id: "cell-1", hostServerId: "esxi-b1" }),
+    ];
+    snap1.pods = [
+      { id: "app-old", workloadId: "web", nodeId: "cell-0", phase: "evacuating" },
+      { id: "app-rep", workloadId: "web", nodeId: "cell-1", phase: "starting" },
+    ];
+    const targets1 = computeAllPodTargets(snap1, layout, vmLayout);
+    anim.handleEvents(
+      [
+        { type: "pod-evacuating", at: 100, podId: "app-old", nodeId: "cell-0" },
+        { type: "pod-scheduled", at: 100, podId: "app-rep", toNodeId: "cell-1" },
+      ],
+      snap1,
+      layout,
+      vmLayout,
+    );
+    anim.syncSnapshot(snap1, layout, targets1);
+
+    const frame = anim.step(0.05, snap1, targets1);
+    const evacPod = frame.pods.find((p) => p.podId === "app-old")!;
+    const repPod = frame.pods.find((p) => p.podId === "app-rep")!;
+    expect(evacPod.evacuating).toBe(true);
+    expect(evacPod.highlighted).toBe(true);
+    expect(repPod.inFlight).toBe(true);
+
+    // VM recreating dissolve -> ready materialize flash
+    const snapRecreate = { ...snap1, simSeconds: 200 };
+    snapRecreate.nodes = [
+      makeNode({ id: "cell-0", hostServerId: "esxi-a1", lifecycle: "recreating" }),
+      snapRecreate.nodes[1]!,
+    ];
+    anim.handleEvents(
+      [{ type: "node-lifecycle", at: 200, nodeId: "cell-0", from: "stopping", to: "recreating" }],
+      snapRecreate,
+      layout,
+      vmLayout,
+    );
+    anim.syncSnapshot(snapRecreate, layout, targets1);
+    anim.step(0.45, snapRecreate, targets1);
+    const dissolving = anim.getVmVisualState(snapRecreate.nodes[0]!);
+    expect(dissolving.ghostOpacity).toBeGreaterThan(0);
+
+    const snapReady = { ...snap1, simSeconds: 300 };
+    snapReady.nodes = [makeNode({ id: "cell-0", hostServerId: "esxi-a1", lifecycle: "ready" }), snap1.nodes[1]!];
+    anim.handleEvents(
+      [{ type: "node-lifecycle", at: 300, nodeId: "cell-0", from: "starting", to: "ready" }],
+      snapReady,
+      layout,
+      vmLayout,
+    );
+    anim.syncSnapshot(snapReady, layout, targets1);
+    anim.step(0.05, snapReady, targets1);
+    const materialized = anim.getVmVisualState(snapReady.nodes[0]!);
+    expect(materialized.ghostOpacity).toBeGreaterThan(0);
   });
 });

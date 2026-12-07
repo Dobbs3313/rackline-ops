@@ -17,7 +17,9 @@ export type UiIconName =
   | "book"
   | "arrow-left"
   | "layers"
-  | "activity";
+  | "activity"
+  | "terminal"
+  | "server";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -60,6 +62,25 @@ const ICON_SHAPES: Record<UiIconName, SvgShapeSpec[]> = {
   cordon: [
     { tag: "circle", cx: "12", cy: "12", r: "9" },
     { tag: "line", x1: "6", y1: "6", x2: "18", y2: "18" },
+  ],
+  power: [
+    { tag: "path", d: "M18.36 6.64a9 9 0 1 1-12.73 0" },
+    { tag: "line", x1: "12", y1: "2", x2: "12", y2: "12" },
+  ],
+  evacuate: [
+    { tag: "path", d: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" },
+    { tag: "polyline", points: "16 17 21 12 16 7" },
+    { tag: "line", x1: "21", y1: "12", x2: "9", y2: "12" },
+  ],
+  terminal: [
+    { tag: "polyline", points: "4 17 10 11 4 5" },
+    { tag: "line", x1: "12", y1: "19", x2: "20", y2: "19" },
+  ],
+  server: [
+    { tag: "rect", x: "2", y: "3", width: "20", height: "8", rx: "2" },
+    { tag: "rect", x: "2", y: "13", width: "20", height: "8", rx: "2" },
+    { tag: "line", x1: "6", y1: "7", x2: "6.01", y2: "7" },
+    { tag: "line", x1: "6", y1: "17", x2: "6.01", y2: "17" },
   ],
   play: [{ tag: "polygon", points: "6 4 20 12 6 20 6 4" }],
   step: [

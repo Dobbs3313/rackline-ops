@@ -5,6 +5,7 @@ import {
   type Id,
   type LessonDefinition,
   type Mode,
+  type PlatformVocabulary,
   type PlaybackState,
   type ScoreReport,
   type SimEvent,
@@ -23,6 +24,7 @@ import {
   summarizeAlerts,
   summarizeControlPlane,
   summarizeGroups,
+  summarizeOperationLog,
   summarizeWorkloads,
   type ScreenMode,
 } from "./viewModel";
@@ -68,22 +70,26 @@ function blurOnMouseClick(btn: HTMLElement, ev: MouseEvent): void {
   }
 }
 
-function formatSimEventSummary(event: SimEvent): string {
+function formatSimEventSummary(event: SimEvent, vocab?: PlatformVocabulary): string {
+  const nodeLabel = vocab?.node ?? "Node";
+  const unitLabel = vocab?.workloadInstance ?? "Workload unit";
+  const groupLabel = vocab?.group ?? "Group";
+  const opLabel = vocab?.operation ?? "Operation";
   switch (event.type) {
     case "phase-changed":
       return `Phase changed → ${event.phaseId}`;
     case "component-updated":
-      return `Component ${event.componentId} → ${event.version}`;
+      return `${vocab?.component ?? "Component"} ${event.componentId} → ${event.version}`;
     case "node-lifecycle":
-      return `Node ${event.nodeId}: ${event.from} → ${event.to}`;
+      return `${nodeLabel} ${event.nodeId}: ${event.from} → ${event.to}`;
     case "node-version":
-      return `Node ${event.nodeId} updated → ${event.version}`;
+      return `${nodeLabel} ${event.nodeId} updated → ${event.version}`;
     case "pod-evicted":
       return `Evicted ${event.podId} from ${event.fromNodeId}`;
     case "pod-scheduled":
       return `Scheduled ${event.podId} on ${event.toNodeId}`;
     case "pod-pending":
-      return `Workload unit ${event.podId} pending`;
+      return `${unitLabel} ${event.podId} pending`;
     case "pod-evacuating":
       return `Evacuating ${event.podId} from ${event.nodeId}`;
     case "drain-blocked":
@@ -93,13 +99,13 @@ function formatSimEventSummary(event: SimEvent): string {
     case "alert-resolved":
       return `Alert resolved: ${event.alertId}`;
     case "group-updated":
-      return `Group updated: ${event.groupId}`;
+      return `${groupLabel} updated: ${event.groupId}`;
     case "decision-required":
       return `Decision required: ${event.decision.prompt}`;
     case "caption":
       return `Narration: ${event.caption.title}`;
     case "finished":
-      return event.success ? "Operation finished successfully" : "Operation finished with faults";
+      return event.success ? `${opLabel} finished successfully` : `${opLabel} finished with faults`;
   }
 }
 
@@ -124,10 +130,12 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
   type PanelMode = "compact" | "expanded" | "collapsed";
   let leftPanelMode: PanelMode = "compact";
   let rightPanelMode: PanelMode = "compact";
+  let opLogMode: PanelMode = "compact";
   let workloadsCollapsed = false;
   let eventLogCollapsed = true;
   let decisionMinimized = false;
   const collapsedComponentGroups = new Set<string>();
+  const toggledLargeGroups = new Set<Id>();
   const decisionPrompts = new Map<Id, string>();
   const eventLog: EventLogEntry[] = [];
 
@@ -141,6 +149,8 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
   let lastDecisionKey = "";
   let lastScenarioSelectKey = "";
   let lastEventLogVersion = 0;
+  let lastOpLogKey = "";
+  let lastOpLogCount = 0;
 
   // ---------------------------------------------------------------------------
   // Root screen containers
@@ -175,7 +185,8 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
   const topTitle = el("span", "hud-top-title");
   const topPlatformBadge = el("span", "ui-badge");
   const topModeBadge = el("span", "ui-badge");
-  topIdentity.append(backBtn, topTitle, topPlatformBadge, topModeBadge);
+  const topOperationBadge = el("span", "ui-badge ui-hidden");
+  topIdentity.append(backBtn, topTitle, topPlatformBadge, topModeBadge, topOperationBadge);
 
   const topMetrics = el("div", "hud-top-metrics");
   const versionMetric = el("div", "hud-metric");
@@ -388,8 +399,67 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
   decisionDialog.setAttribute("aria-modal", "false");
   centerArea.appendChild(decisionDialog);
 
-  // Bottom Area (Caption + Timeline + Controls)
+  // Bottom Area (Operation Log + Caption + Timeline + Controls)
   const bottomArea = el("footer", "hud-bottom");
+
+  const opLogPanel = el("section", "op-log-panel op-log-compact ui-hidden");
+  opLogPanel.setAttribute("aria-label", "Operation Log");
+  const opLogHeader = el("div", "op-log-header");
+  const opLogTitleGroup = el("div", "hud-panel-title-group");
+  const opLogTitleIcon = createIcon("terminal");
+  const opLogTitleText = el("span", "op-log-title", "Operation Log");
+  const opLogCountBadge = el("span", "ui-badge ui-mono", "0 lines");
+  const opLogErrorBadge = makeBadge("error", "0 errors", STATUS_COLORS.failed, "ui-hidden");
+  opLogTitleGroup.append(opLogTitleIcon, opLogTitleText, opLogCountBadge, opLogErrorBadge);
+
+  const opLogActions = el("div", "hud-panel-actions");
+  const opLogExpandBtn = el("button", "ui-btn ui-btn-compact");
+  opLogExpandBtn.type = "button";
+  opLogExpandBtn.title = "Expand or compact operation log (L)";
+  const opLogCollapseBtn = el("button", "ui-btn ui-btn-compact");
+  opLogCollapseBtn.type = "button";
+  opLogCollapseBtn.title = "Collapse or restore operation log";
+  opLogActions.append(opLogExpandBtn, opLogCollapseBtn);
+  opLogHeader.append(opLogTitleGroup, opLogActions);
+
+  const opLogList = el("div", "op-log-list ui-mono");
+  opLogPanel.append(opLogHeader, opLogList);
+
+  function syncOpLogMode(): void {
+    opLogPanel.classList.toggle("op-log-compact", opLogMode === "compact");
+    opLogPanel.classList.toggle("op-log-expanded", opLogMode === "expanded");
+    opLogPanel.classList.toggle("op-log-collapsed", opLogMode === "collapsed");
+    opLogExpandBtn.setAttribute("aria-expanded", String(opLogMode === "expanded"));
+    opLogExpandBtn.replaceChildren(
+      createIcon(opLogMode === "expanded" ? "chevron-down" : "terminal"),
+      el("span", undefined, opLogMode === "expanded" ? "Compact" : "Expand"),
+      el("kbd", "ui-kbd", "L"),
+    );
+    opLogCollapseBtn.setAttribute("aria-expanded", String(opLogMode !== "collapsed"));
+    opLogCollapseBtn.replaceChildren(
+      createIcon(opLogMode === "collapsed" ? "chevron-right" : "chevron-down"),
+    );
+  }
+
+  function toggleOpLogExpand(): void {
+    opLogMode = opLogMode === "expanded" ? "compact" : "expanded";
+    syncOpLogMode();
+    const box = opLogList as unknown as { scrollTop?: number; scrollHeight?: number };
+    if (typeof box.scrollHeight === "number") {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  opLogExpandBtn.addEventListener("click", (ev) => {
+    blurOnMouseClick(opLogExpandBtn, ev);
+    toggleOpLogExpand();
+  });
+
+  opLogCollapseBtn.addEventListener("click", (ev) => {
+    blurOnMouseClick(opLogCollapseBtn, ev);
+    opLogMode = opLogMode === "collapsed" ? "compact" : "collapsed";
+    syncOpLogMode();
+  });
 
   const captionCard = el("div", "caption-card");
   const captionMain = el("div", "caption-main");
@@ -533,7 +603,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
 
   controlsRow.append(playbackGroup, viewGroup);
   timelineControlsBar.append(timelineWrap, controlsRow);
-  bottomArea.append(captionCard, timelineControlsBar);
+  bottomArea.append(opLogPanel, captionCard, timelineControlsBar);
 
   hudLayer.append(topBar, leftPanel, centerArea, rightPanel, bottomArea);
 
@@ -597,7 +667,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       el(
         "p",
         "title-subtitle",
-        "Watch or operate realistic platform upgrades and failure drills across bare-metal rack servers.",
+        "Watch or operate realistic platform upgrades and failure drills across bare-metal servers and virtual machines.",
       ),
     );
     const fsBtnTitle = el("button", "ui-btn");
@@ -639,14 +709,20 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
 
       const title = el("h3", "lesson-card-title", lesson.title);
       const summary = el("p", "lesson-card-summary", lesson.summary);
-      const meta = el("div", "lesson-card-meta");
-      meta.append(
-        el("span", "ui-mono", `${lesson.cluster.fromVersion} → ${lesson.cluster.toVersion}`),
-        el("span", undefined, `· ${lesson.cluster.machines.length} servers`),
-        el("span", undefined, `· ${lesson.scenarios.length} scenarios`),
-      );
-
-      card.append(topRow, title, summary, meta);
+      card.append(topRow, title, summary);
+      if (lesson.available) {
+        const meta = el("div", "lesson-card-meta");
+        const hostCount = lesson.cluster.hosts?.length ?? 0;
+        const hasVms = hostCount > 0 || lesson.cluster.machines.some((m) => Boolean(m.hostServerId));
+        const machineWord = hasVms ? "VMs" : "servers";
+        const hostText = hostCount > 0 ? `${hostCount} hosts · ` : "";
+        meta.append(
+          el("span", "ui-mono", `${lesson.cluster.fromVersion} → ${lesson.cluster.toVersion}`),
+          el("span", undefined, `· ${hostText}${lesson.cluster.machines.length} ${machineWord}`),
+          el("span", undefined, `· ${lesson.scenarios.length} scenarios`),
+        );
+        card.appendChild(meta);
+      }
       if (lesson.available) {
         card.addEventListener("click", () => {
           titleSelectedLessonId = lesson.id;
@@ -736,6 +812,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       ["Space", "Play / Pause"],
       ["→", "Next step"],
       ["[ / ]", "Panels"],
+      ["L", "Op Log"],
       ["1-9", "Scenario"],
       ["R", "Restart"],
       ["C", "Captions"],
@@ -788,6 +865,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
     topPlatformBadge.textContent = snapshot.platformName;
     topModeBadge.textContent = currentMode === "walkthrough" ? "Walkthrough" : "Challenge";
     topModeBadge.style.borderColor = currentMode === "challenge" ? STATUS_COLORS.cordoned : STATUS_COLORS.oldVersion;
+    const opLabel = snapshot.vocabulary.operation;
+    topOperationBadge.textContent = opLabel ?? "";
+    topOperationBadge.classList.toggle("ui-hidden", !opLabel);
 
     versionValue.textContent = `${snapshot.fromVersion} → ${snapshot.toVersion}`;
     const reportedComplete = snapshot.clusterVersion === snapshot.toVersion;
@@ -801,6 +881,10 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
     const currentPhase = snapshot.phases.find((p) => p.id === snapshot.currentPhaseId);
     phaseValue.textContent = currentPhase?.label ?? snapshot.currentPhaseId;
     stallBadge.classList.toggle("ui-hidden", !snapshot.stalled || snapshot.finished);
+    finishedBadge.replaceChildren(
+      createIcon("check"),
+      el("span", undefined, opLabel ? `${opLabel} Complete` : "Completed"),
+    );
     finishedBadge.classList.toggle("ui-hidden", !snapshot.finished);
 
     clockValue.textContent = formatClock(snapshot.simSeconds);
@@ -979,27 +1063,44 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
     groupsHeadingText.textContent = `${groupPlural} (${pluralize(nodeSingular)})`;
 
     const groups = summarizeGroups(snapshot);
+    const useCompactGrid = groups.length > 4 && rightPanelMode === "compact";
+    const toggledList = Array.from(toggledLargeGroups).sort();
     const key = JSON.stringify([
       snapshot.vocabulary.group,
       snapshot.vocabulary.node,
       snapshot.vocabulary.drain,
+      snapshot.vocabulary.host ?? "",
       snapshot.toVersion,
+      useCompactGrid,
+      groups.length > 4 ? rightPanelMode : "all",
+      toggledList,
       ...groups.map((g) => [
         g.id,
         g.name,
         g.paused,
         g.maxUnavailable,
+        g.order ?? -1,
+        g.canaries ?? -1,
+        g.serial ?? false,
+        g.phase ?? "",
+        g.currentZone ?? "",
+        g.rolloutDetailText ?? "",
         g.completionText,
         g.assessmentLabel,
         ...g.nodes.map((n) => [
           n.node.id,
           n.node.name,
-          n.node.schedulable,
+          n.cordoned,
           n.node.lifecycle,
           n.node.power,
           n.node.healthLed,
           n.node.version,
           n.node.targetVersion ?? "",
+          n.node.activity ?? "",
+          n.hostName ?? "",
+          n.zone ?? "",
+          n.phaseIcon,
+          n.phaseLabel,
           n.progressPct ?? -1,
           n.podCount,
           n.cpuText,
@@ -1010,16 +1111,26 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
     if (key === lastGroupsKey) return;
     lastGroupsKey = key;
 
+    const hostLabel = snapshot.vocabulary.host ?? "host";
     const fragments = document.createDocumentFragment();
-    for (const group of groups) {
+
+    const buildGroupCard = (group: (typeof groups)[number], collapsibleTable: boolean): HTMLElement => {
       const card = el("div", "pool-card");
       const header = el("div", "pool-header");
 
       const topRow = el("div", "pool-header-top");
       const titleWrap = el("span", "hud-panel-title-group");
+      if (group.order !== undefined) {
+        titleWrap.appendChild(el("span", "ui-badge ui-mono", `#${group.order}`));
+      }
       titleWrap.append(el("span", "pool-name", group.name), el("span", "ui-badge", snapshot.vocabulary.group));
 
       const rightWrap = el("span", "hud-panel-title-group");
+      if (group.rolloutDetailText && group.rolloutDetailIcon && group.rolloutDetailColor) {
+        rightWrap.appendChild(
+          makeBadge(group.rolloutDetailIcon, group.rolloutDetailText, group.rolloutDetailColor, "pool-rollout-badge"),
+        );
+      }
       rightWrap.append(
         el("span", "ui-mono pool-completion", group.completionText),
         makeBadge(group.assessmentIcon, group.assessmentLabel, group.assessmentColor),
@@ -1033,7 +1144,22 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       barTrack.appendChild(barFill);
 
       const metaRow = el("div", "pool-meta-row");
-      metaRow.appendChild(el("span", "ui-mono", `maxUnavailable: ${group.maxUnavailable}`));
+      const policyParts: string[] = [];
+      if (group.canaries !== undefined) {
+        policyParts.push(`canaries: ${group.canaries}`);
+      }
+      if (group.serial !== undefined) {
+        policyParts.push(group.serial ? "serial" : "parallel");
+      }
+      policyParts.push(`maxUnavailable: ${group.maxUnavailable}`);
+      if (group.phase && !group.rolloutDetailText) {
+        policyParts.push(`phase: ${group.phase}`);
+      }
+      if (group.currentZone && (!group.rolloutDetailText || !group.rolloutDetailText.includes(group.currentZone))) {
+        policyParts.push(`zone: ${group.currentZone}`);
+      }
+      metaRow.appendChild(el("span", "ui-mono", policyParts.join(" · ")));
+
       const metaCounts = el("span", "ui-mono");
       const parts = [`${group.updatedCount}/${group.totalNodes} updated`];
       if (group.updatingCount > 0) parts.push(`${group.updatingCount} updating`);
@@ -1043,6 +1169,41 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       metaRow.appendChild(metaCounts);
 
       header.append(topRow, barTrack, metaRow);
+
+      const isActiveGroup =
+        group.updatingCount > 0 ||
+        group.degradedCount > 0 ||
+        group.paused ||
+        group.phase === "canaries" ||
+        group.phase === "rolling";
+      const defaultCollapsed = collapsibleTable && !isActiveGroup;
+      const isTableExpanded = toggledLargeGroups.has(group.id) ? defaultCollapsed : !defaultCollapsed;
+
+      if (collapsibleTable) {
+        const toggleBtn = el("button", "ui-btn ui-btn-compact pool-table-toggle");
+        toggleBtn.type = "button";
+        toggleBtn.append(
+          createIcon(isTableExpanded ? "chevron-down" : "chevron-right"),
+          el("span", undefined, isTableExpanded ? `Hide ${pluralize(nodeSingular)}` : `Show ${group.totalNodes} ${pluralize(nodeSingular)}`),
+        );
+        toggleBtn.addEventListener("click", (ev) => {
+          blurOnMouseClick(toggleBtn, ev);
+          if (toggledLargeGroups.has(group.id)) {
+            toggledLargeGroups.delete(group.id);
+          } else {
+            toggledLargeGroups.add(group.id);
+          }
+          if (lastSnapshot) renderGroups(lastSnapshot);
+        });
+        header.appendChild(toggleBtn);
+      }
+
+      card.appendChild(header);
+
+      if (!isTableExpanded) {
+        card.classList.add("pool-card-minimized");
+        return card;
+      }
 
       const table = el("table", "node-table");
       const thead = el("thead");
@@ -1062,7 +1223,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
         dot.style.backgroundColor = rowVm.ledColor;
         dot.title = `Power: ${rowVm.node.power}, Health LED: ${rowVm.node.healthLed}`;
         nameWrap.append(dot, el("span", "ui-mono", rowVm.node.name));
-        if (!rowVm.node.schedulable) {
+        if (rowVm.cordoned) {
           const cordonWrap = el("span");
           cordonWrap.title = "Unschedulable";
           cordonWrap.style.color = STATUS_COLORS.cordoned;
@@ -1071,19 +1232,34 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
           nameWrap.appendChild(cordonWrap);
         }
         nameTd.appendChild(nameWrap);
+        if (rowVm.hostName) {
+          const hostSub = el(
+            "div",
+            "node-submeta ui-mono",
+            `${hostLabel}: ${rowVm.hostName}${rowVm.zone ? ` · ${rowVm.zone}` : ""}`,
+          );
+          nameTd.appendChild(hostSub);
+        }
 
         const assessTd = el("td");
         assessTd.appendChild(makeBadge(rowVm.assessmentIcon, rowVm.assessmentLabel, rowVm.assessmentColor));
 
         const phaseTd = el("td");
         const phaseWrap = el("div", "node-phase-wrap");
-        const phaseText = el(
-          "span",
-          undefined,
-          rowVm.progressPct !== undefined ? `${rowVm.phaseLabel} (${rowVm.progressPct}%)` : rowVm.phaseLabel,
+        const phaseBadge = el("span", "node-phase-badge");
+        phaseBadge.style.color = rowVm.phaseColor;
+        phaseBadge.append(
+          createIcon(rowVm.phaseIcon),
+          el(
+            "span",
+            undefined,
+            rowVm.progressPct !== undefined ? `${rowVm.phaseLabel} (${rowVm.progressPct}%)` : rowVm.phaseLabel,
+          ),
         );
-        phaseText.style.color = rowVm.phaseColor;
-        phaseWrap.appendChild(phaseText);
+        phaseWrap.appendChild(phaseBadge);
+        if (rowVm.activity) {
+          phaseWrap.appendChild(el("div", "node-submeta ui-mono", rowVm.activity));
+        }
         if (rowVm.progressPct !== undefined) {
           const miniTrack = el("div", "node-mini-bar");
           const miniFill = el("div", "node-mini-bar-fill");
@@ -1102,8 +1278,70 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       }
 
       table.append(thead, tbody);
-      card.append(header, table);
-      fragments.appendChild(card);
+      card.appendChild(table);
+      return card;
+    };
+
+    if (useCompactGrid) {
+      const totalNodesAll = groups.reduce((s, g) => s + g.totalNodes, 0);
+      const updatedAll = groups.reduce((s, g) => s + g.updatedCount, 0);
+      const updatingGroupsCount = groups.filter((g) => g.updatingCount > 0 || g.phase === "canaries" || g.phase === "rolling").length;
+      const degradedGroupsCount = groups.filter((g) => g.degradedCount > 0).length;
+
+      const summaryCard = el("div", "pool-card pool-summary-card");
+      const sumTop = el("div", "pool-header-top");
+      sumTop.append(
+        el("span", "pool-name", `${groups.length} ${groupPlural}`),
+        el("span", "ui-mono pool-completion", `${updatedAll}/${totalNodesAll} ${pluralize(nodeSingular)}`),
+      );
+      const sumBarTrack = el("div", "pool-bar-track");
+      const sumBarFill = el("div", "pool-bar-fill");
+      sumBarFill.style.width = `${totalNodesAll > 0 ? Math.round((updatedAll / totalNodesAll) * 100) : 0}%`;
+      sumBarFill.style.backgroundColor = degradedGroupsCount > 0 ? STATUS_COLORS.failed : STATUS_COLORS.newVersion;
+      sumBarTrack.appendChild(sumBarFill);
+      const sumMeta = el(
+        "div",
+        "pool-meta-row ui-mono",
+        `${updatingGroupsCount} in flight${degradedGroupsCount > 0 ? ` · ${degradedGroupsCount} degraded` : ""} · press ] for all`,
+      );
+      summaryCard.append(sumTop, sumBarTrack, sumMeta);
+      fragments.appendChild(summaryCard);
+
+      const activeGroups = groups.filter(
+        (g) => g.updatingCount > 0 || g.degradedCount > 0 || g.paused || g.phase === "canaries" || g.phase === "rolling",
+      );
+      const featured = activeGroups.length > 0 ? activeGroups : groups.slice(0, 1);
+      const featuredIds = new Set(featured.map((g) => g.id));
+
+      for (const group of featured) {
+        fragments.appendChild(buildGroupCard(group, false));
+      }
+
+      const compactGrid = el("div", "pool-compact-grid");
+      let hasCompactPills = false;
+      for (const group of groups) {
+        if (featuredIds.has(group.id)) continue;
+        hasCompactPills = true;
+        const pill = el("div", "pool-compact-pill");
+        const left = el("span", "pool-compact-name ui-mono");
+        left.textContent = group.order !== undefined ? `#${group.order} ${group.name}` : group.name;
+        const right = el("span", "pool-compact-stat ui-mono");
+        right.style.color = group.assessmentColor;
+        right.textContent = group.completionText;
+        pill.append(left, right);
+        if (group.rolloutDetailText) {
+          pill.title = `${group.name}: ${group.rolloutDetailText}`;
+        }
+        compactGrid.appendChild(pill);
+      }
+      if (hasCompactPills) {
+        fragments.appendChild(compactGrid);
+      }
+    } else {
+      const collapsible = groups.length > 4;
+      for (const group of groups) {
+        fragments.appendChild(buildGroupCard(group, collapsible));
+      }
     }
 
     groupsList.replaceChildren(fragments);
@@ -1175,15 +1413,29 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
 
   function renderWorkloads(snapshot: ClusterSnapshot): void {
     const workloads = summarizeWorkloads(snapshot);
-    const key = JSON.stringify(
-      workloads.map((w) => [w.id, w.availableReplicas, w.replicas, w.pendingCount, w.disruptionText ?? ""]),
-    );
+    const key = JSON.stringify([
+      snapshot.vocabulary.workloadInstance ?? "",
+      ...workloads.map((w) => [
+        w.id,
+        w.availableReplicas,
+        w.replicas,
+        w.startingCount,
+        w.evacuatingCount,
+        w.terminatingCount,
+        w.pendingCount,
+        w.pendingReasons,
+        w.disruptionText ?? "",
+      ]),
+    ]);
     if (key === lastWorkloadsKey) return;
     lastWorkloadsKey = key;
 
     const totalPending = workloads.reduce((sum, w) => sum + w.pendingCount, 0);
+    const baseTitle = snapshot.vocabulary.workloadInstance
+      ? `${pluralize(snapshot.vocabulary.workloadInstance)} & Capacity`
+      : "Workloads & Capacity";
     workloadsHeaderText.textContent =
-      totalPending > 0 ? `Workloads & Capacity (${totalPending} Pending)` : "Workloads & Capacity";
+      totalPending > 0 ? `${baseTitle} (${totalPending} Pending)` : baseTitle;
 
     const fragments = document.createDocumentFragment();
     for (const w of workloads) {
@@ -1194,17 +1446,47 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       head.append(swatch, el("span", undefined, w.name));
 
       const sub = el("div", "workload-chip-sub");
-      const availColor = w.availableReplicas < w.replicas ? STATUS_COLORS.cordoned : STATUS_COLORS.newVersion;
-      const repSpan = el("span", "ui-mono", `${w.availableReplicas}/${w.replicas} ready`);
-      repSpan.style.color = availColor;
+      const repSpan = el("span", "workload-phase-item ui-mono");
+      repSpan.style.color = w.readyColor;
+      repSpan.append(createIcon(w.readyIcon), el("span", undefined, `${w.availableReplicas}/${w.replicas} ready`));
       sub.appendChild(repSpan);
+
+      const alertsWrap = el("div", "workload-phase-alerts");
+      let hasPhaseAlert = false;
+      if (w.evacuatingCount > 0) {
+        hasPhaseAlert = true;
+        const evac = el("span", "workload-phase-item ui-mono");
+        evac.style.color = "#38bdf8";
+        evac.append(createIcon("evacuate"), el("span", undefined, `${w.evacuatingCount} evacuating`));
+        alertsWrap.appendChild(evac);
+      }
+      if (w.startingCount > 0) {
+        hasPhaseAlert = true;
+        const starting = el("span", "workload-phase-item ui-mono");
+        starting.style.color = STATUS_COLORS.working;
+        starting.append(createIcon("working"), el("span", undefined, `${w.startingCount} starting`));
+        alertsWrap.appendChild(starting);
+      }
+      if (w.terminatingCount > 0) {
+        hasPhaseAlert = true;
+        const term = el("span", "workload-phase-item ui-mono");
+        term.style.color = STATUS_COLORS.cordoned;
+        term.append(createIcon("power"), el("span", undefined, `${w.terminatingCount} terminating`));
+        alertsWrap.appendChild(term);
+      }
       if (w.pendingCount > 0) {
-        const pend = el("span", "ui-mono", `${w.pendingCount} pending`);
+        hasPhaseAlert = true;
+        const reasonSuffix = w.pendingReasons.length > 0 ? ` (${w.pendingReasons[0]})` : "";
+        const pend = el("span", "workload-phase-item ui-mono");
         pend.style.color = STATUS_COLORS.failed;
-        sub.appendChild(pend);
+        pend.append(createIcon("warning"), el("span", undefined, `${w.pendingCount} pending${reasonSuffix}`));
+        alertsWrap.appendChild(pend);
       }
 
       chip.append(head, sub);
+      if (hasPhaseAlert) {
+        chip.appendChild(alertsWrap);
+      }
       if (w.disruptionText) {
         chip.title = w.disruptionText;
       }
@@ -1358,6 +1640,67 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       fragments.appendChild(row);
     }
     eventLogList.replaceChildren(fragments);
+  }
+
+  function renderOperationLog(snapshot: ClusterSnapshot): void {
+    const rawLog = snapshot.operationLog;
+    if (!rawLog) {
+      opLogPanel.classList.add("ui-hidden");
+      lastOpLogCount = -1;
+      lastOpLogKey = "";
+      return;
+    }
+
+    opLogPanel.classList.remove("ui-hidden");
+    const opName = snapshot.vocabulary.operation;
+    const titleLabel = opName ? `${opName} Log` : "Operation Log";
+    opLogTitleText.textContent = titleLabel;
+
+    const rows = summarizeOperationLog(rawLog);
+    const errorCount = rows.filter((r) => r.level === "error").length;
+    opLogCountBadge.textContent = `${rows.length} line${rows.length === 1 ? "" : "s"}`;
+    opLogErrorBadge.classList.toggle("ui-hidden", errorCount === 0);
+    if (errorCount > 0) {
+      opLogErrorBadge.replaceChildren(
+        createIcon("error"),
+        el("span", undefined, `${errorCount} error${errorCount === 1 ? "" : "s"}`),
+      );
+    }
+
+    const tail = rows[rows.length - 1];
+    const nextKey = `${titleLabel}|${rows.length}|${errorCount}|${tail?.atText ?? ""}|${tail?.text ?? ""}`;
+    if (nextKey === lastOpLogKey && lastOpLogCount === rows.length) {
+      return;
+    }
+    lastOpLogKey = nextKey;
+    lastOpLogCount = rows.length;
+
+    const fragments = document.createDocumentFragment();
+    if (rows.length === 0) {
+      fragments.appendChild(el("div", "op-log-empty", "Waiting for task output..."));
+    } else {
+      // Oldest at top, newest at bottom so fresh streaming lines stay visible at the bottom.
+      for (const rowVm of rows) {
+        const rowEl = el(
+          "div",
+          `op-log-line${rowVm.level === "error" ? " op-log-line-error" : rowVm.level === "warning" ? " op-log-line-warning" : ""}`,
+        );
+        if (rowVm.level === "error" || rowVm.level === "warning") {
+          const iconWrap = el("span", "op-log-level-icon");
+          iconWrap.appendChild(createIcon(rowVm.icon));
+          rowEl.appendChild(iconWrap);
+        }
+        rowEl.appendChild(el("span", "op-log-clock", rowVm.atText));
+        rowEl.appendChild(el("span", "op-log-text", rowVm.text));
+        fragments.appendChild(rowEl);
+      }
+    }
+
+    opLogList.replaceChildren(fragments);
+    const box = opLogList as unknown as { scrollTop?: number; scrollHeight?: number };
+    if (typeof box.scrollHeight === "number") {
+      box.scrollTop = box.scrollHeight;
+    }
   }
 
   function renderDebriefScreen(report: ScoreReport): void {
@@ -1553,6 +1896,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       case "toggle-right-panel":
         toggleRightPanelExpand();
         break;
+      case "toggle-operation-log":
+        toggleOpLogExpand();
+        break;
       case "select-scenario":
         currentScenarioId = action.scenarioId;
         renderScenarioSelect();
@@ -1572,6 +1918,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
 
   syncLeftPanelMode();
   syncRightPanelMode();
+  syncOpLogMode();
   syncCameraPresetButtons();
   syncFullscreenButton();
   renderPlaybackControls(lastPlayback);
@@ -1610,19 +1957,25 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       if (isFreshRun) {
         leftPanelMode = mode === "walkthrough" ? "compact" : "expanded";
         rightPanelMode = mode === "walkthrough" ? "compact" : "expanded";
+        opLogMode = mode === "walkthrough" ? "compact" : "expanded";
         syncLeftPanelMode();
         syncRightPanelMode();
+        syncOpLogMode();
       }
       eventLog.length = 0;
       lastEventLogVersion = -1;
       decisionPrompts.clear();
+      toggledLargeGroups.clear();
       lastComponentsKey = "";
       lastGroupsKey = "";
       lastAlertsKey = "";
       lastWorkloadsKey = "";
+      lastOpLogKey = "";
+      lastOpLogCount = -1;
       lastPhasesKey = "";
       lastDecisionKey = "";
       lastScenarioSelectKey = "";
+      opLogPanel.classList.add("ui-hidden");
       renderEventLog();
       renderScenarioSelect();
       setScreen("run");
@@ -1650,6 +2003,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       renderAlerts(snapshot);
       renderWorkloads(snapshot);
       renderDecision(snapshot);
+      renderOperationLog(snapshot);
       renderCaptionAndTimeline(snapshot, playback);
       renderPlaybackControls(playback);
       renderEventLog();
@@ -1657,13 +2011,14 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
 
     handleEvents(events: SimEvent[]): void {
       if (events.length === 0) return;
+      const vocab = lastSnapshot?.vocabulary;
       for (const ev of events) {
         if (ev.type === "decision-required") {
           decisionPrompts.set(ev.decision.id, ev.decision.prompt);
         }
         eventLog.push({
           atText: formatClock(ev.at),
-          summary: formatSimEventSummary(ev),
+          summary: formatSimEventSummary(ev, vocab),
         });
       }
       if (eventLog.length > 50) {

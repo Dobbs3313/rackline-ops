@@ -4,15 +4,21 @@ import {
   type ClusterSnapshot,
   type Id,
   type NodeLifecycle,
+  type NodeState,
+  type PodPhase,
   type SimEvent,
 } from "../core/contracts";
 import {
+  VM_POD_SCALE,
   clamp,
   computePodShelfPosition,
   computeVisualDurations,
+  computeVmPodPosition,
   evaluateFlightArc,
+  isNodeFailedState,
   isNodeUpdatingOrFaulted,
   type DatacenterLayout,
+  type VmLayoutData,
 } from "./layout";
 
 export interface PodFlight {
@@ -21,6 +27,8 @@ export interface PodFlight {
   colorHex: string;
   fromPos: THREE.Vector3;
   toPos: THREE.Vector3 | null;
+  fromScale: number;
+  toScale: number;
   toNodeId: Id | null;
   toPending: boolean;
   fadeOut: boolean;
@@ -37,6 +45,7 @@ export interface RenderedPodInstance {
   scale: number;
   inFlight: boolean;
   highlighted: boolean;
+  evacuating: boolean;
 }
 
 export interface ActiveFlightArc {
@@ -54,6 +63,22 @@ export interface DrainBlockHighlight {
   untilRealTime: number;
 }
 
+export interface VmAnimVisualState {
+  scale: number;
+  opacity: number;
+  ghostOpacity: number;
+  pulse: number;
+}
+
+interface EvacuationOrigin {
+  workloadId: Id;
+  sourcePodId: Id;
+  fromNodeId: Id;
+  fromPos: THREE.Vector3;
+  fromScale: number;
+  expiresAt: number;
+}
+
 export class SceneAnimationState {
   private realTime = 0;
   private playbackSpeed = 1;
@@ -61,10 +86,13 @@ export class SceneAnimationState {
 
   private flights = new Map<Id, PodFlight>();
   private renderedPodPos = new Map<Id, THREE.Vector3>();
+  private renderedPodScale = new Map<Id, number>();
   private lastPodLocationKey = new Map<Id, string>();
   private lastPodWorkload = new Map<Id, Id>();
+  private lastPodPhase = new Map<Id, PodPhase>();
   private lastNodeVersion = new Map<Id, string>();
   private lastNodeLifecycle = new Map<Id, NodeLifecycle>();
+  private evacuationOrigins: EvacuationOrigin[] = [];
 
   private arrivalBounceUntil = new Map<Id, number>();
   private versionFlashUntil = new Map<Id, number>();
@@ -73,6 +101,8 @@ export class SceneAnimationState {
   private drainBlockByNode = new Map<Id, DrainBlockHighlight>();
   private smoothedNodeProgress = new Map<Id, number>();
   private fallbackUpdatingElapsed = new Map<Id, number>();
+  private recreateElapsed = new Map<Id, number>();
+  private materializeFlashUntil = new Map<Id, { until: number; duration: number }>();
 
   private recentActiveNodes: Id[] = [];
   private finishedWaveStart: number | null = null;
@@ -92,10 +122,13 @@ export class SceneAnimationState {
   reset(): void {
     this.flights.clear();
     this.renderedPodPos.clear();
+    this.renderedPodScale.clear();
     this.lastPodLocationKey.clear();
     this.lastPodWorkload.clear();
+    this.lastPodPhase.clear();
     this.lastNodeVersion.clear();
     this.lastNodeLifecycle.clear();
+    this.evacuationOrigins = [];
     this.arrivalBounceUntil.clear();
     this.versionFlashUntil.clear();
     this.readyFlashUntil.clear();
@@ -103,6 +136,8 @@ export class SceneAnimationState {
     this.drainBlockByNode.clear();
     this.smoothedNodeProgress.clear();
     this.fallbackUpdatingElapsed.clear();
+    this.recreateElapsed.clear();
+    this.materializeFlashUntil.clear();
     this.recentActiveNodes = [];
     this.finishedWaveStart = null;
     this.lastSimSeconds = -1;
@@ -112,6 +147,7 @@ export class SceneAnimationState {
     events: readonly SimEvent[],
     snapshot: ClusterSnapshot | null,
     layout: DatacenterLayout | null,
+    vmLayout: VmLayoutData | null = null,
   ): void {
     if (events.length === 0) return;
 
@@ -125,9 +161,13 @@ export class SceneAnimationState {
           if (
             ev.to === "cordoned" ||
             ev.to === "draining" ||
+            ev.to === "stopping" ||
+            ev.to === "recreating" ||
+            ev.to === "starting" ||
             ev.to === "updating" ||
             ev.to === "rebooting" ||
             ev.to === "post" ||
+            ev.to === "not-ready" ||
             ev.to === "failed"
           ) {
             this.pushRecentActiveNode(ev.nodeId);
@@ -148,6 +188,16 @@ export class SceneAnimationState {
           if (ev.to === "updating" && ev.from !== "updating") {
             this.smoothedNodeProgress.set(ev.nodeId, 0);
             this.fallbackUpdatingElapsed.set(ev.nodeId, 0);
+          }
+          if (ev.to === "recreating" && ev.from !== "recreating") {
+            this.recreateElapsed.set(ev.nodeId, 0);
+          }
+          if (ev.from === "recreating" && ev.to !== "recreating" && ev.to !== "failed") {
+            this.recreateElapsed.delete(ev.nodeId);
+            this.materializeFlashUntil.set(ev.nodeId, {
+              until: this.realTime + durations.vmMaterializeSeconds,
+              duration: durations.vmMaterializeSeconds,
+            });
           }
           if (ev.to !== "draining" && ev.to !== "cordoned") {
             this.drainBlockByNode.delete(ev.nodeId);
@@ -180,12 +230,36 @@ export class SceneAnimationState {
           break;
         }
 
+        case "pod-evacuating": {
+          const podInSnap = snapshot?.pods.find((p) => p.id === ev.podId);
+          const workloadId =
+            podInSnap?.workloadId ?? this.lastPodWorkload.get(ev.podId) ?? "";
+          const fromPos = this.resolveEvictionOrigin(
+            ev.podId,
+            ev.nodeId,
+            layout,
+            vmLayout,
+          );
+          const fromScale = this.resolveNodePodScale(ev.nodeId, vmLayout);
+          this.evacuationOrigins.push({
+            workloadId,
+            sourcePodId: ev.podId,
+            fromNodeId: ev.nodeId,
+            fromPos,
+            fromScale,
+            expiresAt: this.realTime + Math.max(2.0, durations.podFlightSeconds * 3),
+          });
+          break;
+        }
+
         case "pod-evicted": {
           const fromPos = this.resolveEvictionOrigin(
             ev.podId,
             ev.fromNodeId,
             layout,
+            vmLayout,
           );
+          const fromScale = this.resolveNodePodScale(ev.fromNodeId, vmLayout);
           const workloadId = this.lastPodWorkload.get(ev.podId) ?? "";
           const colorHex =
             workloadColorById.get(workloadId) ?? WORKLOAD_PALETTE[0];
@@ -195,6 +269,8 @@ export class SceneAnimationState {
             colorHex,
             fromPos,
             toPos: null,
+            fromScale,
+            toScale: fromScale,
             toNodeId: null,
             toPending: false,
             fadeOut: false,
@@ -208,11 +284,13 @@ export class SceneAnimationState {
         }
 
         case "pod-scheduled": {
+          const toScale = this.resolveNodePodScale(ev.toNodeId, vmLayout);
           const existing = this.flights.get(ev.podId);
           if (existing && !existing.fadeOut) {
             existing.toNodeId = ev.toNodeId;
             existing.toPending = false;
-            existing.toPos = this.estimateNodeSlot(ev.toNodeId, layout);
+            existing.toScale = toScale;
+            existing.toPos = this.estimateNodeSlot(ev.toNodeId, layout, vmLayout);
             const idx = unmatchedEvictions.indexOf(existing);
             if (idx >= 0) unmatchedEvictions.splice(idx, 1);
             break;
@@ -236,7 +314,34 @@ export class SceneAnimationState {
               workloadId: replacementWl,
               colorHex,
               fromPos: evicted.fromPos.clone(),
-              toPos: this.estimateNodeSlot(ev.toNodeId, layout),
+              toPos: this.estimateNodeSlot(ev.toNodeId, layout, vmLayout),
+              fromScale: evicted.fromScale,
+              toScale,
+              toNodeId: ev.toNodeId,
+              toPending: false,
+              fadeOut: false,
+              elapsed: 0,
+              duration: durations.podFlightSeconds,
+              awaitingTargetElapsed: 0,
+            });
+            break;
+          }
+
+          // Check if an evacuating pod spawned a replacement pod
+          const evacOrigin = this.consumeEvacuationOrigin(replacementWl);
+          if (evacOrigin) {
+            const colorHex =
+              workloadColorById.get(evacOrigin.workloadId) ??
+              workloadColorById.get(replacementWl) ??
+              WORKLOAD_PALETTE[0];
+            this.flights.set(ev.podId, {
+              podId: ev.podId,
+              workloadId: replacementWl || evacOrigin.workloadId,
+              colorHex,
+              fromPos: evacOrigin.fromPos.clone(),
+              toPos: this.estimateNodeSlot(ev.toNodeId, layout, vmLayout),
+              fromScale: evacOrigin.fromScale,
+              toScale,
               toNodeId: ev.toNodeId,
               toPending: false,
               fadeOut: false,
@@ -257,7 +362,9 @@ export class SceneAnimationState {
               workloadId: replacementWl,
               colorHex,
               fromPos: knownPos.clone(),
-              toPos: this.estimateNodeSlot(ev.toNodeId, layout),
+              toPos: this.estimateNodeSlot(ev.toNodeId, layout, vmLayout),
+              fromScale: this.renderedPodScale.get(ev.podId) ?? 1,
+              toScale,
               toNodeId: ev.toNodeId,
               toPending: false,
               fadeOut: false,
@@ -274,6 +381,7 @@ export class SceneAnimationState {
           if (existing && !existing.fadeOut) {
             existing.toNodeId = null;
             existing.toPending = true;
+            existing.toScale = 1;
             existing.toPos = layout
               ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
               : existing.fromPos.clone();
@@ -301,6 +409,34 @@ export class SceneAnimationState {
               toPos: layout
                 ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
                 : evicted.fromPos.clone(),
+              fromScale: evicted.fromScale,
+              toScale: 1,
+              toNodeId: null,
+              toPending: true,
+              fadeOut: false,
+              elapsed: 0,
+              duration: durations.podFlightSeconds,
+              awaitingTargetElapsed: 0,
+            });
+            break;
+          }
+
+          const evacOrigin = this.consumeEvacuationOrigin(wl);
+          if (evacOrigin) {
+            const colorHex =
+              workloadColorById.get(evacOrigin.workloadId) ??
+              workloadColorById.get(wl) ??
+              WORKLOAD_PALETTE[0];
+            this.flights.set(ev.podId, {
+              podId: ev.podId,
+              workloadId: wl || evacOrigin.workloadId,
+              colorHex,
+              fromPos: evacOrigin.fromPos.clone(),
+              toPos: layout
+                ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
+                : evacOrigin.fromPos.clone(),
+              fromScale: evacOrigin.fromScale,
+              toScale: 1,
               toNodeId: null,
               toPending: true,
               fadeOut: false,
@@ -322,6 +458,8 @@ export class SceneAnimationState {
               toPos: layout
                 ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
                 : knownPos.clone(),
+              fromScale: this.renderedPodScale.get(ev.podId) ?? 1,
+              toScale: 1,
               toNodeId: null,
               toPending: true,
               fadeOut: false,
@@ -353,6 +491,8 @@ export class SceneAnimationState {
     snapshot: ClusterSnapshot,
     layout: DatacenterLayout,
     targetPositions: ReadonlyMap<Id, THREE.Vector3>,
+    vmLayout: VmLayoutData | null = null,
+    targetScales?: ReadonlyMap<Id, number>,
   ): void {
     // Detect rewind / restart / scenario swap and clear stale transient state.
     const isFirstSnapshot = this.lastSimSeconds < 0;
@@ -367,6 +507,11 @@ export class SceneAnimationState {
 
     const durations = computeVisualDurations(this.playbackSpeed);
     const workloadColorById = buildWorkloadColorMap(snapshot);
+
+    // Prune expired evacuation origins
+    this.evacuationOrigins = this.evacuationOrigins.filter(
+      (o) => o.expiresAt > this.realTime,
+    );
 
     // Track node changes even if snapshot updated without explicit events
     for (const node of snapshot.nodes) {
@@ -401,21 +546,41 @@ export class SceneAnimationState {
           this.smoothedNodeProgress.set(node.id, node.progress ?? 0);
           this.fallbackUpdatingElapsed.set(node.id, 0);
         }
+        if (node.lifecycle === "recreating") {
+          this.recreateElapsed.set(node.id, 0);
+        }
+        if (
+          prevLifecycle === "recreating" &&
+          node.lifecycle !== "recreating" &&
+          !isNodeFailedState(node)
+        ) {
+          this.recreateElapsed.delete(node.id);
+          this.materializeFlashUntil.set(node.id, {
+            until: this.realTime + durations.vmMaterializeSeconds,
+            duration: durations.vmMaterializeSeconds,
+          });
+        }
+      } else if (prevLifecycle === undefined && node.lifecycle === "recreating") {
+        this.recreateElapsed.set(node.id, 0);
       }
       this.lastNodeLifecycle.set(node.id, node.lifecycle);
     }
 
     // Reconcile pods & active flights
     const currentPodsById = new Map(snapshot.pods.map((p) => [p.id, p]));
+    const evacuatingPods = snapshot.pods.filter((p) => p.phase === "evacuating");
 
     // Update destinations for active flights whose pod exists in snapshot
     for (const [podId, flight] of this.flights) {
       const pod = currentPodsById.get(podId);
       const targetPos = targetPositions.get(podId);
+      const toScale = targetScales?.get(podId) ?? (pod?.nodeId && vmLayout?.vmById.has(pod.nodeId) ? VM_POD_SCALE : 1);
       if (pod && targetPos && !flight.fadeOut) {
         flight.toPos = targetPos.clone();
         flight.toNodeId = pod.nodeId;
         flight.toPending = !pod.nodeId || pod.phase === "pending";
+        flight.toScale = toScale;
+        flight.workloadId = pod.workloadId;
         flight.colorHex =
           workloadColorById.get(pod.workloadId) ?? flight.colorHex;
       } else if (!pod && !flight.fadeOut && flight.toPos === null) {
@@ -427,12 +592,15 @@ export class SceneAnimationState {
       }
     }
 
-    // Detect pod location changes that happened directly in snapshot without handleEvents
+    // Detect pod location changes (or newly created replacements for evacuating pods) directly in snapshot
     for (const pod of snapshot.pods) {
       const locKey =
         !pod.nodeId || pod.phase === "pending" ? "__pending__" : pod.nodeId;
       const prevLocKey = this.lastPodLocationKey.get(pod.id);
       const targetPos = targetPositions.get(pod.id);
+      const targetScale =
+        targetScales?.get(pod.id) ??
+        (pod.nodeId && vmLayout?.vmById.has(pod.nodeId) ? VM_POD_SCALE : 1);
       const colorHex =
         workloadColorById.get(pod.workloadId) ?? WORKLOAD_PALETTE[0];
 
@@ -452,6 +620,44 @@ export class SceneAnimationState {
             colorHex,
             fromPos: fromPos.clone(),
             toPos: targetPos.clone(),
+            fromScale: this.renderedPodScale.get(pod.id) ?? targetScale,
+            toScale: targetScale,
+            toNodeId: pod.nodeId,
+            toPending: locKey === "__pending__",
+            fadeOut: false,
+            elapsed: 0,
+            duration: durations.podFlightSeconds,
+            awaitingTargetElapsed: 0,
+          });
+        }
+      } else if (
+        !isFirstSnapshot &&
+        !isRewind &&
+        prevLocKey === undefined &&
+        pod.phase !== "evacuating" &&
+        targetPos &&
+        !this.flights.has(pod.id)
+      ) {
+        // Brand-new pod: if there's a matching evacuating pod of the same workload, fly from it!
+        const evacSource = evacuatingPods.find(
+          (ep) => ep.id !== pod.id && ep.workloadId === pod.workloadId,
+        );
+        const sourcePos = evacSource
+          ? this.renderedPodPos.get(evacSource.id) ?? targetPositions.get(evacSource.id)
+          : undefined;
+        if (evacSource && sourcePos) {
+          const fromScale =
+            (evacSource.nodeId && vmLayout?.vmById.has(evacSource.nodeId))
+              ? VM_POD_SCALE
+              : this.renderedPodScale.get(evacSource.id) ?? 1;
+          this.flights.set(pod.id, {
+            podId: pod.id,
+            workloadId: pod.workloadId,
+            colorHex,
+            fromPos: sourcePos.clone(),
+            toPos: targetPos.clone(),
+            fromScale,
+            toScale: targetScale,
             toNodeId: pod.nodeId,
             toPending: locKey === "__pending__",
             fadeOut: false,
@@ -464,10 +670,12 @@ export class SceneAnimationState {
 
       this.lastPodLocationKey.set(pod.id, locKey);
       this.lastPodWorkload.set(pod.id, pod.workloadId);
+      this.lastPodPhase.set(pod.id, pod.phase);
 
       // Snap initial pods immediately if no flight exists
       if ((isFirstSnapshot || isRewind) && targetPos) {
         this.renderedPodPos.set(pod.id, targetPos.clone());
+        this.renderedPodScale.set(pod.id, targetScale);
       }
     }
 
@@ -476,8 +684,10 @@ export class SceneAnimationState {
       if (!currentPodsById.has(podId)) {
         this.lastPodLocationKey.delete(podId);
         this.lastPodWorkload.delete(podId);
+        this.lastPodPhase.delete(podId);
         if (!this.flights.has(podId)) {
           this.renderedPodPos.delete(podId);
+          this.renderedPodScale.delete(podId);
         }
       }
     }
@@ -490,6 +700,7 @@ export class SceneAnimationState {
     dtReal: number,
     snapshot: ClusterSnapshot | null,
     targetPositions: ReadonlyMap<Id, THREE.Vector3>,
+    targetScales?: ReadonlyMap<Id, number>,
   ): {
     pods: RenderedPodInstance[];
     flightArcs: ActiveFlightArc[];
@@ -499,7 +710,7 @@ export class SceneAnimationState {
 
     const durations = computeVisualDurations(this.playbackSpeed);
 
-    // Smooth OS-write progress bars
+    // Smooth OS-write progress bars and VM recreate timers
     if (snapshot) {
       for (const node of snapshot.nodes) {
         if (node.lifecycle === "updating") {
@@ -522,6 +733,13 @@ export class SceneAnimationState {
         } else {
           this.smoothedNodeProgress.delete(node.id);
           this.fallbackUpdatingElapsed.delete(node.id);
+        }
+
+        if (node.lifecycle === "recreating") {
+          const prev = this.recreateElapsed.get(node.id) ?? 0;
+          this.recreateElapsed.set(node.id, prev + dt);
+        } else {
+          this.recreateElapsed.delete(node.id);
         }
       }
     }
@@ -546,6 +764,10 @@ export class SceneAnimationState {
       if (targetPos && !flight.fadeOut) {
         flight.toPos.copy(targetPos);
       }
+      const targetScale = targetScales?.get(podId);
+      if (targetScale !== undefined && !flight.fadeOut) {
+        flight.toScale = targetScale;
+      }
 
       flight.elapsed += dt;
       const progress = clamp(
@@ -555,6 +777,9 @@ export class SceneAnimationState {
       );
       const pos = evaluateFlightArc(flight.fromPos, flight.toPos, progress);
       this.renderedPodPos.set(podId, pos);
+      const flightBaseScale =
+        flight.fromScale + (flight.toScale - flight.fromScale) * progress;
+      this.renderedPodScale.set(podId, flightBaseScale);
 
       flightArcs.push({
         podId,
@@ -569,6 +794,7 @@ export class SceneAnimationState {
         this.flights.delete(podId);
         if (flight.fadeOut) {
           this.renderedPodPos.delete(podId);
+          this.renderedPodScale.delete(podId);
         } else {
           this.arrivalBounceUntil.set(podId, this.realTime + 0.24);
         }
@@ -586,17 +812,18 @@ export class SceneAnimationState {
           workloadColorById.get(pod.workloadId) ?? WORKLOAD_PALETTE[0];
         const activeFlight = this.flights.get(pod.id);
         const target = targetPositions.get(pod.id);
+        const baseScale = targetScales?.get(pod.id) ?? 1;
 
         let pos: THREE.Vector3;
         let inFlight = false;
-        let scale = 1;
+        let scale = baseScale;
 
         if (activeFlight && activeFlight.toPos !== null) {
           inFlight = true;
           pos =
             this.renderedPodPos.get(pod.id)?.clone() ??
             activeFlight.fromPos.clone();
-          scale = 1.12;
+          scale = (this.renderedPodScale.get(pod.id) ?? baseScale) * 1.12;
         } else if (activeFlight) {
           // Hover slightly off shelf while waiting for destination resolution
           inFlight = true;
@@ -604,7 +831,7 @@ export class SceneAnimationState {
             .clone()
             .add(new THREE.Vector3(0, 0.14, 0.18));
           this.renderedPodPos.set(pod.id, pos.clone());
-          scale = 1.08;
+          scale = activeFlight.fromScale * 1.08;
         } else if (target) {
           const prev = this.renderedPodPos.get(pod.id);
           if (prev) {
@@ -614,19 +841,25 @@ export class SceneAnimationState {
             pos = target.clone();
             this.renderedPodPos.set(pod.id, pos.clone());
           }
+          this.renderedPodScale.set(pod.id, baseScale);
         } else {
           continue;
         }
 
-        // Subtle lifecycle / bounce / blocked-drain scale modulation
+        const evacuating = pod.phase === "evacuating";
+
+        // Subtle lifecycle / bounce / evacuating / blocked-drain scale modulation
         if (!inFlight) {
-          if (pod.phase === "pending" || !pod.nodeId) {
+          if (evacuating) {
+            const pulse = 0.5 + 0.5 * Math.sin(this.realTime * 8.5);
+            scale = baseScale * (0.94 + pulse * 0.24);
+          } else if (pod.phase === "pending" || !pod.nodeId) {
             pos.y += Math.sin(this.realTime * 2.8 + pods.length * 0.7) * 0.015;
-            scale = 0.94;
+            scale = baseScale * 0.94;
           } else if (pod.phase === "starting") {
-            scale = 0.76 + 0.2 * (0.5 + 0.5 * Math.sin(this.realTime * 8));
+            scale = baseScale * (0.76 + 0.2 * (0.5 + 0.5 * Math.sin(this.realTime * 8)));
           } else if (pod.phase === "terminating") {
-            scale = 0.74 + 0.14 * (0.5 + 0.5 * Math.sin(this.realTime * 11));
+            scale = baseScale * (0.74 + 0.14 * (0.5 + 0.5 * Math.sin(this.realTime * 11)));
           }
 
           const bounceUntil = this.arrivalBounceUntil.get(pod.id);
@@ -645,13 +878,14 @@ export class SceneAnimationState {
           ? this.drainBlockByNode.get(pod.nodeId)
           : undefined;
         const highlighted =
-          !!blockInfo &&
-          blockInfo.workloadId === pod.workloadId &&
-          blockInfo.untilRealTime > this.realTime;
+          evacuating ||
+          (!!blockInfo &&
+            blockInfo.workloadId === pod.workloadId &&
+            blockInfo.untilRealTime > this.realTime);
 
-        if (highlighted) {
+        if (highlighted && !evacuating) {
           const pulse = 0.5 + 0.5 * Math.sin(this.realTime * 9);
-          scale = Math.max(scale, 1.08 + pulse * 0.22);
+          scale = Math.max(scale, baseScale * (1.08 + pulse * 0.22));
         }
 
         pods.push({
@@ -662,6 +896,7 @@ export class SceneAnimationState {
           scale,
           inFlight,
           highlighted,
+          evacuating,
         });
       }
 
@@ -680,14 +915,101 @@ export class SceneAnimationState {
           workloadId: flight.workloadId,
           colorHex: flight.colorHex,
           position: pos.clone(),
-          scale: Math.max(0.05, 1 - progress),
+          scale: Math.max(0.05, flight.fromScale * (1 - progress)),
           inFlight: true,
           highlighted: false,
+          evacuating: false,
         });
       }
     }
 
     return { pods, flightArcs };
+  }
+
+  getVmVisualState(node: NodeState): VmAnimVisualState {
+    const durations = computeVisualDurations(this.playbackSpeed);
+    const pulse = 0.5 + 0.5 * Math.sin(this.realTime * 7.5);
+
+    const matInfo = this.materializeFlashUntil.get(node.id);
+    if (matInfo) {
+      const rem = matInfo.until - this.realTime;
+      if (rem <= 0) {
+        this.materializeFlashUntil.delete(node.id);
+      } else if (node.lifecycle !== "recreating") {
+        const t = 1 - clamp(rem / Math.max(0.05, matInfo.duration), 0, 1);
+        return {
+          scale: 0.68 + 0.32 * t + Math.sin(t * Math.PI) * 0.06,
+          opacity: 0.18 + 0.82 * t,
+          ghostOpacity: 0.72 * (1 - t),
+          pulse,
+        };
+      }
+    }
+
+    if (node.lifecycle === "recreating") {
+      if (node.progress !== undefined) {
+        const p = clamp(node.progress, 0, 1);
+        if (p < 0.45) {
+          const t = p / 0.45;
+          return {
+            scale: 1 - 0.34 * t,
+            opacity: 1 - 0.92 * t,
+            ghostOpacity: 0.25 + 0.65 * t,
+            pulse,
+          };
+        }
+        if (p < 0.65) {
+          return {
+            scale: 0.66,
+            opacity: 0.06,
+            ghostOpacity: 0.68 + 0.28 * pulse,
+            pulse,
+          };
+        }
+        const t = (p - 0.65) / 0.35;
+        return {
+          scale: 0.68 + 0.32 * t,
+          opacity: 0.14 + 0.86 * t,
+          ghostOpacity: 0.85 * (1 - t),
+          pulse,
+        };
+      }
+
+      const elapsed = this.recreateElapsed.get(node.id) ?? 0;
+      const dissolveDur = Math.max(0.2, durations.vmRecreateSeconds * 0.55);
+      const t = clamp(elapsed / dissolveDur, 0, 1);
+      return {
+        scale: 1 - 0.34 * t,
+        opacity: 1 - 0.92 * t,
+        ghostOpacity: 0.28 + 0.62 * t * (0.78 + 0.22 * pulse),
+        pulse,
+      };
+    }
+
+    if (node.lifecycle === "stopping") {
+      return {
+        scale: 0.96,
+        opacity: 0.76 + 0.12 * pulse,
+        ghostOpacity: 0,
+        pulse,
+      };
+    }
+
+    if (node.lifecycle === "starting") {
+      return {
+        scale: 0.98 + 0.02 * pulse,
+        opacity: 1,
+        ghostOpacity: 0,
+        pulse,
+      };
+    }
+
+    return {
+      scale: 1,
+      opacity: 1,
+      ghostOpacity: 0,
+      pulse,
+    };
   }
 
   getNodeProgress(nodeId: Id, fallbackProgress?: number): number {
@@ -755,14 +1077,44 @@ export class SceneAnimationState {
     }
   }
 
+  private resolveNodePodScale(
+    nodeId: Id,
+    vmLayout: VmLayoutData | null,
+  ): number {
+    return vmLayout?.vmById.has(nodeId) ? VM_POD_SCALE : 1;
+  }
+
+  private consumeEvacuationOrigin(workloadId: Id): EvacuationOrigin | null {
+    this.evacuationOrigins = this.evacuationOrigins.filter(
+      (o) => o.expiresAt > this.realTime,
+    );
+    if (this.evacuationOrigins.length === 0) return null;
+    if (workloadId) {
+      const exactIdx = this.evacuationOrigins.findIndex(
+        (o) => o.workloadId === workloadId,
+      );
+      if (exactIdx >= 0) {
+        return this.evacuationOrigins.splice(exactIdx, 1)[0]!;
+      }
+    }
+    return this.evacuationOrigins.shift() ?? null;
+  }
+
   private resolveEvictionOrigin(
     podId: Id,
     fromNodeId: Id,
     layout: DatacenterLayout | null,
+    vmLayout: VmLayoutData | null = null,
   ): THREE.Vector3 {
     const rendered = this.renderedPodPos.get(podId);
     if (rendered) {
       return rendered.clone();
+    }
+    if (vmLayout) {
+      const vm = vmLayout.vmById.get(fromNodeId);
+      if (vm) {
+        return computeVmPodPosition(vm, 0, 1);
+      }
     }
     if (layout) {
       const server = layout.serverById.get(fromNodeId);
@@ -776,7 +1128,14 @@ export class SceneAnimationState {
   private estimateNodeSlot(
     nodeId: Id,
     layout: DatacenterLayout | null,
+    vmLayout: VmLayoutData | null = null,
   ): THREE.Vector3 | null {
+    if (vmLayout) {
+      const vm = vmLayout.vmById.get(nodeId);
+      if (vm) {
+        return computeVmPodPosition(vm, 0, 1);
+      }
+    }
     if (!layout) return null;
     const server = layout.serverById.get(nodeId);
     if (!server) return null;

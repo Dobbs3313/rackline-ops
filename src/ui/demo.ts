@@ -16,6 +16,14 @@ import type {
   WorkloadState,
 } from "../core/contracts";
 import { createUI } from "./index";
+import {
+  buildVmStageSnapshots,
+  makeVmDebriefReport,
+  VM_DEMO_LESSONS,
+  VM_STAGE_LABELS,
+  vmStageEvents,
+  type VmStageId,
+} from "./vmDemoMock";
 
 const RACKS: RackLayout[] = [
   { id: "rack-a", label: "Rack A", floorIndex: 0, heightU: 42 },
@@ -817,15 +825,30 @@ const STAGE_LABELS: readonly { id: StageId; label: string }[] = [
 ];
 
 const uiRoot = document.getElementById("ui-root")!;
+const mockBtnEls = [...document.querySelectorAll<HTMLButtonElement>("[data-demo-mock]")];
 const stageButtonsWrap = document.getElementById("demo-stage-buttons")!;
+const modeBtn = document.getElementById("demo-mode-btn") as HTMLButtonElement;
 const autoCycleBtn = document.getElementById("demo-autocycle-btn") as HTMLButtonElement;
 const callbackLogEl = document.getElementById("demo-callback-log")!;
 
+type MockKind = "baremetal" | "vm";
+const params = new URLSearchParams(window.location.search);
+let activeMock: MockKind = params.get("mock") === "vm" ? "vm" : "baremetal";
+
 const snapshots = buildStageSnapshots();
+const vmSnapshots = buildVmStageSnapshots();
 let currentStage: StageId = 0;
-let activeMode: Mode = "challenge";
-let activeScenarioId = "pdb-block";
+let activeMode: Mode =
+  params.get("mode") === "walkthrough"
+    ? "walkthrough"
+    : params.get("mode") === "challenge"
+      ? "challenge"
+      : activeMock === "vm"
+        ? "walkthrough"
+        : "challenge";
+let activeScenarioId = activeMock === "vm" ? "cell-rep-fail" : "pdb-block";
 let chosenFix: "scale-postgres" | "relax-pdb" = "scale-postgres";
+let vmRemediated = true;
 let autoCycle = false;
 let cycleTimer: number | null = null;
 let playTimer: number | null = null;
@@ -876,9 +899,16 @@ function logCallback(msg: string): void {
 }
 
 function syncDemoButtons(): void {
+  for (const btn of mockBtnEls) {
+    btn.classList.toggle("demo-btn-active", btn.dataset["demoMock"] === activeMock);
+  }
+  const labels = activeMock === "vm" ? VM_STAGE_LABELS : STAGE_LABELS;
   for (const [id, btn] of stageBtnMap.entries()) {
+    const match = labels.find((item) => item.id === id);
+    if (match) btn.textContent = match.label;
     btn.classList.toggle("demo-btn-active", id === currentStage);
   }
+  modeBtn.textContent = `Mode: ${activeMode === "walkthrough" ? "Walkthrough" : "Challenge"}`;
   autoCycleBtn.textContent = autoCycle ? "Auto-cycle: On" : "Auto-cycle: Off";
   autoCycleBtn.classList.toggle("demo-btn-active", autoCycle);
 }
@@ -886,6 +916,31 @@ function syncDemoButtons(): void {
 function showStage(stage: StageId): void {
   currentStage = stage;
   syncDemoButtons();
+
+  if (activeMock === "vm") {
+    const vmLesson = VM_DEMO_LESSONS[0]!;
+    if (stage === 0) {
+      ui.showTitle(VM_DEMO_LESSONS);
+      return;
+    }
+    if (stage === 6) {
+      ui.startRun(vmLesson, activeMode, activeScenarioId);
+      ui.update(vmSnapshots.completed, playback);
+      ui.showDebrief(makeVmDebriefReport(vmRemediated));
+      return;
+    }
+
+    ui.startRun(vmLesson, activeMode, activeScenarioId);
+    let snap = vmSnapshots.opsman;
+    if (stage === 2) snap = vmSnapshots.canary;
+    else if (stage === 3) snap = vmSnapshots.rolling;
+    else if (stage === 4) snap = vmSnapshots.failed;
+    else if (stage === 5) snap = vmSnapshots.completed;
+
+    ui.handleEvents(vmStageEvents(stage as VmStageId));
+    ui.update(snap, playback);
+    return;
+  }
 
   const lesson = DEMO_LESSONS[0]!;
   if (stage === 0) {
@@ -929,6 +984,22 @@ function showStage(stage: StageId): void {
 }
 
 function currentRunSnapshot(): ClusterSnapshot | null {
+  if (activeMock === "vm") {
+    switch (currentStage) {
+      case 1:
+        return vmSnapshots.opsman;
+      case 2:
+        return vmSnapshots.canary;
+      case 3:
+        return vmSnapshots.rolling;
+      case 4:
+        return vmSnapshots.failed;
+      case 5:
+        return vmSnapshots.completed;
+      default:
+        return null;
+    }
+  }
   switch (currentStage) {
     case 1:
       return snapshots.prechecks;
@@ -956,14 +1027,7 @@ const callbacks: UICallbacks = {
     playback.playing = false;
     stopPlayTimer();
     logCallback("onExitToTitle()");
-    const rawStage = new URLSearchParams(window.location.search).get("stage");
-const initialStageNum = rawStage !== null ? Number(rawStage) : 0;
-const initialStage: StageId =
-  Number.isInteger(initialStageNum) && initialStageNum >= 0 && initialStageNum <= 6
-    ? (initialStageNum as StageId)
-    : 0;
-
-showStage(initialStage);
+    showStage(0);
   },
   onPlayPause() {
     playback.playing = !playback.playing;
@@ -1001,6 +1065,7 @@ showStage(initialStage);
   onAction(action) {
     logCallback(`onAction(${action.decisionId} -> ${action.optionId})`);
     chosenFix = action.optionId === "relax-pdb" ? "relax-pdb" : "scale-postgres";
+    vmRemediated = action.optionId === "recreate-cell";
     showStage(5);
   },
   onCameraPreset(preset) {
@@ -1021,6 +1086,24 @@ showStage(initialStage);
 };
 
 const ui = createUI(uiRoot, callbacks);
+
+for (const btn of mockBtnEls) {
+  btn.addEventListener("click", () => {
+    const nextMock = btn.dataset["demoMock"] as MockKind | undefined;
+    if (!nextMock || nextMock === activeMock) return;
+    activeMock = nextMock;
+    activeScenarioId = activeMock === "vm" ? "cell-rep-fail" : "pdb-block";
+    activeMode = activeMock === "vm" ? "walkthrough" : "challenge";
+    logCallback(`switchMock(${activeMock})`);
+    showStage(currentStage);
+  });
+}
+
+modeBtn.addEventListener("click", () => {
+  activeMode = activeMode === "walkthrough" ? "challenge" : "walkthrough";
+  logCallback(`toggleMode(${activeMode})`);
+  showStage(currentStage);
+});
 
 for (const item of STAGE_LABELS) {
   const btn = document.createElement("button");
@@ -1046,7 +1129,7 @@ autoCycleBtn.addEventListener("click", () => {
   syncDemoButtons();
 });
 
-const rawStage = new URLSearchParams(window.location.search).get("stage");
+const rawStage = params.get("stage");
 const initialStageNum = rawStage !== null ? Number(rawStage) : 0;
 const initialStage: StageId =
   Number.isInteger(initialStageNum) && initialStageNum >= 0 && initialStageNum <= 6
