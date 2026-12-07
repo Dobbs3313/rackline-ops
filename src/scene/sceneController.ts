@@ -40,6 +40,7 @@ import {
   type ServerPlacement,
 } from "./layout";
 import {
+  createBlankingPanelTexture,
   createCordonTagTexture,
   createFaultBadgeTexture,
   createFloorTexture,
@@ -82,6 +83,7 @@ interface ServerVisual {
   faultBadgeMesh: THREE.Mesh;
   statusTagMesh: THREE.Mesh;
   statusTagMat: THREE.MeshBasicMaterial;
+  shelfGroup: THREE.Group;
   shelfEdgeMat: THREE.MeshBasicMaterial;
   hitMesh: THREE.Mesh;
 }
@@ -195,6 +197,7 @@ export function createScene(container: HTMLElement): SceneController {
   // Shared textures (generated once in code)
   const floorTex = createFloorTexture(anisotropy);
   const railTex = createRackRailTexture(anisotropy);
+  const blankingTex = createBlankingPanelTexture(anisotropy);
   const front1UTex = createServerFrontTexture("1U", anisotropy);
   const front2UTex = createServerFrontTexture("2U", anisotropy);
   const cordonTagTex = createCordonTagTexture(anisotropy);
@@ -252,7 +255,7 @@ export function createScene(container: HTMLElement): SceneController {
   });
   const aisleStrip = new THREE.Mesh(aisleStripGeo, aisleStripMat);
   aisleStrip.rotation.x = -Math.PI / 2;
-  aisleStrip.position.set(0, 0.004, 1.48);
+  aisleStrip.position.set(0, 0.004, 1.32);
   scene.add(aisleStrip);
 
   const rackGroup = new THREE.Group();
@@ -261,6 +264,23 @@ export function createScene(container: HTMLElement): SceneController {
   // Pending holding area
   const pendingGroup = new THREE.Group();
   scene.add(pendingGroup);
+
+  const pendingPedestalMat = new THREE.MeshStandardMaterial({
+    color: "#161e2c",
+    roughness: 0.62,
+    metalness: 0.35,
+  });
+  const pendingPedestalGeo = new THREE.BoxGeometry(0.32, 1, 0.32);
+  const pendingPedestal = new THREE.Mesh(pendingPedestalGeo, pendingPedestalMat);
+  pendingPedestal.visible = false;
+  pendingPedestal.castShadow = true;
+  pendingGroup.add(pendingPedestal);
+
+  const pendingBaseGeo = new THREE.BoxGeometry(0.95, 0.05, 0.95);
+  const pendingBase = new THREE.Mesh(pendingBaseGeo, pendingPedestalMat);
+  pendingBase.visible = false;
+  pendingBase.receiveShadow = true;
+  pendingGroup.add(pendingBase);
 
   const pendingPadGeo = new THREE.BoxGeometry(
     PENDING_PAD_WIDTH,
@@ -291,7 +311,7 @@ export function createScene(container: HTMLElement): SceneController {
   drawPendingSign(pendingSignTex, 0);
   let lastPendingCount = 0;
 
-  const pendingSignStandGeo = new THREE.BoxGeometry(0.08, 0.85, 0.08);
+  const pendingSignStandGeo = new THREE.BoxGeometry(0.08, 0.78, 0.08);
   const pendingSignStandMat = new THREE.MeshStandardMaterial({
     color: "#1f2937",
     roughness: 0.5,
@@ -301,16 +321,16 @@ export function createScene(container: HTMLElement): SceneController {
     pendingSignStandGeo,
     pendingSignStandMat,
   );
-  pendingSignStand.position.set(0, 0.425, -PENDING_PAD_DEPTH * 0.42);
+  pendingSignStand.position.set(0, 0.39, -PENDING_PAD_DEPTH * 0.42);
   pendingGroup.add(pendingSignStand);
 
-  const pendingSignGeo = new THREE.PlaneGeometry(1.65, 0.62);
+  const pendingSignGeo = new THREE.PlaneGeometry(1.56, 0.58);
   const pendingSignMat = new THREE.MeshBasicMaterial({
     map: pendingSignTex.texture,
     transparent: false,
   });
   const pendingSignMesh = new THREE.Mesh(pendingSignGeo, pendingSignMat);
-  pendingSignMesh.position.set(0, 0.88, -PENDING_PAD_DEPTH * 0.42 + 0.05);
+  pendingSignMesh.position.set(0, 0.80, -PENDING_PAD_DEPTH * 0.42 + 0.05);
   pendingSignMesh.rotation.x = -0.14;
   pendingGroup.add(pendingSignMesh);
 
@@ -539,8 +559,19 @@ export function createScene(container: HTMLElement): SceneController {
       snapshot.datacenter.servers,
     );
 
-    // Position Pending area and aisle strip
+    // Position Pending area, supporting pedestal, and aisle strip
     pendingGroup.position.copy(currentLayout.pendingOrigin);
+    const pedH = currentLayout.pendingOrigin.y;
+    if (pedH > 0.05) {
+      pendingPedestal.visible = true;
+      pendingPedestal.scale.y = pedH;
+      pendingPedestal.position.y = -pedH * 0.5;
+      pendingBase.visible = true;
+      pendingBase.position.y = -pedH + 0.025;
+    } else {
+      pendingPedestal.visible = false;
+      pendingBase.visible = false;
+    }
     if (currentLayout.racks.length > 0) {
       const firstX = currentLayout.racks[0]!.centerX - RACK_WIDTH * 0.5;
       const lastX = currentLayout.pendingOrigin.x + PENDING_PAD_WIDTH * 0.5;
@@ -556,6 +587,33 @@ export function createScene(container: HTMLElement): SceneController {
       const rv = createRackVisual(rp, snapshot, railTex, anisotropy, disposableTopologyObjects);
       rackGroup.add(rv.group);
       rackVisuals.set(rp.rack.id, rv);
+    }
+
+    // Build blanking panels filling unused rack U slots
+    if (currentLayout.blankingPanels.length > 0) {
+      const blankingMat = new THREE.MeshStandardMaterial({
+        map: blankingTex,
+        color: "#cbd5e1",
+        roughness: 0.72,
+        metalness: 0.28,
+      });
+      disposableTopologyObjects.push(blankingMat);
+      const panelGeoByHeight = new Map<number, THREE.BoxGeometry>();
+
+      for (const panel of currentLayout.blankingPanels) {
+        const rv = rackVisuals.get(panel.rackId);
+        if (!rv) continue;
+        let geo = panelGeoByHeight.get(panel.spanU);
+        if (!geo) {
+          geo = new THREE.BoxGeometry(RACK_INNER_WIDTH, panel.height, 0.04);
+          panelGeoByHeight.set(panel.spanU, geo);
+          disposableTopologyObjects.push(geo);
+        }
+        const mesh = new THREE.Mesh(geo, blankingMat);
+        mesh.position.set(0, panel.centerY, RACK_DEPTH * 0.5 - 0.024);
+        mesh.receiveShadow = true;
+        rv.group.add(mesh);
+      }
     }
 
     // Build servers
@@ -597,11 +655,21 @@ export function createScene(container: HTMLElement): SceneController {
 
   function applyServerStates(snapshot: ClusterSnapshot): void {
     const nodeById = new Map(snapshot.nodes.map((n) => [n.id, n]));
+    const podCountByNode = new Map<Id, number>();
+    for (const pod of snapshot.pods) {
+      if (pod.nodeId && pod.phase !== "pending") {
+        podCountByNode.set(pod.nodeId, (podCountByNode.get(pod.nodeId) ?? 0) + 1);
+      }
+    }
     const postBlinkOn = anim.getPostBlinkOn();
 
     for (const [nodeId, sv] of serverVisuals) {
       const node = nodeById.get(nodeId);
       if (!node) continue;
+
+      // Hide empty pod shelves on control-plane servers unless pods are placed there
+      sv.shelfGroup.visible =
+        node.role !== "control-plane" || (podCountByNode.get(nodeId) ?? 0) > 0;
 
       const isNew = isNodeNewVersion(
         node,
@@ -690,7 +758,7 @@ export function createScene(container: HTMLElement): SceneController {
       if (isUpdating) {
         const progress = clamp(anim.getNodeProgress(nodeId, node.progress), 0.02, 1);
         sv.progressFillMesh.scale.x = progress;
-        sv.progressFillMesh.position.x = -0.21 + 0.21 * progress;
+        sv.progressFillMesh.position.x = -0.27 + 0.27 * progress;
       }
 
       // Cordon hazard outline & SchedulingDisabled tag
@@ -899,7 +967,7 @@ export function createScene(container: HTMLElement): SceneController {
           const durations = computeVisualDurations(playbackSpeed);
           startCameraTween(framing, durations.cameraFollowSeconds);
         }
-      } else if (currentSnapshot.finished) {
+      } else if (currentSnapshot.finished || currentSnapshot.simSeconds <= 1) {
         const framing = computePresetCameraFraming(
           activePreset,
           currentLayout,
@@ -1063,6 +1131,7 @@ export function createScene(container: HTMLElement): SceneController {
       aisleStripGeo.dispose();
       aisleStripMat.dispose();
       railTex.dispose();
+      blankingTex.dispose();
       front1UTex.dispose();
       front2UTex.dispose();
       cordonTagTex.dispose();
@@ -1074,6 +1143,9 @@ export function createScene(container: HTMLElement): SceneController {
       rebootTagTex.dispose();
       notReadyTagTex.dispose();
 
+      pendingPedestalGeo.dispose();
+      pendingBaseGeo.dispose();
+      pendingPedestalMat.dispose();
       pendingPadGeo.dispose();
       pendingPadMat.dispose();
       pendingRimGeo.dispose();
@@ -1258,7 +1330,7 @@ function createRackVisual(
     anisotropy,
   );
   const headerPlateMat = new THREE.MeshBasicMaterial({ map: headerTex });
-  const headerPlateGeo = new THREE.PlaneGeometry(RACK_WIDTH * 0.88, 0.28);
+  const headerPlateGeo = new THREE.PlaneGeometry(RACK_WIDTH * 0.88, 0.26);
   const headerPlate = new THREE.Mesh(headerPlateGeo, headerPlateMat);
   headerPlate.position.set(
     0,
@@ -1267,6 +1339,20 @@ function createRackVisual(
   );
   group.add(headerPlate);
   disposables.push(headerPlateGeo, headerPlateMat);
+
+  // Also mount a sleek rack-zone label right above the highest occupied server so
+  // occupied-U presets clearly identify Rack A / Rack B / Rack C.
+  if (rp.occupiedMaxY < PLINTH_HEIGHT + innerHeight - 0.35) {
+    const zoneLabelGeo = new THREE.PlaneGeometry(RACK_INNER_WIDTH * 0.72, 0.24);
+    const zoneLabel = new THREE.Mesh(zoneLabelGeo, headerPlateMat);
+    zoneLabel.position.set(
+      0,
+      rp.occupiedMaxY - 0.14,
+      RACK_DEPTH * 0.5 + 0.018,
+    );
+    group.add(zoneLabel);
+    disposables.push(zoneLabelGeo);
+  }
 
   return {
     rackId: rp.rack.id,
@@ -1333,15 +1419,15 @@ function createServerVisual(
   disposables.push(frontGeo, frontMat);
 
   // Drive bay micro-activity bar
-  const driveLedGeo = new THREE.PlaneGeometry(0.84, 0.012);
+  const driveLedGeo = new THREE.PlaneGeometry(0.56, 0.014);
   const driveLedMat = new THREE.MeshBasicMaterial({ color: "#22c55e" });
   const driveLed = new THREE.Mesh(driveLedGeo, driveLedMat);
-  driveLed.position.set(-0.62, -sp.chassisHeight * 0.36, sp.frontZ + 0.008);
+  driveLed.position.set(-0.58, -sp.chassisHeight * 0.36, sp.frontZ + 0.008);
   group.add(driveLed);
   disposables.push(driveLedGeo, driveLedMat);
 
-  // Nameplate + Version Badge dynamic canvas plate
-  const plateTexture = createNodePlateTexture(shared.anisotropy);
+  // Nameplate + Version Badge dynamic canvas plate (sized for projector readability)
+  const plateTexture = createNodePlateTexture(sp.server.formFactor, shared.anisotropy);
   const initName = node?.name ?? sp.server.id;
   const initVersion = node?.version ?? snapshot.fromVersion;
   const initIsNew = node
@@ -1350,48 +1436,51 @@ function createServerVisual(
   const initLifecycle = node?.lifecycle ?? "ready";
   drawNodePlate(plateTexture, initName, initVersion, initIsNew, initLifecycle);
 
-  const plateHeight = Math.max(sp.chassisHeight * 0.9, 0.106);
-  const plateGeo = new THREE.PlaneGeometry(0.72, plateHeight);
+  const plateHeight =
+    sp.server.formFactor === "2U"
+      ? Math.max(sp.chassisHeight * 0.94, 0.286)
+      : Math.max(sp.chassisHeight * 0.96, 0.144);
+  const plateGeo = new THREE.PlaneGeometry(1.02, plateHeight);
   const plateMat = new THREE.MeshBasicMaterial({
     map: plateTexture.texture,
     transparent: true,
   });
   const plateMesh = new THREE.Mesh(plateGeo, plateMat);
-  plateMesh.position.set(0.56, 0, sp.frontZ + 0.014);
+  plateMesh.position.set(0.31, 0, sp.frontZ + 0.014);
   group.add(plateMesh);
   disposables.push(plateGeo, plateMat);
 
   // Health LED (top right ear)
-  const ledH = Math.max(sp.chassisHeight * 0.34, 0.036);
-  const healthLedGeo = new THREE.BoxGeometry(0.052, ledH, 0.024);
+  const ledH = Math.max(sp.chassisHeight * 0.34, 0.044);
+  const healthLedGeo = new THREE.BoxGeometry(0.050, ledH, 0.024);
   const healthLedMat = new THREE.MeshBasicMaterial({
     color: STATUS_COLORS.newVersion,
   });
   const healthLed = new THREE.Mesh(healthLedGeo, healthLedMat);
-  healthLed.position.set(1.015, sp.chassisHeight * 0.2, sp.frontZ + 0.015);
+  healthLed.position.set(0.87, sp.chassisHeight * 0.2, sp.frontZ + 0.015);
   group.add(healthLed);
   disposables.push(healthLedGeo, healthLedMat);
 
   // Blue Identify (UID) LED (bottom right ear)
-  const idLedGeo = new THREE.BoxGeometry(0.052, ledH * 0.9, 0.024);
+  const idLedGeo = new THREE.BoxGeometry(0.050, ledH * 0.9, 0.024);
   const identifyLedMat = new THREE.MeshBasicMaterial({ color: "#1e4e8c" });
   const idLed = new THREE.Mesh(idLedGeo, identifyLedMat);
-  idLed.position.set(1.015, -sp.chassisHeight * 0.22, sp.frontZ + 0.015);
+  idLed.position.set(0.87, -sp.chassisHeight * 0.22, sp.frontZ + 0.015);
   group.add(idLed);
   disposables.push(idLedGeo, identifyLedMat);
 
-  // OS Write Progress bar on bezel
+  // OS Write Progress bar on left bezel zone (keeps nameplate clear)
   const progressGroup = new THREE.Group();
-  progressGroup.position.set(-0.04, -sp.chassisHeight * 0.22, sp.frontZ + 0.02);
+  progressGroup.position.set(-0.57, -sp.chassisHeight * 0.22, sp.frontZ + 0.02);
   progressGroup.visible = false;
   group.add(progressGroup);
 
-  const trackGeo = new THREE.PlaneGeometry(0.44, 0.042);
+  const trackGeo = new THREE.PlaneGeometry(0.56, 0.046);
   const trackMat = new THREE.MeshBasicMaterial({ color: "#090e17" });
   const trackMesh = new THREE.Mesh(trackGeo, trackMat);
   progressGroup.add(trackMesh);
 
-  const fillGeo = new THREE.PlaneGeometry(0.42, 0.030);
+  const fillGeo = new THREE.PlaneGeometry(0.54, 0.032);
   const progressFillMat = new THREE.MeshBasicMaterial({
     color: STATUS_COLORS.working,
   });
@@ -1401,15 +1490,15 @@ function createServerVisual(
   disposables.push(trackGeo, trackMat, fillGeo, progressFillMat);
 
   // "WRITING OS" tag
-  const writingTagGeo = new THREE.PlaneGeometry(0.42, 0.095);
+  const writingTagGeo = new THREE.PlaneGeometry(0.46, 0.105);
   const writingTagMat = new THREE.MeshBasicMaterial({
     map: shared.writingOsTagTex,
     transparent: true,
   });
   const writingTagMesh = new THREE.Mesh(writingTagGeo, writingTagMat);
   writingTagMesh.position.set(
-    -0.04,
-    sp.chassisHeight * 0.24 + 0.02,
+    -0.57,
+    sp.chassisHeight * 0.22 + 0.015,
     sp.frontZ + 0.045,
   );
   writingTagMesh.visible = false;
@@ -1448,46 +1537,49 @@ function createServerVisual(
   disposables.push(hBarGeo, vBarGeo);
 
   // "SchedulingDisabled" tag (floating above left drive-bay zone)
-  const cordonTagGeo = new THREE.PlaneGeometry(0.76, 0.125);
+  const cordonTagGeo = new THREE.PlaneGeometry(0.74, 0.135);
   const cordonTagMat = new THREE.MeshBasicMaterial({
     map: shared.cordonTagTex,
     transparent: true,
   });
   const cordonTagMesh = new THREE.Mesh(cordonTagGeo, cordonTagMat);
   cordonTagMesh.position.set(
-    -0.68,
-    sp.chassisHeight * 0.5 + 0.064,
+    -0.52,
+    sp.chassisHeight * 0.5 + 0.068,
     sp.frontZ + 0.055,
   );
   cordonTagMesh.visible = false;
   group.add(cordonTagMesh);
   disposables.push(cordonTagGeo, cordonTagMat);
 
-  // "FAULT" badge (left/center bezel, safely clear of nameplate on right)
-  const faultGeo = new THREE.PlaneGeometry(0.54, 0.17);
+  // "FAULT" badge (left drive-bay zone, safely clear of nameplate on right)
+  const faultGeo = new THREE.PlaneGeometry(0.56, 0.185);
   const faultMat = new THREE.MeshBasicMaterial({
     map: shared.faultBadgeTex,
     transparent: true,
   });
   const faultBadgeMesh = new THREE.Mesh(faultGeo, faultMat);
-  faultBadgeMesh.position.set(-0.36, 0, sp.frontZ + 0.045);
+  faultBadgeMesh.position.set(-0.56, 0, sp.frontZ + 0.045);
   faultBadgeMesh.visible = false;
   group.add(faultBadgeMesh);
   disposables.push(faultGeo, faultMat);
 
   // Status micro-tag (POST / REBOOTING / STARTING)
-  const statusGeo = new THREE.PlaneGeometry(0.42, 0.105);
+  const statusGeo = new THREE.PlaneGeometry(0.48, 0.12);
   const statusTagMat = new THREE.MeshBasicMaterial({
     map: shared.postTagTex,
     transparent: true,
   });
   const statusTagMesh = new THREE.Mesh(statusGeo, statusTagMat);
-  statusTagMesh.position.set(-0.04, 0.01, sp.frontZ + 0.045);
+  statusTagMesh.position.set(-0.57, 0.01, sp.frontZ + 0.045);
   statusTagMesh.visible = false;
   group.add(statusTagMesh);
   disposables.push(statusGeo, statusTagMat);
 
-  // Pod shelf below server front
+  // Pod shelf below server front (hidden on idle control-plane nodes with 0 pods)
+  const shelfGroup = new THREE.Group();
+  group.add(shelfGroup);
+
   const shelfWidth = RACK_INNER_WIDTH * 0.94;
   const shelfGeo = new THREE.BoxGeometry(
     shelfWidth,
@@ -1502,7 +1594,7 @@ function createServerVisual(
   const shelf = new THREE.Mesh(shelfGeo, shelfMat);
   shelf.position.set(0, sp.shelfCenterY - sp.centerY, sp.shelfCenterZ);
   shelf.receiveShadow = true;
-  group.add(shelf);
+  shelfGroup.add(shelf);
   disposables.push(shelfGeo, shelfMat);
 
   const shelfEdgeGeo = new THREE.BoxGeometry(shelfWidth, 0.012, 0.018);
@@ -1513,7 +1605,7 @@ function createServerVisual(
     sp.shelfCenterY - sp.centerY + 0.002,
     sp.shelfCenterZ + POD_SHELF_DEPTH * 0.5 + 0.002,
   );
-  group.add(shelfEdge);
+  shelfGroup.add(shelfEdge);
   disposables.push(shelfEdgeGeo, shelfEdgeMat);
 
   // Invisible hit-test mesh for pointer hover tooltip
@@ -1547,6 +1639,7 @@ function createServerVisual(
     faultBadgeMesh,
     statusTagMesh,
     statusTagMat,
+    shelfGroup,
     shelfEdgeMat,
     hitMesh,
   };

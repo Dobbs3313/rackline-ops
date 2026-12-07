@@ -2,12 +2,14 @@ import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import type { ClusterSnapshot, NodeState, PodState } from "../core/contracts";
 import {
+  CAMERA_FOV_DEG,
   POD_SIZE,
   computeAllPodTargets,
   computeDatacenterLayout,
   computeNodeFollowFraming,
   computePodShelfPosition,
   computePresetCameraFraming,
+  computeRackBlankingPanels,
   computeVisualDurations,
   evaluateFlightArc,
   isNodeCordoned,
@@ -213,6 +215,73 @@ describe("scene/layout", () => {
     expect(cp.target.x).toBeLessThan(workers.target.x);
     expect(follow).not.toBeNull();
     expect(follow.target.x).toBeCloseTo(layout.serverById.get("worker-0")!.centerX, 1);
+  });
+
+  it("fills every unused rack U slot with non-overlapping blanking panels", () => {
+    const rack = { id: "rack-b", label: "Rack B", floorIndex: 1, heightU: 42 };
+    const servers = [
+      { id: "worker-0", rackId: "rack-b", slotU: 28, formFactor: "2U" as const, model: "2U" },
+      { id: "worker-1", rackId: "rack-b", slotU: 22, formFactor: "2U" as const, model: "2U" },
+      { id: "worker-2", rackId: "rack-b", slotU: 16, formFactor: "2U" as const, model: "2U" },
+    ];
+    const panels = computeRackBlankingPanels(rack, servers);
+    const coveredU = new Set<number>();
+    for (const p of panels) {
+      for (let u = p.startU; u < p.startU + p.spanU; u++) {
+        expect(coveredU.has(u)).toBe(false);
+        coveredU.add(u);
+      }
+    }
+    const occupiedU = new Set([16, 17, 22, 23, 28, 29]);
+    for (let u = 1; u <= 42; u++) {
+      expect(coveredU.has(u)).toBe(!occupiedU.has(u));
+    }
+  });
+
+  it("frames workers preset on occupied U range with node name and version text >= 16px at 1080p", () => {
+    const snap = makeTestSnapshot();
+    snap.datacenter.servers = [
+      { id: "cp-0", rackId: "rack-a", slotU: 28, formFactor: "1U", model: "1U" },
+      { id: "cp-1", rackId: "rack-a", slotU: 24, formFactor: "1U", model: "1U" },
+      { id: "cp-2", rackId: "rack-a", slotU: 20, formFactor: "1U", model: "1U" },
+      { id: "worker-0", rackId: "rack-b", slotU: 28, formFactor: "2U", model: "2U" },
+      { id: "worker-1", rackId: "rack-b", slotU: 22, formFactor: "2U", model: "2U" },
+      { id: "worker-2", rackId: "rack-b", slotU: 16, formFactor: "2U", model: "2U" },
+      { id: "worker-3", rackId: "rack-c", slotU: 28, formFactor: "2U", model: "2U" },
+      { id: "worker-4", rackId: "rack-c", slotU: 22, formFactor: "2U", model: "2U" },
+      { id: "worker-5", rackId: "rack-c", slotU: 16, formFactor: "2U", model: "2U" },
+    ];
+    snap.nodes = [
+      makeNode({ id: "cp-0", role: "control-plane", schedulable: false }),
+      makeNode({ id: "cp-1", role: "control-plane", schedulable: false }),
+      makeNode({ id: "cp-2", role: "control-plane", schedulable: false }),
+      makeNode({ id: "worker-0", role: "worker" }),
+      makeNode({ id: "worker-1", role: "worker" }),
+      makeNode({ id: "worker-2", role: "worker" }),
+      makeNode({ id: "worker-3", role: "worker" }),
+      makeNode({ id: "worker-4", role: "worker" }),
+      makeNode({ id: "worker-5", role: "worker" }),
+    ];
+
+    const layout = computeDatacenterLayout(snap.datacenter.racks, snap.datacenter.servers);
+    const workers = computePresetCameraFraming("workers", layout, snap.nodes, 1920 / 1080);
+
+    // Distance to worker-0 plate in workers preset at 1920x1080
+    const w0 = layout.serverById.get("worker-0")!;
+    const plateCenter = new THREE.Vector3(w0.centerX + 0.31, w0.centerY, w0.frontZ + 0.014);
+    const camDir = workers.target.clone().sub(workers.position).normalize();
+    const depth = plateCenter.clone().sub(workers.position).dot(camDir);
+    const visibleHeightWorld = 2 * depth * Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV_DEG) * 0.5);
+    const pxPerWorldUnit = 1080 / visibleHeightWorld;
+    const plateWorldHeight = Math.max(w0.chassisHeight * 0.94, 0.286);
+    const platePxHeight = plateWorldHeight * pxPerWorldUnit;
+    // Version text cap height is ~32% of the 216px canvas (96px font * 0.72 / 216)
+    const versionGlyphPx = platePxHeight * (96 * 0.72 / 216);
+
+    expect(versionGlyphPx).toBeGreaterThanOrEqual(16);
+    // Framing stays focused on occupied U range, not full 42U height
+    expect(workers.target.y).toBeGreaterThan(2.5);
+    expect(workers.target.y).toBeLessThan(4.5);
   });
 
   it("keeps auto-follow locked on active node until it becomes ready", () => {

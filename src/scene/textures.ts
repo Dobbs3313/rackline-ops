@@ -47,7 +47,6 @@ export function createFloorTexture(anisotropy: number): THREE.CanvasTexture {
       ctx.lineWidth = 2;
       ctx.strokeRect(x + 1, y + 1, tileSize - 2, tileSize - 2);
 
-      // Subtle perforated floor pattern in center of alternate tiles
       if ((tx + ty) % 2 === 0) {
         ctx.fillStyle = "#162133";
         for (let py = 24; py <= tileSize - 24; py += 16) {
@@ -57,7 +56,6 @@ export function createFloorTexture(anisotropy: number): THREE.CanvasTexture {
         }
       }
 
-      // Corner fastener dots
       ctx.fillStyle = "#243248";
       const inset = 9;
       ctx.fillRect(x + inset, y + inset, 3, 3);
@@ -79,11 +77,9 @@ export function createRackRailTexture(anisotropy: number): THREE.CanvasTexture {
   ctx.fillStyle = "#151b26";
   ctx.fillRect(0, 0, 64, 512);
 
-  // Inner metallic rail edge
   ctx.fillStyle = "#222b3a";
   ctx.fillRect(46, 0, 12, 512);
 
-  // Subtle U-slot notches (42 intervals across height)
   const step = 512 / 42;
   for (let i = 0; i < 42; i++) {
     const y = i * step;
@@ -91,6 +87,39 @@ export function createRackRailTexture(anisotropy: number): THREE.CanvasTexture {
     ctx.fillRect(8, y + 2, 22, 2);
     ctx.fillStyle = "#0b0f17";
     ctx.fillRect(49, y + 2, 5, 3);
+  }
+
+  return finalizeTexture(canvas, anisotropy);
+}
+
+export function createBlankingPanelTexture(anisotropy: number): THREE.CanvasTexture {
+  const canvas = makeCanvas(512, 128);
+  const ctx = canvas.getContext("2d")!;
+
+  ctx.fillStyle = "#111824";
+  ctx.fillRect(0, 0, 512, 128);
+
+  // Top & bottom subtle panel edges
+  ctx.fillStyle = "#1d2738";
+  ctx.fillRect(0, 0, 512, 4);
+  ctx.fillStyle = "#0a0e15";
+  ctx.fillRect(0, 124, 512, 4);
+
+  // Subtle horizontal ventilated blanking louver channels
+  ctx.fillStyle = "#0b1019";
+  for (let y = 18; y <= 106; y += 22) {
+    roundRect(ctx, 36, y, 440, 10, 4);
+    ctx.fill();
+  }
+
+  // Left and right rack-ear fastener rivets
+  ctx.fillStyle = "#293548";
+  for (const x of [16, 496]) {
+    for (const y of [24, 64, 104]) {
+      ctx.beginPath();
+      ctx.arc(x, y, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   return finalizeTexture(canvas, anisotropy);
@@ -107,21 +136,18 @@ export function createRackHeaderTexture(
   ctx.fillStyle = "#0f1520";
   ctx.fillRect(0, 0, 512, 112);
 
-  // Top glowing accent rule
   ctx.fillStyle = accentHex;
-  ctx.fillRect(0, 0, 512, 10);
+  ctx.fillRect(0, 0, 512, 12);
 
-  // Subtle border
-  ctx.strokeStyle = "#243044";
+  ctx.strokeStyle = "#2b3950";
   ctx.lineWidth = 4;
-  ctx.strokeRect(2, 10, 508, 100);
+  ctx.strokeRect(2, 12, 508, 98);
 
-  // Label text
-  ctx.fillStyle = "#f1f5f9";
-  ctx.font = "700 54px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillStyle = "#f8fafc";
+  ctx.font = "800 60px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(label.toUpperCase(), 256, 62, 470);
+  ctx.fillText(label.toUpperCase(), 256, 64, 470);
 
   return finalizeTexture(canvas, anisotropy);
 }
@@ -137,20 +163,20 @@ export function createServerFrontTexture(
   const ctx = canvas.getContext("2d")!;
 
   // Base gunmetal face
-  ctx.fillStyle = "#161d28";
+  ctx.fillStyle = "#18202d";
   ctx.fillRect(0, 0, width, height);
 
   // Top and bottom bevel lines
-  ctx.fillStyle = "#2b3547";
+  ctx.fillStyle = "#334155";
   ctx.fillRect(0, 0, width, 4);
   ctx.fillStyle = "#0b0f17";
   ctx.fillRect(0, height - 4, width, 4);
 
-  // Left section (0..410): SFF Hot-swap Drive Bays (4 cols x 1 or 2 rows)
-  const bayCols = 4;
+  // Left section (16..370): SFF Hot-swap Drive Bays (3 cols x 1 or 2 rows)
+  const bayCols = 3;
   const bayRows = is2U ? 2 : 1;
-  const startX = 18;
-  const endX = 418;
+  const startX = 16;
+  const endX = 368;
   const gapX = 10;
   const gapY = 12;
   const padY = 14;
@@ -162,16 +188,16 @@ export function createServerFrontTexture(
       const bx = startX + col * (bayW + gapX);
       const by = padY + row * (bayH + gapY);
 
-      ctx.fillStyle = "#1d2635";
+      ctx.fillStyle = "#202b3c";
       roundRect(ctx, bx, by, bayW, bayH, 6);
       ctx.fill();
 
-      ctx.strokeStyle = "#334155";
+      ctx.strokeStyle = "#3b4c63";
       ctx.lineWidth = 2;
       ctx.stroke();
 
       // Drive vent grille lines
-      ctx.fillStyle = "#0c111a";
+      ctx.fillStyle = "#0d121c";
       const ventX = bx + 10;
       const ventW = bayW - 34;
       for (let vy = by + 16; vy < by + bayH - 14; vy += 11) {
@@ -179,54 +205,25 @@ export function createServerFrontTexture(
       }
 
       // Metallic release latch on right side of bay
-      ctx.fillStyle = "#475569";
+      ctx.fillStyle = "#52637a";
       roundRect(ctx, bx + bayW - 18, by + 10, 10, bayH - 20, 3);
       ctx.fill();
     }
   }
 
-  // Center section (432..676): Clean geometric cooling bezel (no vendor logo)
-  const bezelX = 432;
-  const bezelW = 244;
-  ctx.fillStyle = "#111722";
-  roundRect(ctx, bezelX, 12, bezelW, height - 24, 8);
+  // Center-right section (382..958): Recessed bay for enlarged nameplate & version badge
+  ctx.fillStyle = "#0c111a";
+  roundRect(ctx, 382, 8, 576, height - 16, 8);
   ctx.fill();
-  ctx.strokeStyle = "#293548";
+  ctx.strokeStyle = "#29364a";
   ctx.lineWidth = 2;
   ctx.stroke();
 
-  // Honeycomb / slot perforation pattern
-  ctx.fillStyle = "#080c13";
-  const slotCols = 11;
-  const slotRows = is2U ? 7 : 3;
-  const slotGapX = 20;
-  const slotGapY = is2U ? 26 : 26;
-  const slotStartX = bezelX + 18;
-  const slotStartY = is2U ? 30 : 28;
-  for (let r = 0; r < slotRows; r++) {
-    for (let c = 0; c < slotCols; c++) {
-      const sx = slotStartX + c * slotGapX + (r % 2 === 1 ? 6 : 0);
-      const sy = slotStartY + r * slotGapY;
-      if (sx + 10 < bezelX + bezelW - 12) {
-        roundRect(ctx, sx, sy, 10, 12, 3);
-        ctx.fill();
-      }
-    }
-  }
-
-  // Right section (690..958): Recessed bay for nameplate & version badge
-  ctx.fillStyle = "#0d121b";
-  roundRect(ctx, 690, 10, 270, height - 20, 6);
-  ctx.fill();
-  ctx.strokeStyle = "#263244";
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  // Right ear (968..1012): Recessed housing for Health + Identify LEDs
+  // Right ear (968..1014): Recessed housing for Health + Identify LEDs
   ctx.fillStyle = "#101622";
-  roundRect(ctx, 968, 12, 42, height - 24, 6);
+  roundRect(ctx, 968, 10, 44, height - 20, 6);
   ctx.fill();
-  ctx.strokeStyle = "#2b374b";
+  ctx.strokeStyle = "#2f3d52";
   ctx.lineWidth = 2;
   ctx.stroke();
 
@@ -239,8 +236,11 @@ export interface DynamicCanvasTexture {
   texture: THREE.CanvasTexture;
 }
 
-export function createNodePlateTexture(anisotropy: number): DynamicCanvasTexture {
-  const canvas = makeCanvas(512, 128);
+export function createNodePlateTexture(
+  formFactor: FormFactor,
+  anisotropy: number,
+): DynamicCanvasTexture {
+  const canvas = formFactor === "1U" ? makeCanvas(1024, 144) : makeCanvas(768, 216);
   const ctx = canvas.getContext("2d")!;
   const texture = finalizeTexture(canvas, anisotropy);
   return { canvas, ctx, texture };
@@ -256,6 +256,7 @@ export function drawNodePlate(
   const { ctx, canvas, texture } = target;
   const w = canvas.width;
   const h = canvas.height;
+  const is1U = h <= 160;
 
   ctx.clearRect(0, 0, w, h);
 
@@ -263,45 +264,65 @@ export function drawNodePlate(
   const isOff = lifecycle === "rebooting";
 
   // Plate background
-  ctx.fillStyle = isFailed ? "#260b0e" : isOff ? "#090c12" : "#0d1420";
-  roundRect(ctx, 2, 2, w - 4, h - 4, 12);
+  ctx.fillStyle = isFailed ? "#290b0f" : isOff ? "#090c12" : "#0e1624";
+  roundRect(ctx, 2, 2, w - 4, h - 4, is1U ? 14 : 18);
   ctx.fill();
 
   ctx.strokeStyle = isFailed
     ? STATUS_COLORS.failed
     : isNewVersion
       ? STATUS_COLORS.newVersion
-      : "#334155";
+      : "#475569";
   ctx.lineWidth = 4;
   ctx.stroke();
 
   // Node name on left half
-  ctx.fillStyle = isOff ? "#64748b" : "#f8fafc";
-  ctx.font = "800 64px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  const splitX = is1U ? Math.round(w * 0.43) : Math.round(w * 0.455);
+  const nameFontPx = is1U ? 86 : 108;
+  ctx.fillStyle = isOff ? "#94a3b8" : "#ffffff";
+  ctx.font = `800 ${nameFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText(name, 14, h * 0.52, 204);
+  ctx.fillText(name, is1U ? 18 : 16, h * 0.52, splitX - 24);
 
   // Version badge pill on right half
-  const badgeX = 228;
-  const badgeY = 12;
-  const badgeW = w - badgeX - 12;
-  const badgeH = h - 24;
+  const badgeX = splitX + 4;
+  const badgeY = is1U ? 10 : 12;
+  const badgeW = w - badgeX - (is1U ? 10 : 12);
+  const badgeH = h - badgeY * 2;
 
   const badgeColor = isNewVersion
     ? STATUS_COLORS.newVersion
     : STATUS_COLORS.oldVersion;
 
   ctx.fillStyle = isOff ? "#1f2937" : badgeColor;
-  roundRect(ctx, badgeX, badgeY, badgeW, badgeH, 14);
+  roundRect(ctx, badgeX, badgeY, badgeW, badgeH, is1U ? 12 : 16);
   ctx.fill();
 
-  const label = isNewVersion ? `✓ ${version}` : version;
-  ctx.fillStyle = isOff ? "#94a3b8" : "#040a14";
-  ctx.font = "800 52px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  // Draw crisp checkmark badge on the left edge of the pill when on new version
+  const checkReserve = isNewVersion ? (is1U ? 42 : 52) : 0;
+  if (isNewVersion) {
+    const cx = badgeX + (is1U ? 24 : 26);
+    const cy = h * 0.5;
+    const s = is1U ? 14 : 14;
+    ctx.strokeStyle = isOff ? "#94a3b8" : "#04110b";
+    ctx.lineWidth = is1U ? 8 : 8.5;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(cx - s, cy + 1);
+    ctx.lineTo(cx - s * 0.2, cy + s * 0.78);
+    ctx.lineTo(cx + s * 0.95, cy - s * 0.78);
+    ctx.stroke();
+  }
+
+  const verFontPx = is1U ? 82 : 96;
+  ctx.fillStyle = isOff ? "#cbd5e1" : "#040a14";
+  ctx.font = `800 ${verFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(label, badgeX + badgeW * 0.5, h * 0.52, badgeW - 14);
+  const textCenterX = badgeX + checkReserve + (badgeW - checkReserve) * 0.5;
+  ctx.fillText(version, textCenterX, h * 0.52, badgeW - checkReserve - 16);
 
   texture.needsUpdate = true;
 }
@@ -318,7 +339,6 @@ export function createCordonTagTexture(anisotropy: number): THREE.CanvasTexture 
   ctx.lineWidth = 6;
   ctx.stroke();
 
-  // Warning triangle icon on left
   ctx.fillStyle = STATUS_COLORS.cordoned;
   ctx.beginPath();
   ctx.moveTo(46, 20);
@@ -333,7 +353,6 @@ export function createCordonTagTexture(anisotropy: number): THREE.CanvasTexture 
   ctx.textBaseline = "middle";
   ctx.fillText("!", 46, 53);
 
-  // Text
   ctx.fillStyle = "#fde68a";
   ctx.font = "800 38px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
   ctx.textAlign = "left";
@@ -378,7 +397,6 @@ export function createFaultBadgeTexture(anisotropy: number): THREE.CanvasTexture
   ctx.lineWidth = 7;
   ctx.stroke();
 
-  // Octagon warning icon
   ctx.fillStyle = STATUS_COLORS.failed;
   ctx.beginPath();
   const cx = 56;
@@ -462,7 +480,6 @@ export function drawPendingSign(
   ctx.lineWidth = 6;
   ctx.stroke();
 
-  // Queue / clock icon on left
   ctx.strokeStyle = active ? STATUS_COLORS.cordoned : "#64748b";
   ctx.lineWidth = 6;
   ctx.beginPath();
@@ -474,14 +491,12 @@ export function drawPendingSign(
   ctx.lineTo(82, 82);
   ctx.stroke();
 
-  // Main "PENDING" title
   ctx.fillStyle = active ? "#fef3c7" : "#cbd5e1";
   ctx.font = "800 62px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   ctx.fillText("PENDING", 116, 72, 366);
 
-  // Count subtitle pill
   const pillColor = active ? STATUS_COLORS.cordoned : "#1e293b";
   const textColor = active ? "#0d0902" : "#cbd5e1";
   ctx.fillStyle = pillColor;
@@ -503,11 +518,9 @@ export function createPodTexture(anisotropy: number): THREE.CanvasTexture {
   const canvas = makeCanvas(128, 128);
   const ctx = canvas.getContext("2d")!;
 
-  // White/bright center multiplied by WORKLOAD_PALETTE instanceColor
   ctx.fillStyle = "#f4f7fb";
   ctx.fillRect(0, 0, 128, 128);
 
-  // Crisp subtle edge bevel so adjacent pods read as distinct cubes
   ctx.strokeStyle = "#94a3b8";
   ctx.lineWidth = 10;
   ctx.strokeRect(5, 5, 118, 118);

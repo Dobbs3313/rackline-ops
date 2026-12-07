@@ -240,7 +240,7 @@ describe("component and control plane summaries", () => {
           role: "control-plane",
           groupId: "master",
           lifecycle: "ready",
-          schedulable: true,
+          schedulable: false,
           version: "4.22.24",
           power: "on",
           healthLed: "green",
@@ -264,6 +264,10 @@ describe("component and control plane summaries", () => {
     expect(cp.assessmentLabel).toBe("Completed");
     expect(cp.reportedComplete).toBe(true);
     expect(cp.assessmentColor).toBe(STATUS_COLORS.newVersion);
+
+    const groups = summarizeGroups(snap);
+    const master = groups.find((g) => g.id === "master")!;
+    expect(master.nodes[0]?.assessmentLabel).toBe("Completed");
   });
 });
 
@@ -397,5 +401,35 @@ describe("debrief and keyboard resolution", () => {
         scenarios,
       }),
     ).toBeNull();
+
+    expect(
+      resolveKeyAction({
+        key: "[",
+        code: "BracketLeft",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "run",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toEqual({ type: "toggle-left-panel" });
+
+    expect(
+      resolveKeyAction({
+        key: "]",
+        code: "BracketRight",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "run",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toEqual({ type: "toggle-right-panel" });
   });
 });
