@@ -1938,18 +1938,21 @@ export class OpenShiftSimulation implements Simulation {
       this.stalled = false;
 
       const names = atLimit.map((c) => c.workloadName).join(", ") || "postgres";
+      const scaleTargets =
+        atLimit.map((c) => `${c.workloadName} to ${Math.max(2, c.desiredHealthy + 1)}`).join(", ") ||
+        "postgres to 2";
       if (this.mode === "challenge") {
         this.mistakes.push({
           decisionId: "precheck-pdb-risk",
           note:
-            `Ignored PodDisruptionBudgetAtLimit pre-check alert on ${names}; fixing it at pre-check (scaling ${names} to 2) ` +
+            `Ignored PodDisruptionBudgetAtLimit pre-check alert on ${names}; fixing it at pre-check (scaling ${scaleTargets}) ` +
             `is the best-scoring path to avoid a 1-hour drain stall and MCCDrainError.`,
         });
         this.decisionLog.push({
           title: "Pre-check Decision: Proceeded Past PDB Warning",
           body:
             `You ignored the PodDisruptionBudgetAtLimit alert flagged by oc adm upgrade recommend on ${names}. ` +
-            `Fixing it at pre-check (scaling ${names} to 2) is the best-scoring path because it avoids the 1-hour MCCDrainError stall ` +
+            `Fixing it at pre-check (scaling ${scaleTargets}) is the best-scoring path because it avoids the 1-hour MCCDrainError stall ` +
             `and mid-upgrade intervention.`,
         });
       } else {
