@@ -1,11 +1,23 @@
-# OpenShift Upgrade Walkthrough — build spec
+# Platform admin learning game — build spec (working title, rename freely)
 
 ## What this is
 
-A browser-based, interactive 3D walkthrough that shows an audience how an OpenShift 4.x
-cluster upgrade works on a bare-metal cluster of HPE ProLiant Gen11-style servers.
-A presenter runs it full-screen on a work laptop (often on a projector) and talks people
-through it. It is a teaching tool with game-like visuals, not a sandbox builder.
+A browser-based 3D learning game for DevOps engineers and cloud/platform admins. It teaches
+how to operate real platforms (OpenShift first, then Cloud Foundry, upstream Kubernetes and
+other popular open-source platforms) by letting people watch and run realistic operations
+on a simulated bare-metal data center of HPE ProLiant Gen11-style servers.
+
+Two ways to play, on the same simulation:
+
+- **Walkthrough mode:** a presenter runs a lesson full-screen on a work laptop (often on a
+  projector) and talks people through it, with captions and step controls.
+- **Challenge mode:** a learner runs the operation themselves and makes the admin decisions
+  (pick the upgrade path, set rollout speed, fix what blocks a drain, respond to alerts).
+  They're scored on keeping apps available (SLO), time taken, and mistakes, with a debrief
+  that explains what a real admin would have done.
+
+Lesson 1, built first, is an OpenShift 4.x upgrade. Everything else in this spec that is
+OpenShift-specific belongs to that lesson's platform module, not to the core.
 
 It is an original work. Do not copy the name, art, layout or look of any existing game
 (for example the Steam game "Data Center"). Do not use HPE, Red Hat or OpenShift logos.
@@ -26,7 +38,32 @@ as descriptive text.
   (captions ≥ 24 px at 1080p), color-blind-safe workload palette, never color alone
   to show state (pair with icon/text).
 
-## Cluster model (editable config: `src/config/cluster.ts`)
+## Architecture: shared core + platform modules + lessons
+
+Build this split from day one so new platforms plug in without touching the core:
+
+- `src/core/` — platform-neutral: data center (racks, servers, power/boot states, faults),
+  machines and their roles, workloads/app instances with resource requests, placement and
+  rescheduling, disruption rules, the simulated clock, seedable RNG, event bus, scoring.
+- `src/platforms/<platform>/` — one module per platform implementing a common interface:
+  its control-plane components, its node/VM lifecycle, how it updates (the operation
+  phases), its health conditions and alerts, and its vocabulary for captions.
+  `openshift/` is the only module in the first build; leave a short `README.md` in
+  `src/platforms/` describing the interface so `cloudfoundry/` (BOSH: canaries,
+  max_in_flight, Diego cell evacuation) and `kubernetes/` (kubeadm) can be added later.
+- `src/lessons/` — data-driven lesson definitions: which platform, starting cluster,
+  goal, scenario variants, captions, challenge decisions, and scoring rules.
+- `src/scene/` and `src/ui/` render whatever the core and active module emit; they never
+  hard-code OpenShift.
+
+Roadmap after lesson 1 (not in the first build, but don't design them out): Cloud Foundry
+(BOSH) upgrade, upstream Kubernetes (kubeadm) upgrade, node failure and capacity planning,
+certificate rotation, etcd backup/restore, then other platforms such as RKE2/Rancher,
+k3s and Nomad. Each new platform gets its own facts file in `docs/` before it's built.
+
+# Lesson 1: OpenShift 4.x upgrade on bare metal
+
+## Cluster model (editable config: `src/lessons/openshift-upgrade/cluster.ts`)
 
 Defaults (all values editable in one file):
 
@@ -46,7 +83,7 @@ Defaults (all values editable in one file):
 - Node names, rack names and app names are generic on purpose (this is shown to people;
   never real hostnames or IPs).
 
-## Simulation (pure TypeScript in `src/sim/`, no three.js imports)
+## Simulation (pure TypeScript in `src/core/` + `src/platforms/openshift/`, no three.js imports)
 
 - Deterministic, tick-based, driven by a simulated clock (minutes/seconds shown on screen),
   with a seedable RNG for any randomness. Emits a typed event log the UI and 3D scene
@@ -79,6 +116,18 @@ Defaults (all values editable in one file):
 5. Faster rollout: worker `maxUnavailable: 2` — faster, but less headroom; show both.
 6. Canary / paused pool: `worker-canary` updates first while the rest of the workers are
    paused; then unpause. (If the facts doc covers EUS-to-EUS, add it as variant 6b.)
+
+## Challenge mode for lesson 1
+
+Same cluster and scenarios, but the learner makes the calls the presenter narrates in
+walkthrough mode, for example: choose a valid target version from the channel (an invalid
+skip is rejected with an explanation), set worker `maxUnavailable`, decide whether to use
+a canary pool, resolve the blocked drain (scale the app vs. delete the PDB — deleting it
+works but costs SLO points and the debrief explains why), and react to the failed node.
+Score: app availability against each app's SLO, total time, and mistakes. End with a
+debrief screen listing each decision, its effect, and what a seasoned admin would do.
+
+# Shared presentation layer
 
 ## 3D scene (`src/scene/`)
 
@@ -118,8 +167,10 @@ Defaults (all values editable in one file):
 
 ## Milestones (report each in PROGRESS.md: what's done, how to see it, open questions)
 
-1. Scaffold + simulation + tests passing.
+1. Scaffold, core/module/lesson split, OpenShift simulation, tests passing.
 2. 3D scene driven by the simulation (happy path animates end to end).
-3. Overlay UI, captions, keyboard controls.
+3. Overlay UI, captions, keyboard controls (walkthrough mode complete for scenario 1).
 4. Scenarios 2–6.
-5. Polish, performance pass, single-file offline build verified.
+5. Challenge mode with scoring and debrief.
+6. Title screen with lesson picker (lesson 1 playable, future lessons shown as "coming
+   soon"), polish, performance pass, single-file offline build verified.
