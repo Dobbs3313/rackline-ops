@@ -208,24 +208,24 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
   const leftHeader = el("div", "hud-panel-header");
   const leftTitleGroup = el("div", "hud-panel-title-group");
   const leftTitle = el("h2", "hud-panel-title", "Control Plane");
-  const leftVocabBadge = el("span", "ui-badge hud-panel-header-extra");
-  leftTitleGroup.append(leftTitle, leftVocabBadge);
+  const leftVocabBadge = el("span", "ui-badge");
+  leftTitleGroup.append(leftTitle);
 
-  const leftHeaderActions = el("div", "hud-top-actions");
-  const leftToggleAllBtn = el("button", "ui-btn ui-btn-compact hud-panel-header-extra", "Collapse groups");
-  leftToggleAllBtn.type = "button";
   const leftCollapseBtn = el("button", "ui-btn ui-btn-compact");
   leftCollapseBtn.type = "button";
   leftCollapseBtn.title = "Collapse or expand control plane panel";
   leftCollapseBtn.setAttribute("aria-expanded", "true");
   leftCollapseBtn.appendChild(createIcon("chevron-left"));
-  leftHeaderActions.append(leftToggleAllBtn, leftCollapseBtn);
-  leftHeader.append(leftTitleGroup, leftHeaderActions);
+  leftHeader.append(leftTitleGroup, leftCollapseBtn);
 
   const leftBody = el("div", "hud-panel-body");
+  const leftSubHeader = el("div", "section-heading");
+  const leftToggleAllBtn = el("button", "ui-btn ui-btn-compact", "Collapse groups");
+  leftToggleAllBtn.type = "button";
+  leftSubHeader.append(leftVocabBadge, leftToggleAllBtn);
   const cpSummaryBox = el("div", "cp-summary-card");
   const compGroupsContainer = el("div", "section-block");
-  leftBody.append(cpSummaryBox, compGroupsContainer);
+  leftBody.append(leftSubHeader, cpSummaryBox, compGroupsContainer);
   leftPanel.append(leftHeader, leftBody);
 
   leftCollapseBtn.addEventListener("click", (ev) => {
@@ -963,7 +963,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
 
       const rightWrap = el("span", "hud-panel-title-group");
       rightWrap.append(
-        el("span", "ui-mono", group.completionText),
+        el("span", "ui-mono pool-completion", group.completionText),
         makeBadge(group.assessmentIcon, group.assessmentLabel, group.assessmentColor),
       );
       topRow.append(titleWrap, rightWrap);

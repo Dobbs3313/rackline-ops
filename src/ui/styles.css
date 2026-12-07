@@ -23,9 +23,9 @@
   --ui-off: #3a3f4b;
   --ui-radius: 10px;
   --ui-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-  --caption-title-size: clamp(20px, 1.4vw, 40px);
-  --caption-body-size: clamp(19px, 1.3vw, 36px);
-  --hud-font-size: clamp(12px, 0.72vw, 18px);
+  --caption-title-size: clamp(20px, 1.4vw, 50px);
+  --caption-body-size: clamp(19px, 1.3vw, 44px);
+  --hud-font-size: clamp(12px, 0.72vw, 24px);
 
   position: relative;
   width: 100%;
@@ -210,7 +210,7 @@
 }
 
 .title-container {
-  width: min(1360px, 100%);
+  width: min(clamp(1040px, 76vw, 2200px), 100%);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -576,12 +576,12 @@
 
 .hud-panel-left {
   grid-area: left;
-  width: clamp(275px, 22vw, 450px);
+  width: clamp(275px, 23vw, 660px);
 }
 
 .hud-panel-right {
   grid-area: right;
-  width: clamp(305px, 25vw, 500px);
+  width: clamp(325px, 26vw, 760px);
 }
 
 .hud-panel-collapsed {
@@ -807,14 +807,20 @@
 
 .pool-header-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 .pool-name {
   font-weight: 800;
   font-size: 1em;
+}
+
+.pool-completion {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pool-meta-row {
@@ -871,6 +877,7 @@
   align-items: center;
   gap: 5px;
   font-weight: 700;
+  white-space: nowrap;
 }
 
 .node-led-dot {
@@ -920,19 +927,24 @@
 
 .alert-card-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
 }
 
 .alert-impact {
   font-weight: 700;
   font-size: 0.93em;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .alert-since {
   font-size: 0.82em;
   color: var(--ui-text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .alert-message {
@@ -1027,12 +1039,12 @@
 
 .decision-dialog {
   pointer-events: auto;
-  width: min(680px, 100%);
+  width: min(clamp(520px, 38vw, 1100px), 100%);
   background: rgba(12, 18, 30, 0.96);
   border: 2px solid var(--ui-warning);
   border-radius: 12px;
   box-shadow: 0 20px 56px rgba(0, 0, 0, 0.75);
-  padding: clamp(16px, 1.4vw, 26px);
+  padding: clamp(16px, 1.4vw, 32px);
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1191,7 +1203,7 @@
 }
 
 .caption-term {
-  flex: 0 1 clamp(260px, 26vw, 480px);
+  flex: 0 1 clamp(260px, 26vw, 760px);
   padding: 8px 12px;
   border-radius: 8px;
   border: 1px solid rgba(125, 211, 252, 0.35);
@@ -1212,7 +1224,7 @@
 }
 
 .caption-term-meaning {
-  font-size: clamp(13px, 0.92vw, 21px);
+  font-size: clamp(13px, 0.92vw, 28px);
   color: var(--ui-text-secondary);
 }
 
@@ -1330,7 +1342,7 @@
 }
 
 .debrief-container {
-  width: min(1160px, 100%);
+  width: min(clamp(1040px, 76vw, 2200px), 100%);
   margin: 0 auto;
   display: flex;
   flex-direction: column;

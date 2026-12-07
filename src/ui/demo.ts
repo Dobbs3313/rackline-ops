@@ -956,7 +956,14 @@ const callbacks: UICallbacks = {
     playback.playing = false;
     stopPlayTimer();
     logCallback("onExitToTitle()");
-    showStage(0);
+    const rawStage = new URLSearchParams(window.location.search).get("stage");
+const initialStageNum = rawStage !== null ? Number(rawStage) : 0;
+const initialStage: StageId =
+  Number.isInteger(initialStageNum) && initialStageNum >= 0 && initialStageNum <= 6
+    ? (initialStageNum as StageId)
+    : 0;
+
+showStage(initialStage);
   },
   onPlayPause() {
     playback.playing = !playback.playing;
@@ -1039,4 +1046,11 @@ autoCycleBtn.addEventListener("click", () => {
   syncDemoButtons();
 });
 
-showStage(0);
+const rawStage = new URLSearchParams(window.location.search).get("stage");
+const initialStageNum = rawStage !== null ? Number(rawStage) : 0;
+const initialStage: StageId =
+  Number.isInteger(initialStageNum) && initialStageNum >= 0 && initialStageNum <= 6
+    ? (initialStageNum as StageId)
+    : 0;
+
+showStage(initialStage);
