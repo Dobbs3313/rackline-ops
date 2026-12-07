@@ -1,0 +1,12 @@
+You are one of two Antigravity agents working in parallel on a browser game. Your working folder is /Users/admin/Development/openshift-upgrade-walkthrough.worktrees/simfix , a git worktree on branch agy/simfix. Work ONLY inside that folder; the other agent works in a sibling folder.
+
+First read, in that folder: SPEC.md, AGENTS.md, docs/openshift-upgrade-facts.md (updated: see the PodDisruptionBudget alert rules), src/core/contracts.ts, and the PROGRESS-sim.md, PROGRESS-scene.md and PROGRESS-ui.md reports from round 1. Do NOT edit src/core/contracts.ts; put any needed change under "Contract change requests" in PROGRESS-simfix.md.
+
+Rules: node_modules is installed; no new runtime dependencies; no network use at runtime; do not push or add remotes; do not touch main; commit locally on agy/simfix in small steps. When done, these must pass in your folder: npm run typecheck, npm test, npm run build, npm run check:offline. Then write PROGRESS-simfix.md (done / how to see it / open questions / contract change requests).
+
+YOUR PART: simulation fixes, only in src/core/, src/platforms/ and src/lessons/ (do not touch src/main.ts, src/scene/ or src/ui/; the other agent owns them).
+1. PodDisruptionBudget alerts must follow the exact rules now in docs/openshift-upgrade-facts.md, evaluated generically in core from each workload's healthy pods vs. its disruption rule:
+   - PodDisruptionBudgetAtLimit (warning): healthy == desired healthy for 60 min. In scenario 2, postgres (1 replica, minAvailable 1) has been at its limit since before the upgrade, so this alert is ALREADY firing at sim time 0 (firedAtSimSeconds can be negative or 0 with a message saying it has been firing for hours).
+   - PodDisruptionBudgetLimit (critical): healthy < desired healthy for 15 min. Remove it from scenario 2; let it fire only when that condition really holds (e.g. pods lost to the failed node in scenario 4 or stuck Pending in scenario 3, if the numbers get there).
+2. Pre-checks must surface the PDB risk, the way `oc adm upgrade recommend` checks PDB alerts: in scenario 2 the pre-check caption names postgres and explains the risk. Walkthrough mode: the presenter can choose "Proceed anyway (show what happens)" or "Fix first: scale postgres to 2". Challenge mode: fixing it at pre-check is the best-scoring path, and the debrief says so.
+3. Keep everything else that matches the facts doc as is (timelines were reviewed and are correct). Add tests for: AtLimit firing at t=0 in scenario 2, no PodDisruptionBudgetLimit in scenario 2, the pre-check decision in both modes.
