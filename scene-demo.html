@@ -146,6 +146,25 @@
         font-size: 14px;
         color: #cbd5e1;
       }
+      .op-log-strip {
+        display: none;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        padding: 5px 8px;
+        border-radius: 6px;
+        background: rgba(15, 23, 42, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        color: #cbd5e1;
+        white-space: pre-wrap;
+      }
+      .op-log-strip.visible {
+        display: block;
+      }
+      .op-log-strip.error {
+        border-color: #ef4444;
+        background: rgba(127, 29, 29, 0.35);
+        color: #fecaca;
+      }
       #timeline-scrub {
         width: 100%;
         accent-color: #3b82f6;
@@ -159,6 +178,8 @@
     <div class="hud-top">
       <div class="panel">
         <span class="title-badge">SCENE HARNESS</span>
+        <button data-mock="baremetal" type="button" class="active">Bare-Metal</button>
+        <button data-mock="vm" type="button">VM-on-Host</button>
         <button id="btn-play" type="button">Pause</button>
         <button id="btn-restart" type="button">Restart</button>
         <button data-speed="1" type="button">1×</button>
@@ -183,6 +204,7 @@
           <div id="caption-title">Loading…</div>
         </div>
         <div id="caption-body"></div>
+        <div id="op-log-readout" class="op-log-strip"></div>
         <input id="timeline-scrub" type="range" min="0" max="3600" step="10" value="0" />
       </div>
     </div>

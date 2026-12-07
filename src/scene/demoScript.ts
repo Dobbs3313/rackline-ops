@@ -8,6 +8,8 @@ import type {
   WorkloadState,
 } from "../core/contracts";
 
+export { VmDemoTimeline, VM_DEMO_TOTAL_SIM_SECONDS } from "./vmDemoScript";
+
 export const DEMO_TOTAL_SIM_SECONDS = 3600; // 60 real seconds at 60x default playback
 
 interface ScriptStep {
