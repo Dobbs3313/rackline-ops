@@ -19,16 +19,15 @@ Owns how a real platform performs an upgrade, verified against `docs/<platform>-
 
 The 3D scene (`src/scene/`) and UI (`src/ui/`) read only `ClusterSnapshot`, `SimEvent`, and `ScoreReport` from `src/core/contracts.ts`. Adding a new platform never requires changes to `src/core/`, `src/scene/`, or `src/ui/`.
 
+## Implemented Platform Modules
+
+- **`src/platforms/openshift/`**: bare-metal OpenShift 4.x upgrade (`ClusterOperator` runlevels, `MachineConfigPool`, PDB drains, CVO).
+- **`src/platforms/cloudfoundry/`**: vSphere Ops Manager & Elastic Application Runtime (EAR) upgrade (`BoshDeployEngine`, canaries, AZ-by-AZ `max_in_flight`, stemcell VM recreation, Diego evacuation, Gorouter `drain_wait`).
+  - **Vocabulary**: `node` → `"VM"`, `group` → `"Instance group"`, `component` → `"Tile"`, `drain` → `"Drain"`, `disruptionRule` → `"none (Diego evacuation)"`, `host` → `"vSphere host"`, `workloadInstance` → `"App instance"`, `operation` → `"Apply Changes"`.
+
 ## Adding Future Platforms (Notes Only — Do Not Implement Without a Facts File)
 
 Per `AGENTS.md`, each new platform must first have a verified `docs/<platform>-upgrade-facts.md` file before implementation.
-
-### `src/platforms/cloudfoundry/` (BOSH Deployment Upgrade)
-- **Vocabulary**: `node` → `"VM"`, `group` → `"Instance Group"`, `component` → `"BOSH Release / Job"`, `drain` → `"Evacuate"`, `disruptionRule` → `"Availability / Canary Guard"`.
-- **Components (`ComponentState`)**: BOSH Director, UAA, Cloud Controller, Diego BBS, Gorouter, etc., grouped by deployment stage/job dependency order.
-- **Update groups (`UpdateGroupState`)**: BOSH instance groups (`diego_cell`, `router`, `database`, etc.) governed by `max_in_flight` (`maxUnavailable`) and explicit **canary** instances (`canaries: 1` updates and passes health checks before the rest of the group rolls).
-- **Node lifecycle (`NodeLifecycle`)**: maps Diego cell evacuation (`drain` moving app LRPs off the cell onto peer cells with capacity), stemcell compilation/re-creation (`updating` + `rebooting` / `post`), and monit health checks (`not-ready` → `ready`).
-- **Typical scenarios**: canary job failure halting the rest of the instance group, Diego cell evacuation timeout, insufficient cell memory/disk capacity during rolling deploy.
 
 ### `src/platforms/kubernetes/` (Upstream `kubeadm` Upgrade)
 - **Vocabulary**: `node` → `"Node"`, `group` → `"Node Group"`, `component` → `"Control Plane Component"`, `drain` → `"Drain"`, `disruptionRule` → `"PodDisruptionBudget"`.

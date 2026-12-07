@@ -27,15 +27,23 @@ describe("lessons registry and module isolation", () => {
       "worker-canary",
     ]);
 
+    const cf = LESSONS.find((l) => l.id === "cloudfoundry-bosh-upgrade");
+    expect(cf?.available).toBe(true);
+    expect(cf?.platformId).toBe("cloudfoundry");
+    expect(cf?.cluster.hosts).toHaveLength(9);
+
     const comingSoon = LESSONS.filter((l) => !l.available);
-    expect(comingSoon.some((l) => l.platformId === "cloudfoundry")).toBe(true);
-    expect(comingSoon.some((l) => l.platformId === "kubernetes")).toBe(true);
+    const k8s = comingSoon.find((l) => l.platformId === "kubernetes");
+    expect(k8s).toBeDefined();
+    expect(k8s?.cluster.fromVersion).toBe("TBD");
+    expect(k8s?.cluster.toVersion).toBe("TBD");
+    expect(k8s?.cluster.machines).toEqual([]);
   });
 
   it("throws clean errors for unknown or unavailable lessons and scenarios", () => {
     expect(() => createSimulation("missing-lesson", "happy-path", "walkthrough", 1)).toThrow();
     expect(() =>
-      createSimulation("cloudfoundry-bosh-upgrade", "cf-happy-path", "walkthrough", 1),
+      createSimulation("kubernetes-kubeadm-upgrade", "k8s-happy-path", "walkthrough", 1),
     ).toThrow(/coming soon/i);
     expect(() =>
       createSimulation("openshift-upgrade", "missing-scenario", "walkthrough", 1),

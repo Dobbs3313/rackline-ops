@@ -48,7 +48,15 @@ function defaultPowerForRole(_role: MachineRole): PowerState {
 function defaultHealthForLifecycle(lifecycle: NodeLifecycle, degraded: boolean): HealthLed {
   if (lifecycle === "failed") return "red";
   if (lifecycle === "rebooting") return "off";
-  if (lifecycle === "post" || lifecycle === "not-ready") return "amber";
+  if (
+    lifecycle === "post" ||
+    lifecycle === "not-ready" ||
+    lifecycle === "stopping" ||
+    lifecycle === "recreating" ||
+    lifecycle === "starting"
+  ) {
+    return "amber";
+  }
   if (degraded || lifecycle === "cordoned" || lifecycle === "draining" || lifecycle === "updating") {
     return "amber";
   }
@@ -57,18 +65,42 @@ function defaultHealthForLifecycle(lifecycle: NodeLifecycle, degraded: boolean):
 
 export function buildCoreCluster(spec: ClusterSpec): CoreCluster {
   const racks: RackLayout[] = spec.racks.map((r) => ({ ...r }));
-  const servers: ServerLayout[] = spec.machines.map((m) => ({
-    id: m.id,
-    rackId: m.rackId,
-    slotU: m.slotU,
-    formFactor: m.formFactor as FormFactor,
-    model: m.model,
-  }));
+  const rackById = new Map(spec.racks.map((r) => [r.id, r]));
+  const hostById = new Map((spec.hosts ?? []).map((h) => [h.id, h]));
+
+  // When ClusterSpec.hosts is set, datacenter.servers are physical hypervisor hosts
+  // and machines with hostServerId are VMs running on them. Bare-metal clusters omit hosts.
+  const servers: ServerLayout[] = spec.hosts
+    ? spec.hosts.map((h) => {
+        const server: ServerLayout = {
+          id: h.id,
+          rackId: h.rackId,
+          slotU: h.slotU,
+          formFactor: h.formFactor as FormFactor,
+          model: h.model,
+          name: h.name,
+        };
+        if (h.zone !== undefined) {
+          server.zone = h.zone;
+        }
+        return server;
+      })
+    : spec.machines.map((m) => ({
+        id: m.id,
+        rackId: m.rackId,
+        slotU: m.slotU,
+        formFactor: m.formFactor as FormFactor,
+        model: m.model,
+      }));
 
   const nodeRackById = new Map<Id, Id>();
   const nodes: NodeState[] = spec.machines.map((m) => {
-    nodeRackById.set(m.id, m.rackId);
-    return {
+    const host = m.hostServerId ? hostById.get(m.hostServerId) : undefined;
+    const rack = rackById.get(host?.rackId ?? m.rackId);
+    const zone = m.zone ?? host?.zone ?? rack?.zone;
+    nodeRackById.set(m.id, host?.rackId ?? m.rackId);
+
+    const node: NodeState = {
       id: m.id,
       name: m.name,
       role: m.role,
@@ -79,9 +111,18 @@ export function buildCoreCluster(spec: ClusterSpec): CoreCluster {
       version: spec.fromVersion,
       power: defaultPowerForRole(m.role),
       healthLed: "green",
+      // Capacity stays in abstract units (CPU units for OpenShift/Kubernetes,
+      // or Diego cell memory in GB for Cloud Foundry).
       capacityCpu: m.capacityCpu,
       allocatedCpu: 0,
     };
+    if (m.hostServerId !== undefined) {
+      node.hostServerId = m.hostServerId;
+    }
+    if (zone !== undefined) {
+      node.zone = zone;
+    }
+    return node;
   });
 
   const workloads: WorkloadState[] = spec.workloads.map((w) => ({
@@ -132,6 +173,7 @@ export function recomputeNodeAllocations(cluster: CoreCluster): void {
   const allocated = new Map<Id, number>();
   for (const pod of cluster.pods) {
     if (pod.nodeId === null) continue;
+    // Pending pods are unplaced; evacuating/terminating/starting/running pods still occupy capacity.
     if (pod.phase === "pending") continue;
     const cpu = cpuByWorkload.get(pod.workloadId) ?? 0;
     allocated.set(pod.nodeId, (allocated.get(pod.nodeId) ?? 0) + cpu);
@@ -149,7 +191,10 @@ export function recomputeWorkloadAvailability(cluster: CoreCluster): void {
       node.lifecycle === "failed" ||
       node.lifecycle === "rebooting" ||
       node.lifecycle === "post" ||
-      node.lifecycle === "not-ready"
+      node.lifecycle === "not-ready" ||
+      node.lifecycle === "stopping" ||
+      node.lifecycle === "recreating" ||
+      node.lifecycle === "starting"
     ) {
       unavailableNodeIds.add(node.id);
     }
@@ -157,7 +202,12 @@ export function recomputeWorkloadAvailability(cluster: CoreCluster): void {
 
   const runningByWorkload = new Map<Id, number>();
   for (const pod of cluster.pods) {
-    if (pod.phase === "running" && pod.nodeId !== null && !unavailableNodeIds.has(pod.nodeId)) {
+    // Diego "evacuating" copies keep serving traffic until their replacement is running or timeout hits.
+    if (
+      (pod.phase === "running" || pod.phase === "evacuating") &&
+      pod.nodeId !== null &&
+      !unavailableNodeIds.has(pod.nodeId)
+    ) {
       runningByWorkload.set(pod.workloadId, (runningByWorkload.get(pod.workloadId) ?? 0) + 1);
     }
   }
@@ -178,6 +228,9 @@ export function setNodeLifecycleState(
     node.schedulable = node.role !== "control-plane";
     node.power = "on";
     node.progress = undefined;
+    if (node.activity !== undefined) {
+      delete node.activity;
+    }
   } else if (nextLifecycle === "cordoned" || nextLifecycle === "draining") {
     node.schedulable = false;
     node.power = "on";
@@ -185,6 +238,14 @@ export function setNodeLifecycleState(
   } else if (nextLifecycle === "updating") {
     node.schedulable = false;
     node.power = "on";
+    node.progress = node.progress ?? 0;
+  } else if (nextLifecycle === "stopping" || nextLifecycle === "starting") {
+    node.schedulable = false;
+    node.power = "on";
+    node.progress = undefined;
+  } else if (nextLifecycle === "recreating") {
+    node.schedulable = false;
+    node.power = "off";
     node.progress = node.progress ?? 0;
   } else if (nextLifecycle === "rebooting") {
     node.schedulable = false;
@@ -245,7 +306,10 @@ export function buildGroupStates(cluster: CoreCluster): UpdateGroupState[] {
         node.lifecycle === "updating" ||
         node.lifecycle === "rebooting" ||
         node.lifecycle === "post" ||
-        node.lifecycle === "not-ready"
+        node.lifecycle === "not-ready" ||
+        node.lifecycle === "stopping" ||
+        node.lifecycle === "recreating" ||
+        node.lifecycle === "starting"
       ) {
         updatingCount++;
       }
@@ -270,12 +334,18 @@ export function buildGroupStates(cluster: CoreCluster): UpdateGroupState[] {
 }
 
 export function clonePods(pods: readonly InternalPod[]): PodState[] {
-  return pods.map((p) => ({
-    id: p.id,
-    workloadId: p.workloadId,
-    nodeId: p.nodeId,
-    phase: p.phase as PodPhase,
-  }));
+  return pods.map((p) => {
+    const cloned: PodState = {
+      id: p.id,
+      workloadId: p.workloadId,
+      nodeId: p.nodeId,
+      phase: p.phase as PodPhase,
+    };
+    if (p.reason !== undefined) {
+      cloned.reason = p.reason;
+    }
+    return cloned;
+  });
 }
 
 export function cloneNodes(nodes: readonly NodeState[]): NodeState[] {

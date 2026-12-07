@@ -1,4 +1,4 @@
-import type { Id, NodeState, SimEvent, WorkloadState } from "./contracts";
+import type { Id, MachineRole, NodeState, SimEvent, WorkloadState } from "./contracts";
 import {
   type CoreCluster,
   type InternalPod,
@@ -73,35 +73,51 @@ export function canEvictPod(
   };
 }
 
+export interface NodeSelectionOptions {
+  /** Restrict placement to specific roles (e.g. only "worker" for Diego cells). */
+  allowedRoles?: ReadonlySet<MachineRole>;
+}
+
 /**
  * Selects the best schedulable node for one replica of `workload`:
- * 1. Respects schedulability, ready lifecycle, non-control-plane role, and CPU headroom.
+ * 1. Respects schedulability, ready lifecycle, non-control-plane role, positive capacity, and headroom.
  * 2. Strictly prefers nodes without the soft update taint (`preferNoScheduleNodeIds`).
- * 3. Prefers spreading replicas across distinct nodes and distinct racks.
- * 4. Balances CPU utilization evenly.
+ * 3. Prefers spreading replicas across distinct nodes and distinct zones/racks.
+ * 4. Balances capacity utilization evenly (least loaded).
  */
 export function selectBestNode(
   workload: WorkloadState,
   cluster: CoreCluster,
   rng?: SeededRng,
+  options?: NodeSelectionOptions,
 ): NodeState | undefined {
   const candidates = cluster.nodes.filter(
     (n) =>
       n.schedulable &&
       n.lifecycle === "ready" &&
       n.role !== "control-plane" &&
+      (!options?.allowedRoles || options.allowedRoles.has(n.role)) &&
+      n.capacityCpu > 0 &&
       n.capacityCpu - n.allocatedCpu >= workload.cpuPerReplica,
   );
   if (candidates.length === 0) return undefined;
 
+  const nodeZoneById = new Map<Id, Id>();
+  for (const n of cluster.nodes) {
+    const zoneOrRack = n.zone ?? cluster.nodeRackById.get(n.id);
+    if (zoneOrRack) {
+      nodeZoneById.set(n.id, zoneOrRack);
+    }
+  }
+
   const sameWorkloadOnNode = new Map<Id, number>();
-  const sameWorkloadInRack = new Map<Id, number>();
+  const sameWorkloadInZone = new Map<Id, number>();
   for (const p of cluster.pods) {
     if (p.workloadId !== workload.id || p.nodeId === null || p.phase === "terminating") continue;
     sameWorkloadOnNode.set(p.nodeId, (sameWorkloadOnNode.get(p.nodeId) ?? 0) + 1);
-    const rackId = cluster.nodeRackById.get(p.nodeId);
-    if (rackId) {
-      sameWorkloadInRack.set(rackId, (sameWorkloadInRack.get(rackId) ?? 0) + 1);
+    const zone = nodeZoneById.get(p.nodeId);
+    if (zone) {
+      sameWorkloadInZone.set(zone, (sameWorkloadInZone.get(zone) ?? 0) + 1);
     }
   }
 
@@ -121,11 +137,11 @@ export function selectBestNode(
     const bNodeCount = sameWorkloadOnNode.get(b.id) ?? 0;
     if (aNodeCount !== bNodeCount) return aNodeCount - bNodeCount;
 
-    const aRack = cluster.nodeRackById.get(a.id);
-    const bRack = cluster.nodeRackById.get(b.id);
-    const aRackCount = aRack ? (sameWorkloadInRack.get(aRack) ?? 0) : 0;
-    const bRackCount = bRack ? (sameWorkloadInRack.get(bRack) ?? 0) : 0;
-    if (aRackCount !== bRackCount) return aRackCount - bRackCount;
+    const aZone = nodeZoneById.get(a.id);
+    const bZone = nodeZoneById.get(b.id);
+    const aZoneCount = aZone ? (sameWorkloadInZone.get(aZone) ?? 0) : 0;
+    const bZoneCount = bZone ? (sameWorkloadInZone.get(bZone) ?? 0) : 0;
+    if (aZoneCount !== bZoneCount) return aZoneCount - bZoneCount;
 
     const aUtil = a.allocatedCpu / Math.max(1, a.capacityCpu);
     const bUtil = b.allocatedCpu / Math.max(1, b.capacityCpu);
