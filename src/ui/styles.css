@@ -616,8 +616,8 @@
 }
 
 .hud-panel-compact .workloads-grid {
-  grid-template-columns: repeat(auto-fill, minmax(98px, 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+  gap: 5px;
 }
 
 .hud-panel-compact .workload-chip {
@@ -978,6 +978,17 @@
   margin-top: 2px;
 }
 
+.pool-card-minimized .pool-header {
+  padding: 5px 8px;
+  gap: 4px;
+  border-bottom: none;
+}
+
+.pool-card-minimized .pool-bar-track,
+.pool-card-minimized .pool-meta-row {
+  display: none;
+}
+
 .pool-compact-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
@@ -1132,6 +1143,11 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  line-height: 1.25;
+}
+
+.workload-phase-item svg {
+  flex-shrink: 0;
 }
 
 /* Activity Event Log */

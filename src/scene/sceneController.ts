@@ -1261,11 +1261,13 @@ export function createScene(container: HTMLElement): SceneController {
             : "");
       if (activityText) {
         vv.activityMesh.visible = true;
-        const tone: "working" | "failed" | "info" = isFailed
+        const tone: "working" | "failed" | "info" | "steady" = isFailed
           ? "failed"
-          : node.lifecycle === "starting" || node.lifecycle === "not-ready"
-            ? "info"
-            : "working";
+          : node.lifecycle === "ready"
+            ? "steady"
+            : node.lifecycle === "starting" || node.lifecycle === "not-ready"
+              ? "info"
+              : "working";
         const actKey = `${activityText}|${tone}`;
         if (vv.lastActivityKey !== actKey) {
           vv.lastActivityKey = actKey;

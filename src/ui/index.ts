@@ -1201,6 +1201,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       card.appendChild(header);
 
       if (!isTableExpanded) {
+        card.classList.add("pool-card-minimized");
         return card;
       }
 

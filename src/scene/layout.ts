@@ -598,7 +598,7 @@ export function computeVmPlacements(
     const rowSpecs: { centerY: number; centerZ: number; items: NodeState[] }[] = [];
     if (rows === 1) {
       rowSpecs.push({
-        centerY: sp.bottomY - vmH * 0.5 - 0.06,
+        centerY: sp.bottomY - vmH * 0.5 - (tight ? 0.06 : 0.13),
         centerZ: sp.frontZ + 0.36,
         items: hosted,
       });

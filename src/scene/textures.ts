@@ -635,7 +635,7 @@ export function createVmActivityTexture(anisotropy: number): DynamicCanvasTextur
 export function drawVmActivityTag(
   target: DynamicCanvasTexture,
   text: string,
-  tone: "working" | "failed" | "info",
+  tone: "working" | "failed" | "info" | "steady",
 ): void {
   const { ctx, canvas, texture } = target;
   const w = canvas.width;
@@ -643,14 +643,30 @@ export function drawVmActivityTag(
 
   ctx.clearRect(0, 0, w, h);
 
-  const bg = tone === "failed" ? "#2d090e" : tone === "info" ? "#0f1c2e" : "#1f1706";
+  const bg =
+    tone === "failed"
+      ? "#2d090e"
+      : tone === "info"
+        ? "#0f1c2e"
+        : tone === "steady"
+          ? "#0b111c"
+          : "#1f1706";
   const border =
     tone === "failed"
       ? STATUS_COLORS.failed
       : tone === "info"
         ? "#60a5fa"
-        : STATUS_COLORS.working;
-  const fg = tone === "failed" ? "#fecaca" : tone === "info" ? "#dbeafe" : "#fef08a";
+        : tone === "steady"
+          ? "#334155"
+          : STATUS_COLORS.working;
+  const fg =
+    tone === "failed"
+      ? "#fecaca"
+      : tone === "info"
+        ? "#dbeafe"
+        : tone === "steady"
+          ? "#94a3b8"
+          : "#fef08a";
 
   ctx.fillStyle = bg;
   roundRect(ctx, 3, 3, w - 6, h - 6, 14);
