@@ -1256,7 +1256,14 @@ export function computePresetCameraFraming(
       ),
     );
     if (!hasVms) {
-      return frameBox(box, aspect, 1.07, -3, 7, -0.25);
+      return frameBoxInSafeViewport(
+        box,
+        aspect,
+        { left: 0.205, right: 0.045, top: 0.065, bottom: 0.28 },
+        -3,
+        7,
+        1.04,
+      );
     }
     return frameBoxInSafeViewport(box, aspect, insets, -3, 7, 1.04);
   }
