@@ -374,4 +374,41 @@ describe("core primitives", () => {
     ratioTracker.record(50, cluster.workloads);
     expect(ratioTracker.computeAvailability(cluster.workloads)["app"]).toBeCloseTo(0.5, 4);
   });
+
+  it("supports skipWorkloadIds (DaemonSets) and disableEviction in evictDrainablePods", () => {
+    const spec = makeTestSpec();
+    spec.workloads.push({
+      id: "ds-agent",
+      name: "ds-agent",
+      kind: "platform",
+      replicas: 1,
+      cpuPerReplica: 1,
+      colorIndex: 2,
+    });
+    const cluster = buildCoreCluster(spec);
+    placeInitialPods(cluster, { db: "w-0", "ds-agent": "w-0" });
+    setNodeLifecycleState(cluster, cluster.nodes.find((n) => n.id === "w-0")!, "draining");
+
+    const events: SimEvent[] = [];
+    // Skipping ds-agent leaves ds-agent running while db is still blocked by its PDB.
+    const res1 = evictDrainablePods("w-0", 10, cluster, DEFAULT_POD_TIMING, events, {
+      skipWorkloadIds: new Set(["ds-agent"]),
+    });
+    expect(res1.complete).toBe(false);
+    expect(res1.blocked.some((b) => b.workloadId === "db")).toBe(true);
+    expect(cluster.pods.find((p) => p.workloadId === "ds-agent")?.phase).toBe("running");
+
+    // With disableEviction: true, db is evicted despite its PDB while ds-agent stays skipped.
+    const res2 = evictDrainablePods("w-0", 15, cluster, DEFAULT_POD_TIMING, events, {
+      skipWorkloadIds: new Set(["ds-agent"]),
+      disableEviction: true,
+    });
+    expect(res2.evictedPodIds.some((id) => id.startsWith("db-"))).toBe(true);
+    stepPods(15, 30, cluster, DEFAULT_POD_TIMING, events);
+    const res3 = evictDrainablePods("w-0", 30, cluster, DEFAULT_POD_TIMING, events, {
+      skipWorkloadIds: new Set(["ds-agent"]),
+    });
+    expect(res3.complete).toBe(true);
+    expect(cluster.pods.find((p) => p.workloadId === "ds-agent")?.nodeId).toBe("w-0");
+  });
 });
