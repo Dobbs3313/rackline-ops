@@ -1,0 +1,227 @@
+import { describe, expect, it } from "vitest";
+import type { ClusterSpec, SimEvent } from "./contracts";
+import {
+  AvailabilityTracker,
+  buildCoreCluster,
+  canEvictPod,
+  DEFAULT_POD_TIMING,
+  evictDrainablePods,
+  formatSimDuration,
+  placeInitialPods,
+  recomputeNodeAllocations,
+  scaleWorkload,
+  SeededRng,
+  selectBestNode,
+  setNodeLifecycleState,
+  SimClock,
+  stepPods,
+} from "./index";
+
+function makeTestSpec(): ClusterSpec {
+  return {
+    fromVersion: "1.0.0",
+    toVersion: "1.1.0",
+    racks: [
+      { id: "rack-a", label: "Rack A", floorIndex: 0, heightU: 42 },
+      { id: "rack-b", label: "Rack B", floorIndex: 1, heightU: 42 },
+    ],
+    machines: [
+      {
+        id: "cp-0",
+        name: "cp-0",
+        role: "control-plane",
+        groupId: "cp",
+        rackId: "rack-a",
+        slotU: 30,
+        formFactor: "1U",
+        model: "1U Gen11-class",
+        capacityCpu: 8,
+      },
+      {
+        id: "w-0",
+        name: "w-0",
+        role: "worker",
+        groupId: "workers",
+        rackId: "rack-b",
+        slotU: 20,
+        formFactor: "2U",
+        model: "2U Gen11-class",
+        capacityCpu: 10,
+      },
+      {
+        id: "w-1",
+        name: "w-1",
+        role: "worker",
+        groupId: "workers",
+        rackId: "rack-b",
+        slotU: 24,
+        formFactor: "2U",
+        model: "2U Gen11-class",
+        capacityCpu: 10,
+      },
+    ],
+    groups: [
+      { id: "cp", name: "cp", maxUnavailable: 1 },
+      { id: "workers", name: "workers", maxUnavailable: 1 },
+    ],
+    workloads: [
+      {
+        id: "app-a",
+        name: "app-a",
+        kind: "app",
+        replicas: 2,
+        cpuPerReplica: 3,
+        disruption: { kind: "maxUnavailable", value: 1 },
+        colorIndex: 0,
+        sloTarget: 0.99,
+      },
+      {
+        id: "db",
+        name: "db",
+        kind: "app",
+        replicas: 1,
+        cpuPerReplica: 4,
+        disruption: { kind: "minAvailable", value: 1 },
+        colorIndex: 1,
+        sloTarget: 0.999,
+      },
+    ],
+  };
+}
+
+describe("core primitives", () => {
+  it("produces deterministic sequences from SeededRng", () => {
+    const a = new SeededRng(42);
+    const b = new SeededRng(42);
+    const seqA = Array.from({ length: 10 }, () => a.next());
+    const seqB = Array.from({ length: 10 }, () => b.next());
+    expect(seqA).toEqual(seqB);
+
+    const c = new SeededRng(99);
+    const seqC = Array.from({ length: 10 }, () => c.next());
+    expect(seqC).not.toEqual(seqA);
+  });
+
+  it("tracks time and formats durations in SimClock", () => {
+    const clock = new SimClock();
+    expect(clock.now).toBe(0);
+    clock.advance(65);
+    expect(clock.now).toBe(65);
+    expect(formatSimDuration(65)).toBe("01:05");
+    expect(formatSimDuration(3661)).toBe("1:01:01");
+  });
+
+  it("builds cluster state and never schedules workloads on control-plane nodes", () => {
+    const cluster = buildCoreCluster(makeTestSpec());
+    placeInitialPods(cluster);
+
+    const cp = cluster.nodes.find((n) => n.id === "cp-0")!;
+    expect(cp.schedulable).toBe(false);
+    expect(cp.allocatedCpu).toBe(0);
+    expect(cluster.pods.some((p) => p.nodeId === "cp-0")).toBe(false);
+    expect(cluster.pods.every((p) => p.phase === "running")).toBe(true);
+  });
+
+  it("prefers nodes without the update taint when scheduling", () => {
+    const cluster = buildCoreCluster(makeTestSpec());
+    cluster.preferNoScheduleNodeIds.add("w-0");
+
+    const workload = cluster.workloads[0]!;
+    const chosen = selectBestNode(workload, cluster);
+    expect(chosen?.id).toBe("w-1");
+
+    // If w-1 is full, scheduler falls back to w-0 despite the soft taint.
+    const w1 = cluster.nodes.find((n) => n.id === "w-1")!;
+    w1.allocatedCpu = 9;
+    const fallback = selectBestNode(workload, cluster);
+    expect(fallback?.id).toBe("w-0");
+  });
+
+  it("enforces minAvailable and maxUnavailable disruption rules on drain", () => {
+    const cluster = buildCoreCluster(makeTestSpec());
+    placeInitialPods(cluster, { db: "w-0" });
+
+    const events: SimEvent[] = [];
+    setNodeLifecycleState(cluster, cluster.nodes.find((n) => n.id === "w-0")!, "draining");
+
+    // db has 1 replica and minAvailable 1 -> must be blocked; app-a can evict 1 pod.
+    const drain = evictDrainablePods("w-0", 10, cluster, DEFAULT_POD_TIMING, events);
+    expect(drain.complete).toBe(false);
+    expect(drain.blocked.some((b) => b.workloadId === "db")).toBe(true);
+
+    // Check direct helper on a fresh cluster when multiple replicas of a maxUnavailable=1 workload exist.
+    const fresh = buildCoreCluster(makeTestSpec());
+    placeInitialPods(fresh);
+    const appA = fresh.workloads.find((w) => w.id === "app-a")!;
+    const appAPods = fresh.pods.filter((p) => p.workloadId === "app-a");
+    expect(canEvictPod(appAPods[0]!, appA, fresh.pods).allowed).toBe(true);
+    appAPods[0]!.phase = "terminating";
+    expect(canEvictPod(appAPods[1]!, appA, fresh.pods).allowed).toBe(false);
+  });
+
+  it("moves pods through terminating -> pending -> starting -> running based on capacity", () => {
+    const spec = makeTestSpec();
+    spec.workloads = [
+      { id: "big", name: "big", kind: "app", replicas: 2, cpuPerReplica: 8, colorIndex: 0 },
+    ];
+    const cluster = buildCoreCluster(spec);
+    placeInitialPods(cluster);
+    expect(cluster.pods.every((p) => p.phase === "running")).toBe(true);
+
+    const events: SimEvent[] = [];
+    const w0 = cluster.nodes.find((n) => n.id === "w-0")!;
+    setNodeLifecycleState(cluster, w0, "draining");
+    evictDrainablePods("w-0", 0, cluster, { terminatingSeconds: 5, startingSeconds: 10 }, events);
+
+    // After 5s termination finishes; w-1 already holds 8/10 CPU so pod goes Pending.
+    stepPods(5, 5, cluster, { terminatingSeconds: 5, startingSeconds: 10 }, events);
+    expect(events.some((e) => e.type === "pod-pending")).toBe(true);
+    expect(cluster.pods.some((p) => p.phase === "pending" && p.nodeId === null)).toBe(true);
+    recomputeNodeAllocations(cluster);
+    expect(w0.allocatedCpu).toBe(0);
+
+    // When w-0 returns ready, pending pod schedules onto w-0 -> starting -> running.
+    setNodeLifecycleState(cluster, w0, "ready");
+    stepPods(1, 6, cluster, { terminatingSeconds: 5, startingSeconds: 10 }, events);
+    expect(events.some((e) => e.type === "pod-scheduled" && e.toNodeId === "w-0")).toBe(true);
+    expect(cluster.pods.every((p) => p.phase === "running" || p.phase === "starting")).toBe(true);
+
+    stepPods(10, 16, cluster, { terminatingSeconds: 5, startingSeconds: 10 }, events);
+    expect(cluster.pods.every((p) => p.phase === "running")).toBe(true);
+  });
+
+  it("tracks availability over time and flags missed SLOs", () => {
+    const cluster = buildCoreCluster(makeTestSpec());
+    placeInitialPods(cluster);
+    const tracker = new AvailabilityTracker(cluster.workloads);
+
+    tracker.record(900, cluster.workloads);
+    // Drop db to 0 available replicas for 100s (90% availability < 99.9% SLO).
+    const db = cluster.workloads.find((w) => w.id === "db")!;
+    db.availableReplicas = 0;
+    tracker.record(100, cluster.workloads);
+
+    const report = tracker.buildScoreReport({
+      workloads: cluster.workloads,
+      durationSimSeconds: 1000,
+      mistakes: [],
+      debrief: [{ title: "Test", body: "Summary" }],
+      finished: true,
+    });
+
+    expect(report.availabilityByWorkload["db"]).toBeCloseTo(0.9, 4);
+    expect(report.sloMet["db"]).toBe(false);
+    expect(report.sloMet["app-a"]).toBe(true);
+    expect(report.total).toBeLessThan(100);
+  });
+
+  it("scales workloads up and down cleanly", () => {
+    const cluster = buildCoreCluster(makeTestSpec());
+    placeInitialPods(cluster);
+    const events: SimEvent[] = [];
+    scaleWorkload("db", 2, 0, cluster, DEFAULT_POD_TIMING, events);
+    expect(cluster.pods.filter((p) => p.workloadId === "db")).toHaveLength(2);
+    stepPods(20, 20, cluster, DEFAULT_POD_TIMING, events);
+    expect(cluster.workloads.find((w) => w.id === "db")?.availableReplicas).toBe(2);
+  });
+});
