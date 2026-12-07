@@ -1,0 +1,1553 @@
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import {
+  STATUS_COLORS,
+  type CameraPreset,
+  type ClusterSnapshot,
+  type Id,
+  type NodeState,
+  type SceneController,
+} from "../core/contracts";
+import { SceneAnimationState, type ActiveFlightArc, type RenderedPodInstance } from "./animation";
+import {
+  CAMERA_FOV_DEG,
+  PENDING_PAD_DEPTH,
+  PENDING_PAD_WIDTH,
+  POD_SHELF_DEPTH,
+  POD_SHELF_THICKNESS,
+  POD_SIZE,
+  PLINTH_HEIGHT,
+  HEADER_HEIGHT,
+  RACK_DEPTH,
+  RACK_INNER_WIDTH,
+  RACK_WIDTH,
+  SERVER_DEPTH,
+  U_HEIGHT,
+  clamp,
+  computeAllPodTargets,
+  computeDatacenterLayout,
+  computeNodeFollowFraming,
+  computePresetCameraFraming,
+  computeVisualDurations,
+  easeInOutCubic,
+  evaluateFlightArc,
+  isNodeCordoned,
+  isNodeNewVersion,
+  pickAutoFollowNodeId,
+  type CameraFraming,
+  type DatacenterLayout,
+  type RackPlacement,
+  type ServerPlacement,
+} from "./layout";
+import {
+  createCordonTagTexture,
+  createFaultBadgeTexture,
+  createFloorTexture,
+  createHazardStripeTexture,
+  createNodePlateTexture,
+  createPendingSignTexture,
+  createPodTexture,
+  createRackHeaderTexture,
+  createRackRailTexture,
+  createServerFrontTexture,
+  createStatusTagTexture,
+  drawNodePlate,
+  drawPendingSign,
+  type DynamicCanvasTexture,
+} from "./textures";
+
+const FLIGHT_ARC_POOL_SIZE = 32;
+const FLIGHT_ARC_POINTS = 18;
+const INITIAL_POD_CAPACITY = 256;
+
+interface ServerVisual {
+  nodeId: Id;
+  placement: ServerPlacement;
+  group: THREE.Group;
+  chassisMat: THREE.MeshStandardMaterial;
+  driveLedMat: THREE.MeshBasicMaterial;
+  plateMat: THREE.MeshBasicMaterial;
+  plateMesh: THREE.Mesh;
+  plateTexture: DynamicCanvasTexture;
+  lastPlateKey: string;
+  healthLedMat: THREE.MeshBasicMaterial;
+  identifyLedMat: THREE.MeshBasicMaterial;
+  progressGroup: THREE.Group;
+  progressFillMesh: THREE.Mesh;
+  progressFillMat: THREE.MeshBasicMaterial;
+  writingTagMesh: THREE.Mesh;
+  outlineGroup: THREE.Group;
+  outlineMats: THREE.MeshBasicMaterial[];
+  cordonTagMesh: THREE.Mesh;
+  faultBadgeMesh: THREE.Mesh;
+  statusTagMesh: THREE.Mesh;
+  statusTagMat: THREE.MeshBasicMaterial;
+  shelfEdgeMat: THREE.MeshBasicMaterial;
+  hitMesh: THREE.Mesh;
+}
+
+interface RackVisual {
+  rackId: Id;
+  centerX: number;
+  group: THREE.Group;
+  headerMat: THREE.MeshBasicMaterial;
+  headerTex: THREE.CanvasTexture | null;
+  lastHeaderKey: string;
+  accentMat: THREE.MeshBasicMaterial;
+}
+
+interface CameraTween {
+  fromPos: THREE.Vector3;
+  fromTarget: THREE.Vector3;
+  toPos: THREE.Vector3;
+  toTarget: THREE.Vector3;
+  elapsed: number;
+  duration: number;
+}
+
+export function createScene(container: HTMLElement): SceneController {
+  const wrapper = document.createElement("div");
+  wrapper.style.position = "relative";
+  wrapper.style.width = "100%";
+  wrapper.style.height = "100%";
+  wrapper.style.overflow = "hidden";
+  wrapper.style.background = "#090d14";
+  container.appendChild(wrapper);
+
+  const initialWidth = Math.max(1, container.clientWidth || 1280);
+  const initialHeight = Math.max(1, container.clientHeight || 720);
+
+  const renderer = new THREE.WebGLRenderer({
+    antialias: true,
+    powerPreference: "default",
+  });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(initialWidth, initialHeight, false);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.domElement.style.display = "block";
+  renderer.domElement.style.width = "100%";
+  renderer.domElement.style.height = "100%";
+  wrapper.appendChild(renderer.domElement);
+
+  const anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+
+  // Lightweight hover readout pill inside wrapper
+  const tooltipEl = document.createElement("div");
+  tooltipEl.style.position = "absolute";
+  tooltipEl.style.pointerEvents = "none";
+  tooltipEl.style.display = "none";
+  tooltipEl.style.padding = "6px 10px";
+  tooltipEl.style.borderRadius = "8px";
+  tooltipEl.style.background = "rgba(10, 15, 24, 0.92)";
+  tooltipEl.style.border = "1px solid rgba(148, 163, 184, 0.35)";
+  tooltipEl.style.color = "#f1f5f9";
+  tooltipEl.style.fontFamily =
+    "system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  tooltipEl.style.fontSize = "13px";
+  tooltipEl.style.fontWeight = "600";
+  tooltipEl.style.letterSpacing = "0.01em";
+  tooltipEl.style.whiteSpace = "nowrap";
+  tooltipEl.style.zIndex = "5";
+  tooltipEl.style.boxShadow = "0 6px 18px rgba(0, 0, 0, 0.45)";
+  wrapper.appendChild(tooltipEl);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color("#090d14");
+  scene.fog = new THREE.FogExp2("#090d14", 0.02);
+
+  const camera = new THREE.PerspectiveCamera(
+    CAMERA_FOV_DEG,
+    initialWidth / initialHeight,
+    0.1,
+    120,
+  );
+  camera.position.set(0, 4.2, 11.5);
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.minDistance = 1.6;
+  controls.maxDistance = 26;
+  controls.minPolarAngle = Math.PI * 0.08;
+  controls.maxPolarAngle = Math.PI * 0.485;
+  controls.target.set(0, 2.2, 0.4);
+  controls.update();
+
+  // Strictly one ambient light + one directional light
+  const ambientLight = new THREE.AmbientLight("#d7e4f8", 1.38);
+  scene.add(ambientLight);
+
+  const dirLight = new THREE.DirectionalLight("#f8fafc", 2.05);
+  dirLight.position.set(5.5, 11.5, 9.5);
+  dirLight.castShadow = true;
+  dirLight.shadow.mapSize.set(1024, 1024);
+  dirLight.shadow.camera.near = 1;
+  dirLight.shadow.camera.far = 32;
+  dirLight.shadow.camera.left = -9;
+  dirLight.shadow.camera.right = 9;
+  dirLight.shadow.camera.top = 8;
+  dirLight.shadow.camera.bottom = -4;
+  dirLight.shadow.bias = -0.0005;
+  scene.add(dirLight);
+
+  // Shared textures (generated once in code)
+  const floorTex = createFloorTexture(anisotropy);
+  const railTex = createRackRailTexture(anisotropy);
+  const front1UTex = createServerFrontTexture("1U", anisotropy);
+  const front2UTex = createServerFrontTexture("2U", anisotropy);
+  const cordonTagTex = createCordonTagTexture(anisotropy);
+  const hazardStripeTex = createHazardStripeTexture(anisotropy);
+  const faultBadgeTex = createFaultBadgeTexture(anisotropy);
+  const podTex = createPodTexture(anisotropy);
+
+  const writingOsTagTex = createStatusTagTexture(
+    "WRITING OS",
+    "#1a1406",
+    STATUS_COLORS.working,
+    "#fde68a",
+    anisotropy,
+  );
+  const postTagTex = createStatusTagTexture(
+    "POST",
+    "#1f1606",
+    STATUS_COLORS.working,
+    "#fef08a",
+    anisotropy,
+  );
+  const rebootTagTex = createStatusTagTexture(
+    "REBOOTING",
+    "#0f131b",
+    "#475569",
+    "#94a3b8",
+    anisotropy,
+  );
+  const notReadyTagTex = createStatusTagTexture(
+    "STARTING",
+    "#131b26",
+    "#60a5fa",
+    "#bfdbfe",
+    anisotropy,
+  );
+
+  // Shared geometries & materials
+  const floorGeo = new THREE.PlaneGeometry(52, 36);
+  const floorMat = new THREE.MeshStandardMaterial({
+    map: floorTex,
+    roughness: 0.82,
+    metalness: 0.14,
+  });
+  const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+  floorMesh.rotation.x = -Math.PI / 2;
+  floorMesh.receiveShadow = true;
+  scene.add(floorMesh);
+
+  // Subtle illuminated cold-aisle floor guide strip
+  const aisleStripGeo = new THREE.PlaneGeometry(10, 0.06);
+  const aisleStripMat = new THREE.MeshBasicMaterial({
+    color: "#1e3a5f",
+    transparent: true,
+    opacity: 0.75,
+  });
+  const aisleStrip = new THREE.Mesh(aisleStripGeo, aisleStripMat);
+  aisleStrip.rotation.x = -Math.PI / 2;
+  aisleStrip.position.set(0, 0.004, 1.48);
+  scene.add(aisleStrip);
+
+  const rackGroup = new THREE.Group();
+  scene.add(rackGroup);
+
+  // Pending holding area
+  const pendingGroup = new THREE.Group();
+  scene.add(pendingGroup);
+
+  const pendingPadGeo = new THREE.BoxGeometry(
+    PENDING_PAD_WIDTH,
+    0.06,
+    PENDING_PAD_DEPTH,
+  );
+  const pendingPadMat = new THREE.MeshStandardMaterial({
+    color: "#111827",
+    roughness: 0.65,
+    metalness: 0.2,
+  });
+  const pendingPadMesh = new THREE.Mesh(pendingPadGeo, pendingPadMat);
+  pendingPadMesh.position.y = 0.03;
+  pendingPadMesh.receiveShadow = true;
+  pendingGroup.add(pendingPadMesh);
+
+  const pendingRimGeo = new THREE.BoxGeometry(
+    PENDING_PAD_WIDTH + 0.06,
+    0.02,
+    PENDING_PAD_DEPTH + 0.06,
+  );
+  const pendingRimMat = new THREE.MeshBasicMaterial({ color: "#334155" });
+  const pendingRimMesh = new THREE.Mesh(pendingRimGeo, pendingRimMat);
+  pendingRimMesh.position.y = 0.012;
+  pendingGroup.add(pendingRimMesh);
+
+  const pendingSignTex = createPendingSignTexture(anisotropy);
+  drawPendingSign(pendingSignTex, 0);
+  let lastPendingCount = 0;
+
+  const pendingSignStandGeo = new THREE.BoxGeometry(0.08, 0.85, 0.08);
+  const pendingSignStandMat = new THREE.MeshStandardMaterial({
+    color: "#1f2937",
+    roughness: 0.5,
+    metalness: 0.4,
+  });
+  const pendingSignStand = new THREE.Mesh(
+    pendingSignStandGeo,
+    pendingSignStandMat,
+  );
+  pendingSignStand.position.set(0, 0.425, -PENDING_PAD_DEPTH * 0.42);
+  pendingGroup.add(pendingSignStand);
+
+  const pendingSignGeo = new THREE.PlaneGeometry(1.65, 0.62);
+  const pendingSignMat = new THREE.MeshBasicMaterial({
+    map: pendingSignTex.texture,
+    transparent: false,
+  });
+  const pendingSignMesh = new THREE.Mesh(pendingSignGeo, pendingSignMat);
+  pendingSignMesh.position.set(0, 0.88, -PENDING_PAD_DEPTH * 0.42 + 0.05);
+  pendingSignMesh.rotation.x = -0.14;
+  pendingGroup.add(pendingSignMesh);
+
+  // Instanced pods
+  const podGeo = new THREE.BoxGeometry(POD_SIZE, POD_SIZE, POD_SIZE);
+  const podMat = new THREE.MeshStandardMaterial({
+    color: "#ffffff",
+    map: podTex,
+    roughness: 0.36,
+    metalness: 0.12,
+  });
+  let podCapacity = INITIAL_POD_CAPACITY;
+  let podInstancedMesh = createPodInstancedMesh(podGeo, podMat, podCapacity);
+  scene.add(podInstancedMesh);
+
+  // Pooled flight arc lines
+  const flightArcLines: {
+    line: THREE.Line;
+    geo: THREE.BufferGeometry;
+    mat: THREE.LineBasicMaterial;
+    positions: Float32Array;
+  }[] = [];
+  for (let i = 0; i < FLIGHT_ARC_POOL_SIZE; i++) {
+    const positions = new Float32Array(FLIGHT_ARC_POINTS * 3);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    const mat = new THREE.LineBasicMaterial({
+      color: "#ffffff",
+      transparent: true,
+      opacity: 0.72,
+    });
+    const line = new THREE.Line(geo, mat);
+    line.visible = false;
+    line.frustumCulled = false;
+    scene.add(line);
+    flightArcLines.push({ line, geo, mat, positions });
+  }
+
+  // Dynamic state
+  const anim = new SceneAnimationState();
+  let currentSnapshot: ClusterSnapshot | null = null;
+  let currentLayout: DatacenterLayout | null = null;
+  let currentTopologyKey = "";
+  let targetPodPositions = new Map<Id, THREE.Vector3>();
+
+  const rackVisuals = new Map<Id, RackVisual>();
+  const serverVisuals = new Map<Id, ServerVisual>();
+  const disposableTopologyObjects: { dispose: () => void }[] = [];
+
+  let activePreset: CameraPreset = "room";
+  let hasFramedInitial = false;
+  let autoFollow = false;
+  let playbackSpeed = 1;
+  let followedNodeId: Id | null = null;
+  let userOverrodeFollow = false;
+  let cameraTween: CameraTween | null = null;
+  let lastViewportAspect = initialWidth / initialHeight;
+
+  let renderedPodsCache: RenderedPodInstance[] = [];
+
+  const handleControlsStart = () => {
+    cameraTween = null;
+    if (autoFollow) {
+      userOverrodeFollow = true;
+    }
+  };
+  controls.addEventListener("start", handleControlsStart);
+
+  // Hover raycasting
+  const raycaster = new THREE.Raycaster();
+  const pointerNdc = new THREE.Vector2();
+  let pointerInside = false;
+  let lastHoverText = "";
+
+  const onPointerMove = (e: PointerEvent) => {
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    pointerInside = true;
+    updateHoverTooltip(e.clientX - rect.left, e.clientY - rect.top);
+  };
+
+  const onPointerLeave = () => {
+    pointerInside = false;
+    hideTooltip();
+  };
+
+  renderer.domElement.addEventListener("pointermove", onPointerMove);
+  renderer.domElement.addEventListener("pointerleave", onPointerLeave);
+
+  function hideTooltip(): void {
+    if (lastHoverText !== "") {
+      lastHoverText = "";
+      tooltipEl.style.display = "none";
+    }
+  }
+
+  function updateHoverTooltip(localX: number, localY: number): void {
+    if (!pointerInside || !currentSnapshot) {
+      hideTooltip();
+      return;
+    }
+
+    raycaster.setFromCamera(pointerNdc, camera);
+
+    // Check pod instances first using ray-sphere distance for snappy hit testing
+    let hitPod: RenderedPodInstance | null = null;
+    let bestDist = Infinity;
+    const hitRadius = POD_SIZE * 0.95;
+    for (const pod of renderedPodsCache) {
+      const distSq = raycaster.ray.distanceSqToPoint(pod.position);
+      if (distSq <= hitRadius * hitRadius) {
+        const camDist = camera.position.distanceToSquared(pod.position);
+        if (camDist < bestDist) {
+          bestDist = camDist;
+          hitPod = pod;
+        }
+      }
+    }
+
+    if (hitPod) {
+      const podState = currentSnapshot.pods.find((p) => p.id === hitPod!.podId);
+      const wl = currentSnapshot.workloads.find(
+        (w) => w.id === hitPod!.workloadId,
+      );
+      const locLabel = podState?.nodeId ? `on ${podState.nodeId}` : "Pending";
+      const phaseLabel = podState?.phase ?? "running";
+      const text = `${wl?.name ?? hitPod.workloadId} (${hitPod.podId}) · ${phaseLabel} · ${locLabel}`;
+      showTooltip(text, hitPod.colorHex, localX, localY);
+      return;
+    }
+
+    // Check server front hit boxes
+    const serverHitMeshes: THREE.Object3D[] = [];
+    for (const sv of serverVisuals.values()) {
+      serverHitMeshes.push(sv.hitMesh);
+    }
+    const hits = raycaster.intersectObjects(serverHitMeshes, false);
+    if (hits.length > 0) {
+      const hitObj = hits[0]!.object;
+      const nodeId = hitObj.userData["nodeId"] as Id | undefined;
+      if (nodeId) {
+        const node = currentSnapshot.nodes.find((n) => n.id === nodeId);
+        if (node) {
+          const badgeColor = isNodeNewVersion(
+            node,
+            currentSnapshot.fromVersion,
+            currentSnapshot.toVersion,
+          )
+            ? STATUS_COLORS.newVersion
+            : STATUS_COLORS.oldVersion;
+          const text = `${node.name} · ${node.version} · ${node.lifecycle} · ${node.allocatedCpu}/${node.capacityCpu} CPU`;
+          showTooltip(text, badgeColor, localX, localY);
+          return;
+        }
+      }
+    }
+
+    hideTooltip();
+  }
+
+  function showTooltip(
+    text: string,
+    accentColor: string,
+    localX: number,
+    localY: number,
+  ): void {
+    if (lastHoverText !== text) {
+      lastHoverText = text;
+      tooltipEl.textContent = text;
+      tooltipEl.style.borderColor = accentColor;
+    }
+    tooltipEl.style.display = "block";
+    const maxW = wrapper.clientWidth || 800;
+    const maxH = wrapper.clientHeight || 600;
+    const x = clamp(localX + 14, 10, Math.max(10, maxW - 260));
+    const y = clamp(localY - 36, 10, Math.max(10, maxH - 40));
+    tooltipEl.style.left = `${x}px`;
+    tooltipEl.style.top = `${y}px`;
+  }
+
+  // Resize handling
+  function applyResize(): void {
+    const w = Math.max(1, container.clientWidth);
+    const h = Math.max(1, container.clientHeight);
+    lastViewportAspect = w / h;
+    camera.aspect = lastViewportAspect;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h, false);
+  }
+
+  const resizeObserver =
+    typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => applyResize())
+      : null;
+  if (resizeObserver) {
+    resizeObserver.observe(container);
+  }
+  const onWindowResize = () => applyResize();
+  window.addEventListener("resize", onWindowResize);
+
+  // Topology building
+  function clearTopology(): void {
+    for (const sv of serverVisuals.values()) {
+      sv.plateTexture.texture.dispose();
+    }
+    for (const rv of rackVisuals.values()) {
+      rv.headerTex?.dispose();
+    }
+    for (const d of disposableTopologyObjects) {
+      d.dispose();
+    }
+    disposableTopologyObjects.length = 0;
+    serverVisuals.clear();
+    rackVisuals.clear();
+    while (rackGroup.children.length > 0) {
+      rackGroup.remove(rackGroup.children[0]!);
+    }
+  }
+
+  function buildTopology(snapshot: ClusterSnapshot): void {
+    clearTopology();
+    currentLayout = computeDatacenterLayout(
+      snapshot.datacenter.racks,
+      snapshot.datacenter.servers,
+    );
+
+    // Position Pending area and aisle strip
+    pendingGroup.position.copy(currentLayout.pendingOrigin);
+    if (currentLayout.racks.length > 0) {
+      const firstX = currentLayout.racks[0]!.centerX - RACK_WIDTH * 0.5;
+      const lastX = currentLayout.pendingOrigin.x + PENDING_PAD_WIDTH * 0.5;
+      const span = Math.max(4, lastX - firstX);
+      aisleStrip.scale.x = span / 10;
+      aisleStrip.position.x = (firstX + lastX) * 0.5;
+    }
+
+    const nodeById = new Map(snapshot.nodes.map((n) => [n.id, n]));
+
+    // Build racks
+    for (const rp of currentLayout.racks) {
+      const rv = createRackVisual(rp, snapshot, railTex, anisotropy, disposableTopologyObjects);
+      rackGroup.add(rv.group);
+      rackVisuals.set(rp.rack.id, rv);
+    }
+
+    // Build servers
+    for (const sp of currentLayout.servers) {
+      const node = nodeById.get(sp.server.id);
+      const sv = createServerVisual(
+        sp,
+        node,
+        snapshot,
+        {
+          front1UTex,
+          front2UTex,
+          cordonTagTex,
+          hazardStripeTex,
+          faultBadgeTex,
+          writingOsTagTex,
+          postTagTex,
+          rebootTagTex,
+          notReadyTagTex,
+          anisotropy,
+        },
+        disposableTopologyObjects,
+      );
+      rackGroup.add(sv.group);
+      serverVisuals.set(sp.server.id, sv);
+    }
+  }
+
+  function startCameraTween(framing: CameraFraming, duration: number): void {
+    cameraTween = {
+      fromPos: camera.position.clone(),
+      fromTarget: controls.target.clone(),
+      toPos: framing.position.clone(),
+      toTarget: framing.target.clone(),
+      elapsed: 0,
+      duration: Math.max(0.05, duration),
+    };
+  }
+
+  function applyServerStates(snapshot: ClusterSnapshot): void {
+    const nodeById = new Map(snapshot.nodes.map((n) => [n.id, n]));
+    const postBlinkOn = anim.getPostBlinkOn();
+
+    for (const [nodeId, sv] of serverVisuals) {
+      const node = nodeById.get(nodeId);
+      if (!node) continue;
+
+      const isNew = isNodeNewVersion(
+        node,
+        snapshot.fromVersion,
+        snapshot.toVersion,
+      );
+      const plateKey = `${node.name}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}`;
+      if (sv.lastPlateKey !== plateKey) {
+        sv.lastPlateKey = plateKey;
+        drawNodePlate(sv.plateTexture, node.name, node.version, isNew, node.lifecycle);
+      }
+
+      const vFlash = anim.getVersionFlashStrength(nodeId);
+      const rFlash = anim.getReadyFlashStrength(nodeId);
+      const drainPulse = anim.getDrainBlockStrength(nodeId);
+
+      // Subtle nameplate pop when version changes
+      const plateScale = 1 + vFlash * 0.14;
+      sv.plateMesh.scale.set(plateScale, plateScale, 1);
+
+      const isOff = node.power === "off" || node.lifecycle === "rebooting";
+      const isPost = node.power === "post" || node.lifecycle === "post";
+      const isFailed =
+        node.power === "faulted" || node.lifecycle === "failed";
+      const isUpdating = node.lifecycle === "updating";
+      const cordoned = isNodeCordoned(node);
+
+      // Chassis tint (slightly dimmed on reboot, red tint on fault)
+      if (isFailed) {
+        sv.chassisMat.color.set("#36171c");
+      } else if (isOff) {
+        sv.chassisMat.color.set("#11151d");
+      } else {
+        sv.chassisMat.color.set("#1c2432");
+      }
+
+      // Drive activity micro-LED bar
+      if (isOff) {
+        sv.driveLedMat.color.set("#12161f");
+      } else if (isFailed) {
+        sv.driveLedMat.color.set(STATUS_COLORS.failed);
+      } else if (isPost) {
+        sv.driveLedMat.color.set(
+          postBlinkOn ? STATUS_COLORS.working : "#1f180b",
+        );
+      } else {
+        sv.driveLedMat.color.set("#22c55e");
+      }
+
+      // Health LED
+      if (isOff) {
+        sv.healthLedMat.color.set("#191e28");
+      } else if (isPost) {
+        sv.healthLedMat.color.set(
+          postBlinkOn ? STATUS_COLORS.working : "#271d09",
+        );
+      } else if (isFailed) {
+        const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 8.5);
+        sv.healthLedMat.color
+          .set(STATUS_COLORS.failed)
+          .lerp(new THREE.Color("#451015"), 1 - pulse);
+      } else if (node.healthLed === "green") {
+        sv.healthLedMat.color.set(STATUS_COLORS.newVersion);
+      } else if (node.healthLed === "amber") {
+        sv.healthLedMat.color.set(STATUS_COLORS.working);
+      } else if (node.healthLed === "red") {
+        sv.healthLedMat.color.set(STATUS_COLORS.failed);
+      } else {
+        sv.healthLedMat.color.set(STATUS_COLORS.off);
+      }
+
+      // Blue Identify (UID) LED: bright when actively updating/cordoned/faulted, dim standby when idle
+      const activelyEngaged =
+        cordoned || isFailed || isUpdating || isPost || node.lifecycle === "not-ready";
+      if (isOff) {
+        sv.identifyLedMat.color.set("#141923");
+      } else if (activelyEngaged) {
+        sv.identifyLedMat.color.set("#38bdf8");
+      } else {
+        sv.identifyLedMat.color.set("#1e4e8c");
+      }
+
+      // OS Write progress bar
+      sv.progressGroup.visible = isUpdating;
+      sv.writingTagMesh.visible = isUpdating;
+      if (isUpdating) {
+        const progress = clamp(anim.getNodeProgress(nodeId, node.progress), 0.02, 1);
+        sv.progressFillMesh.scale.x = progress;
+        sv.progressFillMesh.position.x = -0.21 + 0.21 * progress;
+      }
+
+      // Cordon hazard outline & SchedulingDisabled tag
+      sv.cordonTagMesh.visible = cordoned;
+      sv.faultBadgeMesh.visible = isFailed;
+      if (isFailed) {
+        const faultScale = 1 + 0.07 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 7));
+        sv.faultBadgeMesh.scale.set(faultScale, faultScale, 1);
+      }
+
+      // Perimeter outline (Failed red > Cordon amber > Version/Ready green flash)
+      if (isFailed) {
+        sv.outlineGroup.visible = true;
+        const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 8);
+        const col = new THREE.Color(STATUS_COLORS.failed).lerp(
+          new THREE.Color("#7f1d1d"),
+          1 - pulse,
+        );
+        for (const m of sv.outlineMats) {
+          m.map = null;
+          m.color.copy(col);
+          m.needsUpdate = true;
+        }
+      } else if (cordoned) {
+        sv.outlineGroup.visible = true;
+        const col =
+          drainPulse > 0
+            ? new THREE.Color(STATUS_COLORS.cordoned).lerp(
+                new THREE.Color("#ffffff"),
+                drainPulse * 0.35,
+              )
+            : new THREE.Color("#ffffff");
+        for (const m of sv.outlineMats) {
+          if (m.map !== hazardStripeTex) {
+            m.map = hazardStripeTex;
+            m.needsUpdate = true;
+          }
+          m.color.copy(col);
+        }
+      } else if (vFlash > 0 || rFlash > 0) {
+        sv.outlineGroup.visible = true;
+        for (const m of sv.outlineMats) {
+          m.map = null;
+          m.color.set(STATUS_COLORS.newVersion);
+          m.needsUpdate = true;
+        }
+      } else {
+        sv.outlineGroup.visible = false;
+      }
+
+      // Status micro-tag (POST blinking, REBOOTING, STARTING)
+      if (isPost) {
+        sv.statusTagMesh.visible = postBlinkOn;
+        if (sv.statusTagMat.map !== postTagTex) {
+          sv.statusTagMat.map = postTagTex;
+          sv.statusTagMat.needsUpdate = true;
+        }
+      } else if (node.lifecycle === "rebooting") {
+        sv.statusTagMesh.visible = true;
+        if (sv.statusTagMat.map !== rebootTagTex) {
+          sv.statusTagMat.map = rebootTagTex;
+          sv.statusTagMat.needsUpdate = true;
+        }
+      } else if (node.lifecycle === "not-ready") {
+        sv.statusTagMesh.visible = true;
+        if (sv.statusTagMat.map !== notReadyTagTex) {
+          sv.statusTagMat.map = notReadyTagTex;
+          sv.statusTagMat.needsUpdate = true;
+        }
+      } else {
+        sv.statusTagMesh.visible = false;
+      }
+
+      // Pod shelf accent edge
+      const rackWave = anim.getFinishedWaveIntensity(sv.placement.centerX);
+      if (isFailed) {
+        sv.shelfEdgeMat.color.set(STATUS_COLORS.failed);
+      } else if (rackWave > 0.05) {
+        sv.shelfEdgeMat.color
+          .set("#334155")
+          .lerp(new THREE.Color(STATUS_COLORS.newVersion), rackWave);
+      } else if (cordoned) {
+        sv.shelfEdgeMat.color.set(STATUS_COLORS.cordoned);
+      } else if (isNew) {
+        sv.shelfEdgeMat.color.set("#287a58");
+      } else {
+        sv.shelfEdgeMat.color.set("#2c3a4f");
+      }
+    }
+
+    // Rack finish wave glow
+    for (const rv of rackVisuals.values()) {
+      const wave = anim.getFinishedWaveIntensity(rv.centerX);
+      if (wave > 0.01) {
+        rv.accentMat.color
+          .set("#1e293b")
+          .lerp(new THREE.Color(STATUS_COLORS.newVersion), wave);
+      } else {
+        rv.accentMat.color.set("#1e293b");
+      }
+    }
+  }
+
+  function updatePendingVisuals(snapshot: ClusterSnapshot): void {
+    const pendingCount = snapshot.pods.reduce(
+      (acc, p) => (p.nodeId === null || p.phase === "pending" ? acc + 1 : acc),
+      0,
+    );
+    if (pendingCount !== lastPendingCount) {
+      lastPendingCount = pendingCount;
+      drawPendingSign(pendingSignTex, pendingCount);
+    }
+    pendingRimMat.color.set(
+      pendingCount > 0 ? STATUS_COLORS.cordoned : "#334155",
+    );
+  }
+
+  function ensurePodCapacity(needed: number): void {
+    if (needed <= podCapacity) return;
+    const nextCapacity = Math.max(needed * 2, podCapacity * 2);
+    scene.remove(podInstancedMesh);
+    podInstancedMesh.dispose();
+    podCapacity = nextCapacity;
+    podInstancedMesh = createPodInstancedMesh(podGeo, podMat, podCapacity);
+    scene.add(podInstancedMesh);
+  }
+
+  const dummyObj = new THREE.Object3D();
+  const tempColor = new THREE.Color();
+  const tempArcVec = new THREE.Vector3();
+
+  function renderPodsAndArcs(
+    pods: readonly RenderedPodInstance[],
+    flightArcs: readonly ActiveFlightArc[],
+  ): void {
+    ensurePodCapacity(pods.length);
+
+    for (let i = 0; i < pods.length; i++) {
+      const pod = pods[i]!;
+      dummyObj.position.copy(pod.position);
+      dummyObj.scale.setScalar(pod.scale);
+      if (pod.inFlight) {
+        dummyObj.rotation.set(0.25, anim.getRealTime() * 2.2, 0.15);
+      } else {
+        dummyObj.rotation.set(0, 0, 0);
+      }
+      dummyObj.updateMatrix();
+      podInstancedMesh.setMatrixAt(i, dummyObj.matrix);
+
+      tempColor.set(pod.colorHex);
+      if (pod.highlighted) {
+        tempColor.lerp(new THREE.Color("#ffffff"), 0.25);
+      }
+      podInstancedMesh.setColorAt(i, tempColor);
+    }
+    podInstancedMesh.count = pods.length;
+    podInstancedMesh.instanceMatrix.needsUpdate = true;
+    if (podInstancedMesh.instanceColor) {
+      podInstancedMesh.instanceColor.needsUpdate = true;
+    }
+
+    // Update flight arc trail pool
+    const activeCount = Math.min(flightArcLines.length, flightArcs.length);
+    for (let i = 0; i < flightArcLines.length; i++) {
+      const slot = flightArcLines[i]!;
+      if (i >= activeCount) {
+        slot.line.visible = false;
+        continue;
+      }
+      const arc = flightArcs[i]!;
+      slot.line.visible = true;
+      slot.mat.color.set(arc.colorHex);
+      slot.mat.opacity = arc.fadeOut ? (1 - arc.progress) * 0.6 : 0.72;
+
+      for (let p = 0; p < FLIGHT_ARC_POINTS; p++) {
+        const s = (p / (FLIGHT_ARC_POINTS - 1)) * Math.max(0.05, arc.progress);
+        evaluateFlightArc(arc.from, arc.to, s, tempArcVec);
+        slot.positions[p * 3] = tempArcVec.x;
+        slot.positions[p * 3 + 1] = tempArcVec.y;
+        slot.positions[p * 3 + 2] = tempArcVec.z;
+      }
+      const attr = slot.geo.getAttribute("position") as THREE.BufferAttribute;
+      attr.needsUpdate = true;
+    }
+  }
+
+  function checkAutoFollow(): void {
+    if (!autoFollow || !currentSnapshot || !currentLayout) return;
+
+    const candidate = pickAutoFollowNodeId(
+      currentSnapshot.nodes,
+      anim.getRecentActiveNodes(),
+      followedNodeId,
+    );
+
+    if (candidate !== followedNodeId) {
+      followedNodeId = candidate;
+      userOverrodeFollow = false;
+      if (candidate) {
+        const framing = computeNodeFollowFraming(
+          candidate,
+          currentLayout,
+          lastViewportAspect,
+        );
+        if (framing) {
+          const durations = computeVisualDurations(playbackSpeed);
+          startCameraTween(framing, durations.cameraFollowSeconds);
+        }
+      } else if (currentSnapshot.finished) {
+        const framing = computePresetCameraFraming(
+          activePreset,
+          currentLayout,
+          currentSnapshot.nodes,
+          lastViewportAspect,
+        );
+        startCameraTween(framing, 0.85);
+      }
+    }
+  }
+
+  // Render loop
+  let disposed = false;
+  let rafId = 0;
+  let lastFrameMs = performance.now();
+
+  const tick = (nowMs: number) => {
+    if (disposed) return;
+    rafId = requestAnimationFrame(tick);
+
+    const dt = clamp((nowMs - lastFrameMs) / 1000, 0, 0.1);
+    lastFrameMs = nowMs;
+
+    if (cameraTween) {
+      cameraTween.elapsed += dt;
+      const t = easeInOutCubic(cameraTween.elapsed / cameraTween.duration);
+      camera.position.lerpVectors(cameraTween.fromPos, cameraTween.toPos, t);
+      controls.target.lerpVectors(
+        cameraTween.fromTarget,
+        cameraTween.toTarget,
+        t,
+      );
+      if (cameraTween.elapsed >= cameraTween.duration) {
+        cameraTween = null;
+      }
+    }
+
+    controls.update();
+
+    const { pods, flightArcs } = anim.step(
+      dt,
+      currentSnapshot,
+      targetPodPositions,
+    );
+    renderedPodsCache = pods;
+
+    if (currentSnapshot) {
+      applyServerStates(currentSnapshot);
+    }
+    renderPodsAndArcs(pods, flightArcs);
+
+    renderer.render(scene, camera);
+  };
+  rafId = requestAnimationFrame(tick);
+
+  // Public SceneController API
+  return {
+    update(snapshot: ClusterSnapshot): void {
+      if (disposed) return;
+      currentSnapshot = snapshot;
+
+      const topoKey = computeTopologyKey(snapshot);
+      if (topoKey !== currentTopologyKey) {
+        currentTopologyKey = topoKey;
+        buildTopology(snapshot);
+      }
+
+      if (currentLayout) {
+        targetPodPositions = computeAllPodTargets(snapshot, currentLayout);
+        anim.syncSnapshot(snapshot, currentLayout, targetPodPositions);
+
+        if (!hasFramedInitial) {
+          hasFramedInitial = true;
+          const framing = computePresetCameraFraming(
+            activePreset,
+            currentLayout,
+            snapshot.nodes,
+            lastViewportAspect,
+          );
+          camera.position.copy(framing.position);
+          controls.target.copy(framing.target);
+          controls.update();
+        }
+      }
+
+      updatePendingVisuals(snapshot);
+      applyServerStates(snapshot);
+      checkAutoFollow();
+    },
+
+    handleEvents(events): void {
+      if (disposed) return;
+      anim.handleEvents(events, currentSnapshot, currentLayout);
+      checkAutoFollow();
+    },
+
+    setCameraPreset(preset: CameraPreset): void {
+      if (disposed) return;
+      activePreset = preset;
+      userOverrodeFollow = true;
+      if (!currentLayout || !currentSnapshot) return;
+      const framing = computePresetCameraFraming(
+        preset,
+        currentLayout,
+        currentSnapshot.nodes,
+        lastViewportAspect,
+      );
+      const durations = computeVisualDurations(playbackSpeed);
+      startCameraTween(framing, durations.cameraPresetSeconds);
+    },
+
+    setAutoFollow(on: boolean): void {
+      if (disposed) return;
+      autoFollow = on;
+      userOverrodeFollow = false;
+      if (on && currentSnapshot && currentLayout) {
+        const candidate = pickAutoFollowNodeId(
+          currentSnapshot.nodes,
+          anim.getRecentActiveNodes(),
+          null,
+        );
+        followedNodeId = candidate;
+        if (candidate) {
+          const framing = computeNodeFollowFraming(
+            candidate,
+            currentLayout,
+            lastViewportAspect,
+          );
+          if (framing) {
+            const durations = computeVisualDurations(playbackSpeed);
+            startCameraTween(framing, durations.cameraFollowSeconds);
+          }
+        }
+      } else if (!on) {
+        followedNodeId = null;
+      }
+    },
+
+    setPlaybackSpeed(speed: number): void {
+      if (disposed) return;
+      playbackSpeed = Number.isFinite(speed) ? Math.max(1, speed) : 1;
+      anim.setPlaybackSpeed(playbackSpeed);
+    },
+
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", onWindowResize);
+      controls.removeEventListener("start", handleControlsStart);
+      renderer.domElement.removeEventListener("pointermove", onPointerMove);
+      renderer.domElement.removeEventListener("pointerleave", onPointerLeave);
+      controls.dispose();
+
+      clearTopology();
+
+      floorGeo.dispose();
+      floorMat.dispose();
+      floorTex.dispose();
+      aisleStripGeo.dispose();
+      aisleStripMat.dispose();
+      railTex.dispose();
+      front1UTex.dispose();
+      front2UTex.dispose();
+      cordonTagTex.dispose();
+      hazardStripeTex.dispose();
+      faultBadgeTex.dispose();
+      podTex.dispose();
+      writingOsTagTex.dispose();
+      postTagTex.dispose();
+      rebootTagTex.dispose();
+      notReadyTagTex.dispose();
+
+      pendingPadGeo.dispose();
+      pendingPadMat.dispose();
+      pendingRimGeo.dispose();
+      pendingRimMat.dispose();
+      pendingSignStandGeo.dispose();
+      pendingSignStandMat.dispose();
+      pendingSignGeo.dispose();
+      pendingSignMat.dispose();
+      pendingSignTex.texture.dispose();
+
+      podGeo.dispose();
+      podMat.dispose();
+      podInstancedMesh.dispose();
+
+      for (const slot of flightArcLines) {
+        slot.geo.dispose();
+        slot.mat.dispose();
+      }
+
+      renderer.dispose();
+      wrapper.remove();
+    },
+  };
+}
+
+function createPodInstancedMesh(
+  geo: THREE.BufferGeometry,
+  mat: THREE.Material,
+  capacity: number,
+): THREE.InstancedMesh {
+  const mesh = new THREE.InstancedMesh(geo, mat, capacity);
+  mesh.count = 0;
+  mesh.frustumCulled = false;
+  // Initialize identity colors so instanceColor attribute is allocated immediately
+  const white = new THREE.Color("#ffffff");
+  for (let i = 0; i < capacity; i++) {
+    mesh.setColorAt(i, white);
+  }
+  if (mesh.instanceColor) {
+    mesh.instanceColor.needsUpdate = true;
+  }
+  return mesh;
+}
+
+function computeTopologyKey(snapshot: ClusterSnapshot): string {
+  const racksPart = snapshot.datacenter.racks
+    .map((r) => `${r.id}:${r.label}:${r.floorIndex}:${r.heightU}`)
+    .join(";");
+  const serversPart = snapshot.datacenter.servers
+    .map((s) => `${s.id}:${s.rackId}:${s.slotU}:${s.formFactor}`)
+    .join(";");
+  const rolesPart = snapshot.nodes.map((n) => `${n.id}:${n.role}`).join(";");
+  return `${racksPart}|${serversPart}|${rolesPart}`;
+}
+
+function createRackVisual(
+  rp: RackPlacement,
+  snapshot: ClusterSnapshot,
+  railTex: THREE.CanvasTexture,
+  anisotropy: number,
+  disposables: { dispose: () => void }[],
+): RackVisual {
+  const group = new THREE.Group();
+  group.position.set(rp.centerX, 0, 0);
+
+  const innerHeight = Math.max(4, rp.rack.heightU || 42) * U_HEIGHT;
+  const frameMat = new THREE.MeshStandardMaterial({
+    color: "#1b2434",
+    roughness: 0.58,
+    metalness: 0.42,
+  });
+  const backMat = new THREE.MeshStandardMaterial({
+    color: "#090d14",
+    roughness: 0.85,
+    metalness: 0.15,
+  });
+  const railMat = new THREE.MeshStandardMaterial({
+    map: railTex,
+    roughness: 0.55,
+    metalness: 0.45,
+  });
+  disposables.push(frameMat, backMat, railMat);
+
+  // Plinth base
+  const plinthGeo = new THREE.BoxGeometry(RACK_WIDTH, PLINTH_HEIGHT, RACK_DEPTH);
+  const plinth = new THREE.Mesh(plinthGeo, frameMat);
+  plinth.position.y = PLINTH_HEIGHT * 0.5;
+  plinth.castShadow = true;
+  plinth.receiveShadow = true;
+  group.add(plinth);
+  disposables.push(plinthGeo);
+
+  // Top header crown
+  const headerGeo = new THREE.BoxGeometry(RACK_WIDTH, HEADER_HEIGHT, RACK_DEPTH);
+  const header = new THREE.Mesh(headerGeo, frameMat);
+  header.position.y = PLINTH_HEIGHT + innerHeight + HEADER_HEIGHT * 0.5;
+  header.castShadow = true;
+  group.add(header);
+  disposables.push(headerGeo);
+
+  // Left & Right side pillars
+  const pillarW = (RACK_WIDTH - RACK_INNER_WIDTH) * 0.5;
+  const pillarGeo = new THREE.BoxGeometry(pillarW, innerHeight, RACK_DEPTH);
+  const leftPillar = new THREE.Mesh(pillarGeo, frameMat);
+  leftPillar.position.set(
+    -RACK_WIDTH * 0.5 + pillarW * 0.5,
+    PLINTH_HEIGHT + innerHeight * 0.5,
+    0,
+  );
+  leftPillar.castShadow = true;
+  const rightPillar = new THREE.Mesh(pillarGeo, frameMat);
+  rightPillar.position.set(
+    RACK_WIDTH * 0.5 - pillarW * 0.5,
+    PLINTH_HEIGHT + innerHeight * 0.5,
+    0,
+  );
+  rightPillar.castShadow = true;
+  group.add(leftPillar, rightPillar);
+  disposables.push(pillarGeo);
+
+  // Front vertical U-notch rails
+  const railGeo = new THREE.PlaneGeometry(pillarW * 0.82, innerHeight);
+  const leftRail = new THREE.Mesh(railGeo, railMat);
+  leftRail.position.set(
+    -RACK_WIDTH * 0.5 + pillarW * 0.5,
+    PLINTH_HEIGHT + innerHeight * 0.5,
+    RACK_DEPTH * 0.5 + 0.004,
+  );
+  const rightRail = new THREE.Mesh(railGeo, railMat);
+  rightRail.position.set(
+    RACK_WIDTH * 0.5 - pillarW * 0.5,
+    PLINTH_HEIGHT + innerHeight * 0.5,
+    RACK_DEPTH * 0.5 + 0.004,
+  );
+  rightRail.scale.x = -1;
+  group.add(leftRail, rightRail);
+  disposables.push(railGeo);
+
+  // Dark recessed interior back panel
+  const backGeo = new THREE.BoxGeometry(
+    RACK_INNER_WIDTH,
+    innerHeight,
+    0.06,
+  );
+  const back = new THREE.Mesh(backGeo, backMat);
+  back.position.set(0, PLINTH_HEIGHT + innerHeight * 0.5, -RACK_DEPTH * 0.44);
+  group.add(back);
+  disposables.push(backGeo);
+
+  // Subtle vertical interior accent strip
+  const accentMat = new THREE.MeshBasicMaterial({ color: "#1e293b" });
+  const accentGeo = new THREE.BoxGeometry(0.02, innerHeight * 0.96, 0.02);
+  const accentLeft = new THREE.Mesh(accentGeo, accentMat);
+  accentLeft.position.set(
+    -RACK_INNER_WIDTH * 0.49,
+    PLINTH_HEIGHT + innerHeight * 0.5,
+    RACK_DEPTH * 0.46,
+  );
+  const accentRight = new THREE.Mesh(accentGeo, accentMat);
+  accentRight.position.set(
+    RACK_INNER_WIDTH * 0.49,
+    PLINTH_HEIGHT + innerHeight * 0.5,
+    RACK_DEPTH * 0.46,
+  );
+  group.add(accentLeft, accentRight);
+  disposables.push(accentGeo, accentMat);
+
+  // Determine rack role accent from nodes hosted in this rack
+  const serverIdsInRack = new Set(
+    snapshot.datacenter.servers
+      .filter((s) => s.rackId === rp.rack.id)
+      .map((s) => s.id),
+  );
+  const hasCp = snapshot.nodes.some(
+    (n) => serverIdsInRack.has(n.id) && n.role === "control-plane",
+  );
+  const accentHex = hasCp ? "#38bdf8" : STATUS_COLORS.oldVersion;
+
+  const headerTex = createRackHeaderTexture(
+    rp.rack.label,
+    accentHex,
+    anisotropy,
+  );
+  const headerPlateMat = new THREE.MeshBasicMaterial({ map: headerTex });
+  const headerPlateGeo = new THREE.PlaneGeometry(RACK_WIDTH * 0.88, 0.28);
+  const headerPlate = new THREE.Mesh(headerPlateGeo, headerPlateMat);
+  headerPlate.position.set(
+    0,
+    PLINTH_HEIGHT + innerHeight + HEADER_HEIGHT * 0.5,
+    RACK_DEPTH * 0.5 + 0.008,
+  );
+  group.add(headerPlate);
+  disposables.push(headerPlateGeo, headerPlateMat);
+
+  return {
+    rackId: rp.rack.id,
+    centerX: rp.centerX,
+    group,
+    headerMat: headerPlateMat,
+    headerTex,
+    lastHeaderKey: `${rp.rack.label}|${accentHex}`,
+    accentMat,
+  };
+}
+
+function createServerVisual(
+  sp: ServerPlacement,
+  node: NodeState | undefined,
+  snapshot: ClusterSnapshot,
+  shared: {
+    front1UTex: THREE.CanvasTexture;
+    front2UTex: THREE.CanvasTexture;
+    cordonTagTex: THREE.CanvasTexture;
+    hazardStripeTex: THREE.CanvasTexture;
+    faultBadgeTex: THREE.CanvasTexture;
+    writingOsTagTex: THREE.CanvasTexture;
+    postTagTex: THREE.CanvasTexture;
+    rebootTagTex: THREE.CanvasTexture;
+    notReadyTagTex: THREE.CanvasTexture;
+    anisotropy: number;
+  },
+  disposables: { dispose: () => void }[],
+): ServerVisual {
+  const group = new THREE.Group();
+  group.position.set(sp.centerX, sp.centerY, 0);
+
+  // Chassis box
+  const chassisGeo = new THREE.BoxGeometry(
+    RACK_INNER_WIDTH,
+    sp.chassisHeight,
+    SERVER_DEPTH,
+  );
+  const chassisMat = new THREE.MeshStandardMaterial({
+    color: "#1c2432",
+    roughness: 0.48,
+    metalness: 0.35,
+  });
+  const chassis = new THREE.Mesh(chassisGeo, chassisMat);
+  chassis.position.z = sp.frontZ - SERVER_DEPTH * 0.5;
+  chassis.castShadow = true;
+  chassis.receiveShadow = true;
+  group.add(chassis);
+  disposables.push(chassisGeo, chassisMat);
+
+  // Server front face (drive bays + bezel + recessed plate/LED slots)
+  const frontTex =
+    sp.server.formFactor === "2U" ? shared.front2UTex : shared.front1UTex;
+  const frontGeo = new THREE.PlaneGeometry(RACK_INNER_WIDTH, sp.chassisHeight);
+  const frontMat = new THREE.MeshStandardMaterial({
+    map: frontTex,
+    roughness: 0.45,
+    metalness: 0.25,
+  });
+  const frontFace = new THREE.Mesh(frontGeo, frontMat);
+  frontFace.position.z = sp.frontZ + 0.002;
+  group.add(frontFace);
+  disposables.push(frontGeo, frontMat);
+
+  // Drive bay micro-activity bar
+  const driveLedGeo = new THREE.PlaneGeometry(0.84, 0.012);
+  const driveLedMat = new THREE.MeshBasicMaterial({ color: "#22c55e" });
+  const driveLed = new THREE.Mesh(driveLedGeo, driveLedMat);
+  driveLed.position.set(-0.62, -sp.chassisHeight * 0.36, sp.frontZ + 0.008);
+  group.add(driveLed);
+  disposables.push(driveLedGeo, driveLedMat);
+
+  // Nameplate + Version Badge dynamic canvas plate
+  const plateTexture = createNodePlateTexture(shared.anisotropy);
+  const initName = node?.name ?? sp.server.id;
+  const initVersion = node?.version ?? snapshot.fromVersion;
+  const initIsNew = node
+    ? isNodeNewVersion(node, snapshot.fromVersion, snapshot.toVersion)
+    : false;
+  const initLifecycle = node?.lifecycle ?? "ready";
+  drawNodePlate(plateTexture, initName, initVersion, initIsNew, initLifecycle);
+
+  const plateHeight = Math.max(sp.chassisHeight * 0.9, 0.106);
+  const plateGeo = new THREE.PlaneGeometry(0.72, plateHeight);
+  const plateMat = new THREE.MeshBasicMaterial({
+    map: plateTexture.texture,
+    transparent: true,
+  });
+  const plateMesh = new THREE.Mesh(plateGeo, plateMat);
+  plateMesh.position.set(0.56, 0, sp.frontZ + 0.014);
+  group.add(plateMesh);
+  disposables.push(plateGeo, plateMat);
+
+  // Health LED (top right ear)
+  const ledH = Math.max(sp.chassisHeight * 0.34, 0.036);
+  const healthLedGeo = new THREE.BoxGeometry(0.052, ledH, 0.024);
+  const healthLedMat = new THREE.MeshBasicMaterial({
+    color: STATUS_COLORS.newVersion,
+  });
+  const healthLed = new THREE.Mesh(healthLedGeo, healthLedMat);
+  healthLed.position.set(1.015, sp.chassisHeight * 0.2, sp.frontZ + 0.015);
+  group.add(healthLed);
+  disposables.push(healthLedGeo, healthLedMat);
+
+  // Blue Identify (UID) LED (bottom right ear)
+  const idLedGeo = new THREE.BoxGeometry(0.052, ledH * 0.9, 0.024);
+  const identifyLedMat = new THREE.MeshBasicMaterial({ color: "#1e4e8c" });
+  const idLed = new THREE.Mesh(idLedGeo, identifyLedMat);
+  idLed.position.set(1.015, -sp.chassisHeight * 0.22, sp.frontZ + 0.015);
+  group.add(idLed);
+  disposables.push(idLedGeo, identifyLedMat);
+
+  // OS Write Progress bar on bezel
+  const progressGroup = new THREE.Group();
+  progressGroup.position.set(-0.04, -sp.chassisHeight * 0.22, sp.frontZ + 0.02);
+  progressGroup.visible = false;
+  group.add(progressGroup);
+
+  const trackGeo = new THREE.PlaneGeometry(0.44, 0.042);
+  const trackMat = new THREE.MeshBasicMaterial({ color: "#090e17" });
+  const trackMesh = new THREE.Mesh(trackGeo, trackMat);
+  progressGroup.add(trackMesh);
+
+  const fillGeo = new THREE.PlaneGeometry(0.42, 0.030);
+  const progressFillMat = new THREE.MeshBasicMaterial({
+    color: STATUS_COLORS.working,
+  });
+  const progressFillMesh = new THREE.Mesh(fillGeo, progressFillMat);
+  progressFillMesh.position.z = 0.004;
+  progressGroup.add(progressFillMesh);
+  disposables.push(trackGeo, trackMat, fillGeo, progressFillMat);
+
+  // "WRITING OS" tag
+  const writingTagGeo = new THREE.PlaneGeometry(0.42, 0.095);
+  const writingTagMat = new THREE.MeshBasicMaterial({
+    map: shared.writingOsTagTex,
+    transparent: true,
+  });
+  const writingTagMesh = new THREE.Mesh(writingTagGeo, writingTagMat);
+  writingTagMesh.position.set(
+    -0.04,
+    sp.chassisHeight * 0.24 + 0.02,
+    sp.frontZ + 0.045,
+  );
+  writingTagMesh.visible = false;
+  group.add(writingTagMesh);
+  disposables.push(writingTagGeo, writingTagMat);
+
+  // Perimeter Hazard / Status Outline (4 bars around front bezel)
+  const outlineGroup = new THREE.Group();
+  outlineGroup.position.z = sp.frontZ + 0.024;
+  outlineGroup.visible = false;
+  group.add(outlineGroup);
+
+  const outW = RACK_INNER_WIDTH + 0.055;
+  const outH = sp.chassisHeight + 0.048;
+  const barT = 0.026;
+  const hBarGeo = new THREE.PlaneGeometry(outW, barT);
+  const vBarGeo = new THREE.PlaneGeometry(barT, outH);
+  const outlineMats: THREE.MeshBasicMaterial[] = [];
+
+  for (const [x, y, geo] of [
+    [0, outH * 0.5, hBarGeo],
+    [0, -outH * 0.5, hBarGeo],
+    [-outW * 0.5, 0, vBarGeo],
+    [outW * 0.5, 0, vBarGeo],
+  ] as const) {
+    const mat = new THREE.MeshBasicMaterial({
+      map: shared.hazardStripeTex,
+      color: "#ffffff",
+    });
+    const bar = new THREE.Mesh(geo, mat);
+    bar.position.set(x, y, 0);
+    outlineGroup.add(bar);
+    outlineMats.push(mat);
+    disposables.push(mat);
+  }
+  disposables.push(hBarGeo, vBarGeo);
+
+  // "SchedulingDisabled" tag (floating above left drive-bay zone)
+  const cordonTagGeo = new THREE.PlaneGeometry(0.76, 0.125);
+  const cordonTagMat = new THREE.MeshBasicMaterial({
+    map: shared.cordonTagTex,
+    transparent: true,
+  });
+  const cordonTagMesh = new THREE.Mesh(cordonTagGeo, cordonTagMat);
+  cordonTagMesh.position.set(
+    -0.68,
+    sp.chassisHeight * 0.5 + 0.064,
+    sp.frontZ + 0.055,
+  );
+  cordonTagMesh.visible = false;
+  group.add(cordonTagMesh);
+  disposables.push(cordonTagGeo, cordonTagMat);
+
+  // "FAULT" badge (left/center bezel, safely clear of nameplate on right)
+  const faultGeo = new THREE.PlaneGeometry(0.54, 0.17);
+  const faultMat = new THREE.MeshBasicMaterial({
+    map: shared.faultBadgeTex,
+    transparent: true,
+  });
+  const faultBadgeMesh = new THREE.Mesh(faultGeo, faultMat);
+  faultBadgeMesh.position.set(-0.36, 0, sp.frontZ + 0.045);
+  faultBadgeMesh.visible = false;
+  group.add(faultBadgeMesh);
+  disposables.push(faultGeo, faultMat);
+
+  // Status micro-tag (POST / REBOOTING / STARTING)
+  const statusGeo = new THREE.PlaneGeometry(0.42, 0.105);
+  const statusTagMat = new THREE.MeshBasicMaterial({
+    map: shared.postTagTex,
+    transparent: true,
+  });
+  const statusTagMesh = new THREE.Mesh(statusGeo, statusTagMat);
+  statusTagMesh.position.set(-0.04, 0.01, sp.frontZ + 0.045);
+  statusTagMesh.visible = false;
+  group.add(statusTagMesh);
+  disposables.push(statusGeo, statusTagMat);
+
+  // Pod shelf below server front
+  const shelfWidth = RACK_INNER_WIDTH * 0.94;
+  const shelfGeo = new THREE.BoxGeometry(
+    shelfWidth,
+    POD_SHELF_THICKNESS,
+    POD_SHELF_DEPTH,
+  );
+  const shelfMat = new THREE.MeshStandardMaterial({
+    color: "#151d2b",
+    roughness: 0.55,
+    metalness: 0.35,
+  });
+  const shelf = new THREE.Mesh(shelfGeo, shelfMat);
+  shelf.position.set(0, sp.shelfCenterY - sp.centerY, sp.shelfCenterZ);
+  shelf.receiveShadow = true;
+  group.add(shelf);
+  disposables.push(shelfGeo, shelfMat);
+
+  const shelfEdgeGeo = new THREE.BoxGeometry(shelfWidth, 0.012, 0.018);
+  const shelfEdgeMat = new THREE.MeshBasicMaterial({ color: "#2c3a4f" });
+  const shelfEdge = new THREE.Mesh(shelfEdgeGeo, shelfEdgeMat);
+  shelfEdge.position.set(
+    0,
+    sp.shelfCenterY - sp.centerY + 0.002,
+    sp.shelfCenterZ + POD_SHELF_DEPTH * 0.5 + 0.002,
+  );
+  group.add(shelfEdge);
+  disposables.push(shelfEdgeGeo, shelfEdgeMat);
+
+  // Invisible hit-test mesh for pointer hover tooltip
+  const hitGeo = new THREE.PlaneGeometry(RACK_INNER_WIDTH, sp.chassisHeight + 0.04);
+  const hitMat = new THREE.MeshBasicMaterial({ visible: false });
+  const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+  hitMesh.position.z = sp.frontZ + 0.04;
+  hitMesh.userData["nodeId"] = sp.server.id;
+  group.add(hitMesh);
+  disposables.push(hitGeo, hitMat);
+
+  return {
+    nodeId: sp.server.id,
+    placement: sp,
+    group,
+    chassisMat,
+    driveLedMat,
+    plateMat,
+    plateMesh,
+    plateTexture,
+    lastPlateKey: `${initName}|${initVersion}|${initIsNew ? "1" : "0"}|${initLifecycle}`,
+    healthLedMat,
+    identifyLedMat,
+    progressGroup,
+    progressFillMesh,
+    progressFillMat,
+    writingTagMesh,
+    outlineGroup,
+    outlineMats,
+    cordonTagMesh,
+    faultBadgeMesh,
+    statusTagMesh,
+    statusTagMat,
+    shelfEdgeMat,
+    hitMesh,
+  };
+}

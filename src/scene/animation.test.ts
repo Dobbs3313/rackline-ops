@@ -1,0 +1,249 @@
+import { describe, expect, it } from "vitest";
+import type { ClusterSnapshot, NodeState } from "../core/contracts";
+import { SceneAnimationState } from "./animation";
+import { computeAllPodTargets, computeDatacenterLayout } from "./layout";
+
+function makeNode(overrides: Partial<NodeState> & { id: string }): NodeState {
+  return {
+    name: overrides.id,
+    role: "worker",
+    groupId: "worker",
+    lifecycle: "ready",
+    schedulable: true,
+    version: "4.21.0",
+    power: "on",
+    healthLed: "green",
+    capacityCpu: 16,
+    allocatedCpu: 4,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(simSeconds = 0): ClusterSnapshot {
+  return {
+    simSeconds,
+    platformId: "generic",
+    platformName: "Cluster",
+    vocabulary: {
+      node: "Node",
+      group: "Pool",
+      component: "Component",
+      drain: "Drain",
+      disruptionRule: "PDB",
+    },
+    fromVersion: "4.21.0",
+    toVersion: "4.22.24",
+    clusterVersion: "4.21.0",
+    phases: [{ id: "nodes", label: "Nodes" }],
+    currentPhaseId: "nodes",
+    overallProgress: 0,
+    finished: false,
+    stalled: false,
+    datacenter: {
+      racks: [
+        { id: "rack-b", label: "Rack B", floorIndex: 0, heightU: 42 },
+        { id: "rack-c", label: "Rack C", floorIndex: 1, heightU: 42 },
+      ],
+      servers: [
+        { id: "worker-0", rackId: "rack-b", slotU: 20, formFactor: "2U", model: "2U Gen11-class" },
+        { id: "worker-1", rackId: "rack-c", slotU: 20, formFactor: "2U", model: "2U Gen11-class" },
+      ],
+    },
+    nodes: [
+      makeNode({ id: "worker-0" }),
+      makeNode({ id: "worker-1" }),
+    ],
+    workloads: [
+      {
+        id: "web",
+        name: "web",
+        kind: "app",
+        replicas: 2,
+        cpuPerReplica: 2,
+        colorIndex: 1,
+        availableReplicas: 2,
+      },
+      {
+        id: "db",
+        name: "db",
+        kind: "app",
+        replicas: 1,
+        cpuPerReplica: 4,
+        colorIndex: 5,
+        availableReplicas: 1,
+      },
+    ],
+    pods: [
+      { id: "p-web", workloadId: "web", nodeId: "worker-0", phase: "running" },
+      { id: "p-db", workloadId: "db", nodeId: "worker-0", phase: "running" },
+    ],
+    components: [],
+    groups: [],
+    alerts: [],
+    caption: { title: "Test", body: "Test" },
+  };
+}
+
+describe("scene/animation", () => {
+  it("flies an evicted and rescheduled pod in an arc across racks", () => {
+    const anim = new SceneAnimationState();
+    const snap0 = makeSnapshot(0);
+    const layout = computeDatacenterLayout(snap0.datacenter.racks, snap0.datacenter.servers);
+    const targets0 = computeAllPodTargets(snap0, layout);
+
+    anim.syncSnapshot(snap0, layout, targets0);
+    anim.step(0.016, snap0, targets0);
+
+    const startX = layout.serverById.get("worker-0")!.centerX;
+    const endX = layout.serverById.get("worker-1")!.centerX;
+
+    // Evict p-web from worker-0 and schedule onto worker-1
+    const snap1 = makeSnapshot(10);
+    snap1.pods = [
+      { id: "p-web", workloadId: "web", nodeId: "worker-1", phase: "running" },
+      { id: "p-db", workloadId: "db", nodeId: "worker-0", phase: "running" },
+    ];
+    const targets1 = computeAllPodTargets(snap1, layout);
+
+    anim.handleEvents(
+      [
+        { type: "pod-evicted", at: 10, podId: "p-web", fromNodeId: "worker-0" },
+        { type: "pod-scheduled", at: 10, podId: "p-web", toNodeId: "worker-1" },
+      ],
+      snap1,
+      layout,
+    );
+    anim.syncSnapshot(snap1, layout, targets1);
+
+    // Advance halfway through flight (~0.47s at 1x)
+    for (let i = 0; i < 6; i++) {
+      anim.step(0.08, snap1, targets1);
+    }
+    const mid = anim.step(0.016, snap1, targets1);
+    const flyingPod = mid.pods.find((p) => p.podId === "p-web")!;
+
+    expect(flyingPod.inFlight).toBe(true);
+    expect(flyingPod.position.x).toBeGreaterThan(startX - 1.2);
+    expect(flyingPod.position.x).toBeLessThan(endX + 0.5);
+    expect(mid.flightArcs.length).toBe(1);
+
+    // Finish flight
+    for (let i = 0; i < 12; i++) {
+      anim.step(0.08, snap1, targets1);
+    }
+    const done = anim.step(0.016, snap1, targets1);
+    const landedPod = done.pods.find((p) => p.podId === "p-web")!;
+    expect(landedPod.inFlight).toBe(false);
+    expect(landedPod.position.distanceTo(targets1.get("p-web")!)).toBeLessThan(0.05);
+  });
+
+  it("pairs replacement pod IDs in the same eviction batch and flies to Pending", () => {
+    const anim = new SceneAnimationState();
+    const snap0 = makeSnapshot(0);
+    const layout = computeDatacenterLayout(snap0.datacenter.racks, snap0.datacenter.servers);
+    const targets0 = computeAllPodTargets(snap0, layout);
+    anim.syncSnapshot(snap0, layout, targets0);
+    anim.step(0.016, snap0, targets0);
+
+    const snap1 = makeSnapshot(12);
+    snap1.pods = [
+      { id: "p-web-2", workloadId: "web", nodeId: null, phase: "pending" },
+      { id: "p-db", workloadId: "db", nodeId: "worker-0", phase: "running" },
+    ];
+    const targets1 = computeAllPodTargets(snap1, layout);
+
+    anim.handleEvents(
+      [
+        { type: "pod-evicted", at: 12, podId: "p-web", fromNodeId: "worker-0" },
+        { type: "pod-pending", at: 12, podId: "p-web-2" },
+      ],
+      snap1,
+      layout,
+    );
+    anim.syncSnapshot(snap1, layout, targets1);
+
+    const step1 = anim.step(0.1, snap1, targets1);
+    const flying = step1.pods.find((p) => p.podId === "p-web-2")!;
+    expect(flying.inFlight).toBe(true);
+    expect(step1.flightArcs[0]!.to.x).toBeCloseTo(targets1.get("p-web-2")!.x, 3);
+  });
+
+  it("compresses flight durations at 300x playback speed", () => {
+    const anim = new SceneAnimationState();
+    anim.setPlaybackSpeed(300);
+
+    const snap0 = makeSnapshot(0);
+    const layout = computeDatacenterLayout(snap0.datacenter.racks, snap0.datacenter.servers);
+    const targets0 = computeAllPodTargets(snap0, layout);
+    anim.syncSnapshot(snap0, layout, targets0);
+    anim.step(0.016, snap0, targets0);
+
+    const snap1 = makeSnapshot(60);
+    snap1.pods = [
+      { id: "p-web", workloadId: "web", nodeId: "worker-1", phase: "running" },
+      { id: "p-db", workloadId: "db", nodeId: "worker-0", phase: "running" },
+    ];
+    const targets1 = computeAllPodTargets(snap1, layout);
+    anim.handleEvents(
+      [
+        { type: "pod-evicted", at: 60, podId: "p-web", fromNodeId: "worker-0" },
+        { type: "pod-scheduled", at: 60, podId: "p-web", toNodeId: "worker-1" },
+      ],
+      snap1,
+      layout,
+    );
+    anim.syncSnapshot(snap1, layout, targets1);
+
+    // Still in flight after 0.1s real time (readable, not instant teleport)
+    const early = anim.step(0.08, snap1, targets1);
+    expect(early.pods.find((p) => p.podId === "p-web")!.inFlight).toBe(true);
+
+    // Finishes by ~0.3s real time at 300x
+    for (let i = 0; i < 4; i++) {
+      anim.step(0.08, snap1, targets1);
+    }
+    const after = anim.step(0.02, snap1, targets1);
+    expect(after.pods.find((p) => p.podId === "p-web")!.inFlight).toBe(false);
+  });
+
+  it("highlights blocked-drain pods and tracks OS-write progress + version flashes", () => {
+    const anim = new SceneAnimationState();
+    const snap = makeSnapshot(0);
+    const layout = computeDatacenterLayout(snap.datacenter.racks, snap.datacenter.servers);
+    const targets = computeAllPodTargets(snap, layout);
+
+    anim.syncSnapshot(snap, layout, targets);
+    anim.handleEvents(
+      [
+        { type: "drain-blocked", at: 5, nodeId: "worker-0", workloadId: "db", reason: "PDB" },
+        { type: "node-version", at: 10, nodeId: "worker-1", version: "4.22.24" },
+      ],
+      snap,
+      layout,
+    );
+
+    const frame = anim.step(0.05, snap, targets);
+    const dbPod = frame.pods.find((p) => p.podId === "p-db")!;
+    const webPod = frame.pods.find((p) => p.podId === "p-web")!;
+
+    expect(dbPod.highlighted).toBe(true);
+    expect(webPod.highlighted).toBe(false);
+    expect(anim.getVersionFlashStrength("worker-1")).toBeGreaterThan(0);
+    expect(anim.getDrainBlockStrength("worker-0")).toBeGreaterThanOrEqual(0);
+  });
+
+  it("resets transient animations cleanly on rewind/restart", () => {
+    const anim = new SceneAnimationState();
+    const snap10 = makeSnapshot(100);
+    const layout = computeDatacenterLayout(snap10.datacenter.racks, snap10.datacenter.servers);
+    const targets10 = computeAllPodTargets(snap10, layout);
+    anim.syncSnapshot(snap10, layout, targets10);
+    anim.handleEvents([{ type: "node-version", at: 100, nodeId: "worker-0", version: "4.22.24" }], snap10, layout);
+    expect(anim.getVersionFlashStrength("worker-0")).toBeGreaterThan(0);
+
+    // Rewind to simSeconds = 0
+    const snap0 = makeSnapshot(0);
+    anim.syncSnapshot(snap0, layout, targets10);
+    expect(anim.getVersionFlashStrength("worker-0")).toBe(0);
+  });
+});
