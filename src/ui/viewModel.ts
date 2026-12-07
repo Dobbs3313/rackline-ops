@@ -1,0 +1,762 @@
+import {
+  STATUS_COLORS,
+  WORKLOAD_PALETTE,
+  type AlertState,
+  type ClusterSnapshot,
+  type ComponentState,
+  type Id,
+  type NodeLifecycle,
+  type NodeState,
+  type PlatformVocabulary,
+  type ScenarioDefinition,
+  type ScoreReport,
+  type Severity,
+  type WorkloadState,
+} from "../core/contracts";
+
+export type ScreenMode = "title" | "run" | "debrief";
+
+export type StatusIconKind = "check" | "working" | "warning" | "error" | "info" | "pause" | "cordon";
+
+export interface ComponentViewModel {
+  component: ComponentState;
+  isUpdated: boolean;
+  isVersionTarget: boolean;
+  availableIcon: StatusIconKind;
+  availableText: string;
+  availableColor: string;
+  progressingIcon: StatusIconKind;
+  progressingText: string;
+  progressingColor: string;
+  degradedIcon: StatusIconKind;
+  degradedText: string;
+  degradedColor: string;
+}
+
+export interface ComponentGroupSummary {
+  name: string;
+  items: ComponentViewModel[];
+  total: number;
+  updatedCount: number;
+  progressingCount: number;
+  degradedCount: number;
+  isParallel: boolean;
+}
+
+export interface ControlPlaneSummary {
+  assessmentLabel: string;
+  assessmentIcon: StatusIconKind;
+  assessmentColor: string;
+  targetVersion: string;
+  reportedVersion: string;
+  reportedComplete: boolean;
+  updatingNames: string[];
+  total: number;
+  updatedCount: number;
+  updatingCount: number;
+  waitingCount: number;
+  degradedCount: number;
+  completionPct: number;
+  durationText: string;
+}
+
+export interface NodeRowViewModel {
+  node: NodeState;
+  assessmentKey: "completed" | "progressing" | "degraded" | "outdated";
+  assessmentLabel: string;
+  assessmentIcon: StatusIconKind;
+  assessmentColor: string;
+  phaseLabel: string;
+  phaseColor: string;
+  progressPct?: number;
+  versionText: string;
+  isTargetVersion: boolean;
+  ledColor: string;
+  podCount: number;
+  cpuText: string;
+}
+
+export interface GroupViewModel {
+  id: Id;
+  name: string;
+  paused: boolean;
+  maxUnavailable: number;
+  totalNodes: number;
+  updatedCount: number;
+  updatingCount: number;
+  degradedCount: number;
+  completionPct: number;
+  completionText: string;
+  assessmentLabel: string;
+  assessmentIcon: StatusIconKind;
+  assessmentColor: string;
+  nodes: NodeRowViewModel[];
+}
+
+export interface AlertViewModel {
+  id: Id;
+  name: string;
+  severity: Severity;
+  severityLabel: string;
+  severityIcon: StatusIconKind;
+  severityColor: string;
+  sinceText: string;
+  firedAtText: string;
+  impact: string;
+  message: string;
+  nodeId?: Id;
+}
+
+export interface WorkloadViewModel {
+  id: Id;
+  name: string;
+  kind: "app" | "platform";
+  color: string;
+  availableReplicas: number;
+  replicas: number;
+  pendingCount: number;
+  disruptionText?: string;
+  sloTargetText?: string;
+}
+
+export interface DebriefAvailabilityRow {
+  workloadId: Id;
+  name: string;
+  kind: "app" | "platform" | "unknown";
+  color: string;
+  availability: number;
+  availabilityText: string;
+  sloTarget?: number;
+  sloTargetText: string;
+  sloMet: boolean;
+}
+
+export interface DebriefMistakeRow {
+  decisionId: Id;
+  prompt?: string;
+  note: string;
+}
+
+export interface DebriefViewModel {
+  totalScore: number;
+  gradeLabel: string;
+  gradeIcon: StatusIconKind;
+  gradeColor: string;
+  durationText: string;
+  availabilityRows: DebriefAvailabilityRow[];
+  mistakes: DebriefMistakeRow[];
+  sections: { title: string; body: string }[];
+}
+
+export type KeyAction =
+  | { type: "play-pause" }
+  | { type: "next-step" }
+  | { type: "restart" }
+  | { type: "toggle-captions" }
+  | { type: "toggle-fullscreen" }
+  | { type: "exit-to-title" }
+  | { type: "select-scenario"; scenarioId: Id }
+  | { type: "select-title-scenario"; scenarioId: Id };
+
+export interface KeyContext {
+  key: string;
+  code?: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  repeat: boolean;
+  screen: ScreenMode;
+  hasDecisionFocus: boolean;
+  isTypingTarget: boolean;
+  scenarios: readonly ScenarioDefinition[];
+}
+
+export function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  if (value < 0) return 0;
+  if (value > 1) return 1;
+  return value;
+}
+
+export function formatClock(simSeconds: number): string {
+  const total = Math.max(0, Math.floor(Number.isFinite(simSeconds) ? simSeconds : 0));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function formatDurationSince(elapsedSeconds: number): string {
+  const total = Math.max(0, Math.floor(Number.isFinite(elapsedSeconds) ? elapsedSeconds : 0));
+  if (total < 60) {
+    return `${total}s`;
+  }
+  if (total < 3600) {
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${m}m ${String(s).padStart(2, "0")}s`;
+  }
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, "0")}m`;
+}
+
+export function pluralize(word: string): string {
+  const trimmed = word.trim();
+  if (!trimmed) return "";
+  if (/s$/i.test(trimmed)) return trimmed;
+  if (/[^aeiou]y$/i.test(trimmed)) return `${trimmed.slice(0, -1)}ies`;
+  if (/(?:x|z|ch|sh)$/i.test(trimmed)) return `${trimmed}es`;
+  return `${trimmed}s`;
+}
+
+export function formatDrainLabel(drainWord: string): string {
+  const trimmed = drainWord.trim();
+  if (!trimmed) return "Draining";
+  if (/\s/.test(trimmed) || /(?:tion|ing)$/i.test(trimmed)) return trimmed;
+  if (trimmed.toLowerCase() === "drain") {
+    return trimmed[0] === "d" ? "draining" : "Draining";
+  }
+  if (/e$/i.test(trimmed)) return `${trimmed.slice(0, -1)}ing`;
+  return `${trimmed}ing`;
+}
+
+export function getWorkloadColor(colorIndex: number): string {
+  const len = WORKLOAD_PALETTE.length;
+  const idx = ((Math.trunc(colorIndex) % len) + len) % len;
+  return WORKLOAD_PALETTE[idx] ?? WORKLOAD_PALETTE[0];
+}
+
+export function getHealthLedColor(led: NodeState["healthLed"]): string {
+  switch (led) {
+    case "green":
+      return STATUS_COLORS.newVersion;
+    case "amber":
+      return STATUS_COLORS.working;
+    case "red":
+      return STATUS_COLORS.failed;
+    case "off":
+      return STATUS_COLORS.off;
+  }
+}
+
+export function groupComponents(
+  components: readonly ComponentState[],
+  toVersion: string,
+): ComponentGroupSummary[] {
+  const groupsMap = new Map<string, ComponentViewModel[]>();
+
+  for (const comp of components) {
+    const groupName = comp.group?.trim() || "Core";
+    const isVersionTarget = comp.version === toVersion;
+    const isUpdated = isVersionTarget && comp.available && !comp.progressing && !comp.degraded;
+
+    const vm: ComponentViewModel = {
+      component: comp,
+      isUpdated,
+      isVersionTarget,
+      availableIcon: comp.available ? "check" : "error",
+      availableText: comp.available ? "Available" : "Unavailable",
+      availableColor: comp.available ? STATUS_COLORS.newVersion : STATUS_COLORS.failed,
+      progressingIcon: comp.progressing ? "working" : "info",
+      progressingText: comp.progressing ? "Progressing" : "Idle",
+      progressingColor: comp.progressing ? STATUS_COLORS.working : STATUS_COLORS.off,
+      degradedIcon: comp.degraded ? "warning" : "check",
+      degradedText: comp.degraded ? "Degraded" : "Healthy",
+      degradedColor: comp.degraded ? STATUS_COLORS.failed : STATUS_COLORS.newVersion,
+    };
+
+    const existing = groupsMap.get(groupName);
+    if (existing) {
+      existing.push(vm);
+    } else {
+      groupsMap.set(groupName, [vm]);
+    }
+  }
+
+  const summaries: ComponentGroupSummary[] = [];
+  for (const [name, items] of groupsMap.entries()) {
+    let updatedCount = 0;
+    let progressingCount = 0;
+    let degradedCount = 0;
+    for (const item of items) {
+      if (item.isUpdated) updatedCount++;
+      if (item.component.progressing) progressingCount++;
+      if (item.component.degraded || !item.component.available) degradedCount++;
+    }
+    summaries.push({
+      name,
+      items,
+      total: items.length,
+      updatedCount,
+      progressingCount,
+      degradedCount,
+      isParallel: items.length > 1,
+    });
+  }
+
+  return summaries;
+}
+
+export function summarizeControlPlane(snapshot: ClusterSnapshot): ControlPlaneSummary {
+  const total = snapshot.components.length;
+  let updatedCount = 0;
+  let updatingCount = 0;
+  let degradedCount = 0;
+  const updatingNames: string[] = [];
+
+  for (const comp of snapshot.components) {
+    const degraded = comp.degraded || !comp.available;
+    if (degraded) degradedCount++;
+    if (comp.progressing) {
+      updatingCount++;
+      updatingNames.push(comp.name);
+    } else if (comp.version === snapshot.toVersion && comp.available && !comp.degraded) {
+      updatedCount++;
+    }
+  }
+
+  const waitingCount = Math.max(0, total - updatedCount - updatingCount);
+  const cpNodeFault = snapshot.nodes.some(
+    (n) => n.role === "control-plane" && (n.lifecycle === "failed" || n.power === "faulted"),
+  );
+  const cpNodeProgressing = snapshot.nodes.some(
+    (n) => n.role === "control-plane" && (n.lifecycle !== "ready" || !n.schedulable),
+  );
+
+  let assessmentLabel = "Waiting";
+  let assessmentIcon: StatusIconKind = "info";
+  let assessmentColor: string = STATUS_COLORS.oldVersion;
+
+  if (degradedCount > 0 || cpNodeFault) {
+    assessmentLabel = "Degraded";
+    assessmentIcon = "error";
+    assessmentColor = STATUS_COLORS.failed;
+  } else if (
+    snapshot.clusterVersion === snapshot.toVersion &&
+    (total === 0 || updatedCount === total) &&
+    !cpNodeProgressing
+  ) {
+    assessmentLabel = "Completed";
+    assessmentIcon = "check";
+    assessmentColor = STATUS_COLORS.newVersion;
+  } else if (updatingCount > 0 || cpNodeProgressing || (updatedCount > 0 && updatedCount < total)) {
+    assessmentLabel = "Progressing";
+    assessmentIcon = "working";
+    assessmentColor = STATUS_COLORS.working;
+  }
+
+  const completionPct = total > 0 ? Math.round((updatedCount / total) * 100) : snapshot.clusterVersion === snapshot.toVersion ? 100 : 0;
+
+  return {
+    assessmentLabel,
+    assessmentIcon,
+    assessmentColor,
+    targetVersion: snapshot.toVersion,
+    reportedVersion: snapshot.clusterVersion,
+    reportedComplete: snapshot.clusterVersion === snapshot.toVersion,
+    updatingNames,
+    total,
+    updatedCount,
+    updatingCount,
+    waitingCount,
+    degradedCount,
+    completionPct,
+    durationText: formatClock(snapshot.simSeconds),
+  };
+}
+
+function describeNodeLifecycle(lifecycle: NodeLifecycle, isTargetVersion: boolean, vocab: PlatformVocabulary): string {
+  switch (lifecycle) {
+    case "ready":
+      return isTargetVersion ? "Updated" : "Ready";
+    case "cordoned":
+      return "Cordoned";
+    case "draining":
+      return formatDrainLabel(vocab.drain);
+    case "updating":
+      return "Writing OS";
+    case "rebooting":
+      return "Rebooting";
+    case "post":
+      return "Firmware POST";
+    case "not-ready":
+      return "Not Ready";
+    case "failed":
+      return "Failed";
+  }
+}
+
+function summarizeNodeRow(
+  node: NodeState,
+  snapshot: ClusterSnapshot,
+  podCount: number,
+): NodeRowViewModel {
+  const isTargetVersion = node.version === snapshot.toVersion;
+  const isFailed = node.lifecycle === "failed" || node.power === "faulted";
+  const isCompleted = isTargetVersion && node.lifecycle === "ready" && node.schedulable && !isFailed;
+  const isProgressing = !isFailed && !isCompleted && (node.lifecycle !== "ready" || !node.schedulable);
+
+  let assessmentKey: NodeRowViewModel["assessmentKey"] = "outdated";
+  let assessmentLabel = "Outdated";
+  let assessmentIcon: StatusIconKind = "info";
+  let assessmentColor: string = STATUS_COLORS.oldVersion;
+
+  if (isFailed) {
+    assessmentKey = "degraded";
+    assessmentLabel = "Degraded";
+    assessmentIcon = "error";
+    assessmentColor = STATUS_COLORS.failed;
+  } else if (isCompleted) {
+    assessmentKey = "completed";
+    assessmentLabel = "Completed";
+    assessmentIcon = "check";
+    assessmentColor = STATUS_COLORS.newVersion;
+  } else if (isProgressing) {
+    assessmentKey = "progressing";
+    assessmentLabel = "Progressing";
+    assessmentIcon = "working";
+    assessmentColor = STATUS_COLORS.working;
+  }
+
+  let phaseColor: string = isTargetVersion ? STATUS_COLORS.newVersion : STATUS_COLORS.oldVersion;
+  if (isFailed) {
+    phaseColor = STATUS_COLORS.failed;
+  } else if (node.lifecycle === "cordoned") {
+    phaseColor = STATUS_COLORS.cordoned;
+  } else if (node.lifecycle === "rebooting") {
+    phaseColor = STATUS_COLORS.off;
+  } else if (node.lifecycle !== "ready" || !node.schedulable) {
+    phaseColor = STATUS_COLORS.working;
+  }
+
+  const progressPct =
+    node.progress !== undefined && (node.lifecycle === "updating" || node.lifecycle === "post" || node.lifecycle === "draining")
+      ? Math.round(clamp01(node.progress) * 100)
+      : undefined;
+
+  const versionText =
+    node.targetVersion && node.targetVersion !== node.version
+      ? `${node.version} → ${node.targetVersion}`
+      : node.version;
+
+  return {
+    node,
+    assessmentKey,
+    assessmentLabel,
+    assessmentIcon,
+    assessmentColor,
+    phaseLabel: describeNodeLifecycle(node.lifecycle, isTargetVersion, snapshot.vocabulary),
+    phaseColor,
+    progressPct,
+    versionText,
+    isTargetVersion,
+    ledColor: getHealthLedColor(node.healthLed),
+    podCount,
+    cpuText: `${node.allocatedCpu}/${node.capacityCpu}`,
+  };
+}
+
+export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
+  const nodeById = new Map<Id, NodeState>();
+  for (const node of snapshot.nodes) {
+    nodeById.set(node.id, node);
+  }
+
+  const podCountByNode = new Map<Id, number>();
+  for (const pod of snapshot.pods) {
+    if (pod.nodeId && pod.phase !== "pending") {
+      podCountByNode.set(pod.nodeId, (podCountByNode.get(pod.nodeId) ?? 0) + 1);
+    }
+  }
+
+  return snapshot.groups.map((group) => {
+    const seenIds = new Set<Id>();
+    const groupNodes: NodeState[] = [];
+
+    for (const id of group.nodeIds) {
+      const node = nodeById.get(id);
+      if (node && !seenIds.has(id)) {
+        seenIds.add(id);
+        groupNodes.push(node);
+      }
+    }
+    for (const node of snapshot.nodes) {
+      if (node.groupId === group.id && !seenIds.has(node.id)) {
+        seenIds.add(node.id);
+        groupNodes.push(node);
+      }
+    }
+
+    const totalNodes = Math.max(group.nodeIds.length, groupNodes.length);
+    const completionPct = totalNodes > 0 ? Math.round((group.updatedCount / totalNodes) * 100) : 0;
+    const completionText = `${completionPct}% (${group.updatedCount}/${totalNodes})`;
+    const nodeRows = groupNodes.map((n) => summarizeNodeRow(n, snapshot, podCountByNode.get(n.id) ?? 0));
+
+    const hasFault = group.degradedCount > 0 || nodeRows.some((r) => r.assessmentKey === "degraded");
+    const hasProgress = group.updatingCount > 0 || nodeRows.some((r) => r.assessmentKey === "progressing");
+
+    let assessmentLabel = "Outdated";
+    let assessmentIcon: StatusIconKind = "info";
+    let assessmentColor: string = STATUS_COLORS.oldVersion;
+
+    if (hasFault) {
+      assessmentLabel = "Degraded";
+      assessmentIcon = "error";
+      assessmentColor = STATUS_COLORS.failed;
+    } else if (group.paused) {
+      assessmentLabel = "Paused";
+      assessmentIcon = "pause";
+      assessmentColor = STATUS_COLORS.cordoned;
+    } else if (totalNodes > 0 && group.updatedCount === totalNodes && group.updatingCount === 0) {
+      assessmentLabel = "Completed";
+      assessmentIcon = "check";
+      assessmentColor = STATUS_COLORS.newVersion;
+    } else if (hasProgress) {
+      assessmentLabel = "Progressing";
+      assessmentIcon = "working";
+      assessmentColor = STATUS_COLORS.working;
+    }
+
+    return {
+      id: group.id,
+      name: group.name,
+      paused: group.paused,
+      maxUnavailable: group.maxUnavailable,
+      totalNodes,
+      updatedCount: group.updatedCount,
+      updatingCount: group.updatingCount,
+      degradedCount: group.degradedCount,
+      completionPct,
+      completionText,
+      assessmentLabel,
+      assessmentIcon,
+      assessmentColor,
+      nodes: nodeRows,
+    };
+  });
+}
+
+const SEVERITY_ORDER: Record<Severity, number> = {
+  critical: 0,
+  warning: 1,
+  info: 2,
+};
+
+export function summarizeAlerts(snapshot: ClusterSnapshot): AlertViewModel[] {
+  const nodeById = new Map<Id, NodeState>();
+  for (const node of snapshot.nodes) {
+    nodeById.set(node.id, node);
+  }
+
+  return [...snapshot.alerts]
+    .sort((a, b) => {
+      const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+      if (sevDiff !== 0) return sevDiff;
+      return b.firedAtSimSeconds - a.firedAtSimSeconds;
+    })
+    .map((alert: AlertState) => {
+      const nodeName = alert.nodeId ? nodeById.get(alert.nodeId)?.name ?? alert.nodeId : undefined;
+      const impact = nodeName ? `${alert.name} · ${nodeName}` : alert.name;
+      const elapsed = Math.max(0, snapshot.simSeconds - alert.firedAtSimSeconds);
+
+      let severityLabel = "Info";
+      let severityIcon: StatusIconKind = "info";
+      let severityColor: string = STATUS_COLORS.oldVersion;
+      if (alert.severity === "critical") {
+        severityLabel = "Critical";
+        severityIcon = "error";
+        severityColor = STATUS_COLORS.failed;
+      } else if (alert.severity === "warning") {
+        severityLabel = "Warning";
+        severityIcon = "warning";
+        severityColor = STATUS_COLORS.cordoned;
+      }
+
+      return {
+        id: alert.id,
+        name: alert.name,
+        severity: alert.severity,
+        severityLabel,
+        severityIcon,
+        severityColor,
+        sinceText: formatDurationSince(elapsed),
+        firedAtText: formatClock(alert.firedAtSimSeconds),
+        impact,
+        message: alert.message,
+        nodeId: alert.nodeId,
+      };
+    });
+}
+
+export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel[] {
+  const pendingByWorkload = new Map<Id, number>();
+  for (const pod of snapshot.pods) {
+    if (pod.phase === "pending") {
+      pendingByWorkload.set(pod.workloadId, (pendingByWorkload.get(pod.workloadId) ?? 0) + 1);
+    }
+  }
+
+  return snapshot.workloads.map((w: WorkloadState) => {
+    let disruptionText: string | undefined;
+    if (w.disruption) {
+      disruptionText =
+        w.disruption.kind === "minAvailable"
+          ? `${snapshot.vocabulary.disruptionRule}: min ${w.disruption.value}`
+          : `${snapshot.vocabulary.disruptionRule}: maxUnavail ${w.disruption.value}`;
+    }
+    return {
+      id: w.id,
+      name: w.name,
+      kind: w.kind,
+      color: getWorkloadColor(w.colorIndex),
+      availableReplicas: w.availableReplicas,
+      replicas: w.replicas,
+      pendingCount: pendingByWorkload.get(w.id) ?? 0,
+      disruptionText,
+      sloTargetText: w.sloTarget !== undefined ? `${(w.sloTarget * 100).toFixed(1)}%` : undefined,
+    };
+  });
+}
+
+export function buildDebriefViewModel(
+  report: ScoreReport,
+  workloads: readonly { id: Id; name: string; kind: "app" | "platform"; colorIndex: number; sloTarget?: number }[],
+  decisionPrompts?: ReadonlyMap<Id, string>,
+): DebriefViewModel {
+  const workloadById = new Map(workloads.map((w) => [w.id, w]));
+  const orderedIds: Id[] = [];
+  const seen = new Set<Id>();
+
+  for (const w of workloads) {
+    if (w.id in report.availabilityByWorkload || w.id in report.sloMet) {
+      orderedIds.push(w.id);
+      seen.add(w.id);
+    }
+  }
+  for (const id of Object.keys(report.availabilityByWorkload)) {
+    if (!seen.has(id)) {
+      orderedIds.push(id);
+      seen.add(id);
+    }
+  }
+  for (const id of Object.keys(report.sloMet)) {
+    if (!seen.has(id)) {
+      orderedIds.push(id);
+      seen.add(id);
+    }
+  }
+
+  const availabilityRows: DebriefAvailabilityRow[] = orderedIds.map((id, idx) => {
+    const w = workloadById.get(id);
+    const availability = report.availabilityByWorkload[id] ?? 1;
+    const sloMet = report.sloMet[id] ?? true;
+    const sloTarget = w?.sloTarget;
+    return {
+      workloadId: id,
+      name: w?.name ?? id,
+      kind: w?.kind ?? "unknown",
+      color: getWorkloadColor(w?.colorIndex ?? idx),
+      availability,
+      availabilityText: `${(clamp01(availability) * 100).toFixed(2)}%`,
+      sloTarget,
+      sloTargetText: sloTarget !== undefined ? `${(clamp01(sloTarget) * 100).toFixed(2)}%` : "—",
+      sloMet,
+    };
+  });
+
+  const totalScore = Math.max(0, Math.min(100, Math.round(report.total)));
+  let gradeLabel = "Needs Review";
+  let gradeIcon: StatusIconKind = "warning";
+  let gradeColor: string = STATUS_COLORS.failed;
+  if (totalScore >= 90) {
+    gradeLabel = "Excellent";
+    gradeIcon = "check";
+    gradeColor = STATUS_COLORS.newVersion;
+  } else if (totalScore >= 70) {
+    gradeLabel = "Passed";
+    gradeIcon = "check";
+    gradeColor = STATUS_COLORS.oldVersion;
+  } else if (totalScore >= 50) {
+    gradeLabel = "Partial Pass";
+    gradeIcon = "warning";
+    gradeColor = STATUS_COLORS.cordoned;
+  }
+
+  const mistakes: DebriefMistakeRow[] = report.mistakes.map((m) => ({
+    decisionId: m.decisionId,
+    prompt: decisionPrompts?.get(m.decisionId),
+    note: m.note,
+  }));
+
+  return {
+    totalScore,
+    gradeLabel,
+    gradeIcon,
+    gradeColor,
+    durationText: formatClock(report.durationSimSeconds),
+    availabilityRows,
+    mistakes,
+    sections: report.debrief,
+  };
+}
+
+export function resolveKeyAction(ctx: KeyContext): KeyAction | null {
+  if (ctx.ctrlKey || ctx.metaKey || ctx.altKey || ctx.repeat || ctx.isTypingTarget) {
+    return null;
+  }
+
+  if (ctx.key === "f" || ctx.key === "F") {
+    return { type: "toggle-fullscreen" };
+  }
+
+  if (ctx.screen === "title") {
+    if (ctx.key >= "1" && ctx.key <= "9") {
+      const match = ctx.scenarios.find((s) => s.hotkey === ctx.key);
+      if (match) {
+        return { type: "select-title-scenario", scenarioId: match.id };
+      }
+    }
+    return null;
+  }
+
+  if (ctx.screen === "debrief") {
+    if (ctx.key === "Escape") {
+      return { type: "exit-to-title" };
+    }
+    if (ctx.key === "r" || ctx.key === "R") {
+      return { type: "restart" };
+    }
+    return null;
+  }
+
+  // Screen === "run"
+  if (ctx.key === "Escape") {
+    return { type: "exit-to-title" };
+  }
+
+  if (ctx.hasDecisionFocus && (ctx.key === " " || ctx.code === "Space" || ctx.key === "Enter")) {
+    return null;
+  }
+
+  if (ctx.key === " " || ctx.code === "Space") {
+    return { type: "play-pause" };
+  }
+  if (ctx.key === "ArrowRight") {
+    return { type: "next-step" };
+  }
+  if (ctx.key === "r" || ctx.key === "R") {
+    return { type: "restart" };
+  }
+  if (ctx.key === "c" || ctx.key === "C") {
+    return { type: "toggle-captions" };
+  }
+  if (ctx.key >= "1" && ctx.key <= "9") {
+    const match = ctx.scenarios.find((s) => s.hotkey === ctx.key);
+    if (match) {
+      return { type: "select-scenario", scenarioId: match.id };
+    }
+  }
+
+  return null;
+}
