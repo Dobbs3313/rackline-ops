@@ -89,41 +89,53 @@ Defaults (all values editable in one file):
   with a seedable RNG for any randomness. Emits a typed event log the UI and 3D scene
   subscribe to (e.g. `PhaseChanged`, `OperatorUpdated`, `NodeCordoned`, `PodEvicted`,
   `PodScheduled`, `NodeRebooting`, `NodeReady`, `AlertFired`, `PoolUpdated`).
-- Phases follow `docs/openshift-upgrade-facts.md` exactly. Roughly:
-  1. Pre-checks (channel/graph allows the path, all ClusterOperators Available and not
-     Degraded, pools not degraded, Upgradeable condition, recommend etcd backup).
-  2. CVO fetches and verifies the release image.
-  3. ClusterOperators update in the documented order (show parallel groups as parallel).
-  4. Machine Config Operator rolls the `master` pool one node at a time.
-  5. Worker pool(s) roll out with `maxUnavailable`; record exactly when ClusterVersion
-     reports "Completed" relative to the pools, per the facts doc.
+- Phases follow `docs/openshift-upgrade-facts.md` exactly:
+  1. Pre-checks (channel and graph allow the path, no minor skipped, all ClusterOperators
+     Available and not Degraded, pools Updated and not paused, no `Upgradeable=False`,
+     etcd backup taken).
+  2. CVO resolves the target, verifies the release image signature, extracts manifests.
+  3. ClusterOperators update by runlevel, parallel within a runlevel, machine-config last.
+  4. Node updates: the `master` pool and the worker pool(s) roll out **at the same time**,
+     each limited by its own `maxUnavailable` (default 1). Nodes go oldest first.
+  5. ClusterVersion reports **Completed as soon as the master pool is Updated**, while worker
+     nodes may still be updating. Make this moment explicit in the caption and timeline.
 - Per node: Cordoned → Draining (evict pods respecting PDBs; evicted pods reschedule onto
-  schedulable nodes with capacity, else Pending) → Writing new OS image → Rebooting
-  (bare-metal POST takes minutes on Gen11-class servers) → Ready on new version →
+  schedulable nodes with capacity, else Pending) → Writing new OS image → Rebooting →
+  POST (bare metal; duration is a lesson setting, default ~12 min) → Ready on new version →
   Uncordoned. Node version visibly changes old → new.
+- Default sim timings come from the facts doc (CVO phase 60–120 min, per node 5+ min plus
+  bare-metal reboot), so the clock shows realistic totals.
 - Never invent OpenShift behavior. If the facts doc does not cover something, keep it
   generic and add a `TODO(facts)` comment plus a note in PROGRESS.md.
 
 ## Scenarios (picker in the UI, keys 1–6)
 
 1. Happy path.
-2. PDB blocks a drain: `postgres` has 1 replica with minAvailable 1. The drain retries,
-   the upgrade stalls on that node, the documented alert fires after the documented time.
-   Presenter clicks "Fix: scale postgres to 2" (or relax the PDB) and the rollout resumes.
+2. PDB blocks a drain: `postgres` has 1 replica with minAvailable 1. The drain retries
+   (90 s attempts, every 1 min then every 5 min); the worker pool stalls while the master
+   pool carries on; at 1 hour the node and pool go Degraded and `MCCDrainError` fires.
+   Presenter picks "Scale postgres to 2" (no outage) or "Temporarily set the PDB to
+   minAvailable 0" (runbook fix, brief postgres outage) and the rollout resumes.
 3. Not enough spare capacity: evicted pods go Pending; explain why headroom matters.
-4. A node does not come back after its reboot (hardware fault): pool shows degraded,
-   rollout halts per the facts doc, caption explains remediation.
-5. Faster rollout: worker `maxUnavailable: 2` — faster, but less headroom; show both.
-6. Canary / paused pool: `worker-canary` updates first while the rest of the workers are
-   paused; then unpause. (If the facts doc covers EUS-to-EUS, add it as variant 6b.)
+4. A node does not come back after its reboot (hardware fault): it goes `failed`, its pool
+   goes Degraded and stops progressing, caption explains remediation (check the server's
+   management controller, replace hardware, then the node rejoins).
+5. Faster rollout: worker `maxUnavailable: 2` — faster (show Red Hat's 90 → 75 min estimate
+   logic), but less headroom.
+6. Canary / paused pool: `worker-canary` updates while the other worker pool is paused; then
+   unpause. 6b: Control Plane Only update 4.20 → 4.21 → 4.22 with workers paused, then
+   workers reboot once straight to 4.22.
 
 ## Challenge mode for lesson 1
 
 Same cluster and scenarios, but the learner makes the calls the presenter narrates in
 walkthrough mode, for example: choose a valid target version from the channel (an invalid
 skip is rejected with an explanation), set worker `maxUnavailable`, decide whether to use
-a canary pool, resolve the blocked drain (scale the app vs. delete the PDB — deleting it
-works but costs SLO points and the debrief explains why), and react to the failed node.
+a canary pool, resolve the blocked drain (scale the app vs. temporarily relax the PDB —
+relaxing it is the runbook fix but causes a short outage that costs SLO points, and the
+debrief explains why), and react to the failed node. Also: trying to skip a minor version
+is rejected (`ClusterVersionGiantHop`), and starting with a paused pool or an
+`Upgradeable=False` operator fails the pre-check with the real reason.
 Score: app availability against each app's SLO, total time, and mistakes. End with a
 debrief screen listing each decision, its effect, and what a seasoned admin would do.
 
@@ -147,9 +159,11 @@ debrief screen listing each decision, its effect, and what a seasoned admin woul
 ## Overlay UI (`src/ui/`, plain DOM + CSS, no framework needed)
 
 - Top bar: title, `fromVersion → toVersion`, current phase, simulated clock, overall progress.
-- Left panel: ClusterOperators board (name, version, Available / Progressing / Degraded).
-- Right panel: MachineConfigPools (updated / updating / degraded counts, paused) and a node
-  list with status.
+- Left panel: components board (ClusterOperators for OpenShift: name, version,
+  Available / Progressing / Degraded), grouped by runlevel.
+- Right panel: update groups (MachineConfigPools: updated / updating / degraded counts,
+  paused) and a node list with status. Model both panels on the three sections of
+  `oc adm upgrade status` described in the facts doc.
 - Bottom: narration caption explaining the current step in plain language for an audience
   that may not know Kubernetes, plus a timeline with phase markers.
 - Controls: play/pause (Space), next step (→), speed 1× / 10× / 60× / 300×, restart (R),

@@ -1,0 +1,322 @@
+/**
+ * Shared contract between the simulation (core + platform modules + lessons),
+ * the 3D scene and the overlay UI.
+ *
+ * Several agents build against this file in parallel. Do NOT edit it in a
+ * feature branch: propose changes in your PROGRESS file and they get merged here.
+ *
+ * Everything here is platform-neutral. Platform modules map their own concepts
+ * onto it (OpenShift ClusterOperator -> Component, MachineConfigPool -> UpdateGroup,
+ * Cloud Foundry BOSH job -> Component, instance group -> UpdateGroup, ...).
+ */
+
+export type Id = string;
+
+// ---------------------------------------------------------------------------
+// Physical data center
+// ---------------------------------------------------------------------------
+
+export type FormFactor = "1U" | "2U";
+
+export interface RackLayout {
+  id: Id;
+  label: string; // e.g. "Rack A"
+  floorIndex: number; // left-to-right order on the data-hall floor, 0-based
+  heightU: number; // 42 for a standard rack
+}
+
+export interface ServerLayout {
+  id: Id; // same id as the node that runs on this server
+  rackId: Id;
+  slotU: number; // lowest U the server occupies, 1-based from the bottom
+  formFactor: FormFactor;
+  model: string; // display text, e.g. "1U Gen11-class"; never a vendor logo
+}
+
+/** Power/firmware state of the physical server. */
+export type PowerState = "on" | "off" | "post" | "faulted";
+export type HealthLed = "green" | "amber" | "red" | "off";
+
+// ---------------------------------------------------------------------------
+// Platform-neutral cluster state
+// ---------------------------------------------------------------------------
+
+export type MachineRole = "control-plane" | "worker" | "infra";
+
+export type NodeLifecycle =
+  | "ready" // schedulable or not, running workloads normally
+  | "cordoned" // marked unschedulable, workloads still running
+  | "draining" // evicting workloads
+  | "updating" // writing the new OS image / software
+  | "rebooting" // OS restarting
+  | "post" // bare-metal firmware POST after the reboot
+  | "not-ready" // back up but not yet Ready (e.g. kubelet starting)
+  | "failed"; // did not come back; needs an admin
+
+export interface NodeState {
+  id: Id;
+  name: string; // display name, e.g. "worker-3"
+  role: MachineRole;
+  groupId: Id; // the update group this node belongs to
+  lifecycle: NodeLifecycle;
+  schedulable: boolean;
+  version: string; // platform version this node currently runs
+  targetVersion?: string; // set while an update for this node is pending/in progress
+  progress?: number; // 0..1 for long steps ("updating", "post")
+  power: PowerState;
+  healthLed: HealthLed;
+  capacityCpu: number;
+  allocatedCpu: number;
+}
+
+export type PodPhase = "running" | "terminating" | "pending" | "starting";
+
+export interface PodState {
+  id: Id;
+  workloadId: Id;
+  nodeId: Id | null; // null while pending
+  phase: PodPhase;
+}
+
+/** Kubernetes PodDisruptionBudget-style rule; other platforms map onto it. */
+export type DisruptionRule =
+  | { kind: "minAvailable"; value: number }
+  | { kind: "maxUnavailable"; value: number };
+
+export interface WorkloadState {
+  id: Id;
+  name: string;
+  kind: "app" | "platform"; // platform = part of the platform itself (router, registry, ...)
+  replicas: number;
+  cpuPerReplica: number;
+  disruption?: DisruptionRule;
+  colorIndex: number; // index into WORKLOAD_PALETTE
+  availableReplicas: number;
+  sloTarget?: number; // 0..1 availability target, used by challenge scoring
+}
+
+/** A control-plane component: OpenShift ClusterOperator, Cloud Foundry BOSH job, ... */
+export interface ComponentState {
+  id: Id;
+  name: string;
+  version: string;
+  available: boolean;
+  progressing: boolean;
+  degraded: boolean;
+  message?: string;
+}
+
+/** Nodes that update together: OpenShift MachineConfigPool, BOSH instance group, ... */
+export interface UpdateGroupState {
+  id: Id;
+  name: string;
+  nodeIds: Id[];
+  paused: boolean;
+  maxUnavailable: number;
+  updatedCount: number;
+  updatingCount: number;
+  degradedCount: number;
+}
+
+export type Severity = "info" | "warning" | "critical";
+
+export interface AlertState {
+  id: Id;
+  name: string; // e.g. the real alert name the platform would fire
+  severity: Severity;
+  message: string;
+  firedAtSimSeconds: number;
+  nodeId?: Id;
+}
+
+export interface PhaseInfo {
+  id: Id;
+  label: string; // e.g. "Pre-checks"
+}
+
+/** Narration shown at the bottom of the screen. Written for people new to the platform. */
+export interface Caption {
+  title: string;
+  body: string;
+  term?: { word: string; meaning: string }; // optional glossary pop-out
+}
+
+export interface DecisionOption {
+  id: Id;
+  label: string;
+  detail?: string;
+}
+
+/** Challenge mode: the simulation waits for the learner to pick an option. */
+export interface Decision {
+  id: Id;
+  prompt: string;
+  options: DecisionOption[];
+}
+
+/** Everything the scene and UI need to draw one frame. Treat as read-only. */
+export interface ClusterSnapshot {
+  simSeconds: number;
+  platformId: Id;
+  platformName: string;
+  vocabulary: PlatformVocabulary;
+  fromVersion: string;
+  toVersion: string;
+  clusterVersion: string; // what the platform currently reports
+  phases: PhaseInfo[]; // ordered, for the timeline
+  currentPhaseId: Id;
+  overallProgress: number; // 0..1
+  finished: boolean;
+  stalled: boolean; // true while the operation cannot make progress on its own
+  datacenter: { racks: RackLayout[]; servers: ServerLayout[] };
+  nodes: NodeState[];
+  workloads: WorkloadState[];
+  pods: PodState[];
+  components: ComponentState[];
+  groups: UpdateGroupState[];
+  alerts: AlertState[]; // currently firing
+  caption: Caption;
+  pendingDecision?: Decision; // set when the simulation waits for the player
+}
+
+// ---------------------------------------------------------------------------
+// Events: the stream the scene animates and the UI logs
+// ---------------------------------------------------------------------------
+
+export type SimEvent =
+  | { type: "phase-changed"; at: number; phaseId: Id }
+  | { type: "component-updated"; at: number; componentId: Id; version: string }
+  | { type: "node-lifecycle"; at: number; nodeId: Id; from: NodeLifecycle; to: NodeLifecycle }
+  | { type: "node-version"; at: number; nodeId: Id; version: string }
+  | { type: "pod-evicted"; at: number; podId: Id; fromNodeId: Id }
+  | { type: "pod-scheduled"; at: number; podId: Id; toNodeId: Id }
+  | { type: "pod-pending"; at: number; podId: Id }
+  | { type: "drain-blocked"; at: number; nodeId: Id; workloadId: Id; reason: string }
+  | { type: "alert-fired"; at: number; alert: AlertState }
+  | { type: "alert-resolved"; at: number; alertId: Id }
+  | { type: "group-updated"; at: number; groupId: Id }
+  | { type: "decision-required"; at: number; decision: Decision }
+  | { type: "caption"; at: number; caption: Caption }
+  | { type: "finished"; at: number; success: boolean };
+
+// ---------------------------------------------------------------------------
+// Player input, simulation, platform modules, lessons
+// ---------------------------------------------------------------------------
+
+export type Mode = "walkthrough" | "challenge";
+
+/** In walkthrough mode the presenter answers decisions too (e.g. "Fix: scale postgres to 2"). */
+export type PlayerAction = { type: "choose"; decisionId: Id; optionId: Id };
+
+export interface ScoreReport {
+  availabilityByWorkload: Record<Id, number>; // 0..1 over the run
+  sloMet: Record<Id, boolean>;
+  durationSimSeconds: number;
+  mistakes: { decisionId: Id; note: string }[];
+  total: number; // 0..100
+  debrief: { title: string; body: string }[];
+}
+
+export interface Simulation {
+  readonly mode: Mode;
+  snapshot(): ClusterSnapshot;
+  /** Advance the simulated clock; returns the events that happened, in order. */
+  advance(simSeconds: number): SimEvent[];
+  /** Jump to and through the next meaningful event (presenter "next step"). */
+  nextStep(): SimEvent[];
+  act(action: PlayerAction): SimEvent[];
+  score(): ScoreReport;
+}
+
+export interface PlatformVocabulary {
+  node: string; // "Node"
+  group: string; // "MachineConfigPool"
+  component: string; // "ClusterOperator"
+  drain: string; // "Drain"
+  disruptionRule: string; // "PodDisruptionBudget"
+}
+
+export interface PlatformModule {
+  id: Id; // "openshift"
+  name: string; // "OpenShift"
+  vocabulary: PlatformVocabulary;
+  createSimulation(lesson: LessonDefinition, scenarioId: Id, mode: Mode, seed: number): Simulation;
+}
+
+export interface ScenarioDefinition {
+  id: Id;
+  hotkey: string; // "1".."9"
+  title: string;
+  summary: string;
+}
+
+export interface MachineSpec {
+  id: Id;
+  name: string;
+  role: MachineRole;
+  groupId: Id;
+  rackId: Id;
+  slotU: number;
+  formFactor: FormFactor;
+  model: string;
+  capacityCpu: number;
+}
+
+export interface WorkloadSpec {
+  id: Id;
+  name: string;
+  kind: "app" | "platform";
+  replicas: number;
+  cpuPerReplica: number;
+  disruption?: DisruptionRule;
+  colorIndex: number;
+  sloTarget?: number;
+}
+
+export interface ClusterSpec {
+  fromVersion: string;
+  toVersion: string;
+  channel?: string;
+  racks: RackLayout[];
+  machines: MachineSpec[];
+  groups: { id: Id; name: string; maxUnavailable: number; paused?: boolean }[];
+  workloads: WorkloadSpec[];
+}
+
+export interface LessonDefinition {
+  id: Id;
+  title: string;
+  platformId: Id;
+  summary: string;
+  available: boolean; // false = shown as "coming soon" on the title screen
+  scenarios: ScenarioDefinition[];
+  cluster: ClusterSpec;
+}
+
+// ---------------------------------------------------------------------------
+// Shared look: scene and UI must use these so colors mean the same thing everywhere
+// ---------------------------------------------------------------------------
+
+/** Color-blind-safe workload colors (Okabe-Ito, then Tol muted). Always pair with a label. */
+export const WORKLOAD_PALETTE = [
+  "#E69F00",
+  "#56B4E9",
+  "#009E73",
+  "#F0E442",
+  "#0072B2",
+  "#D55E00",
+  "#CC79A7",
+  "#88CCEE",
+  "#DDCC77",
+  "#AA4499",
+] as const;
+
+/** Node status colors; every status also gets an icon/text in the UI. */
+export const STATUS_COLORS = {
+  oldVersion: "#5B8DEF",
+  newVersion: "#3BC98A",
+  cordoned: "#F2B233",
+  working: "#F2B233",
+  failed: "#E5484D",
+  off: "#3A3F4B",
+} as const;
