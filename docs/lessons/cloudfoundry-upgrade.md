@@ -51,8 +51,9 @@ Apps (workloads on Diego cells, memory in GB, each a palette color): `storefront
 **`legacy-billing` 1 instance** (the singleton). Diego cell memory capacity is config (default
 leaves ~25% headroom foundation-wide; scenario 3 shrinks it).
 
-Versions: Ops Manager 3.3.11 → 11.0.4, EAR 10.4.11 → 11.0.5, stemcell old → new (strings from
-config; don't name the stemcell line). Sim timings: Ops Manager VM swap ~15 min, Director ~10
+Versions: Ops Manager 3.3.11 → 11.0.4, EAR 10.4.11 → 11.0.5 (a valid one-step Upgrade Planner
+path), stemcell previous Jammy ESM build → Jammy 1.9073 (old build number from config).
+Watch times use the EAR tile default (30 s – 5 min). Sim timings: Ops Manager VM swap ~15 min, Director ~10
 min, per VM recreate ~4 min + job start/watch, Diego evacuation up to 600 s, Gorouter drain 20 s
 (+ up to 900 s), all lesson settings.
 
@@ -65,8 +66,9 @@ min, per VM recreate ~4 min + job start/watch, Diego evacuation up to 600 s, Gor
    old VM removed. Caption: never roll back by restarting the old VM.
 3. **Import tiles and stemcells** — the tile list shows EAR 11.0.5 staged; stemcell library.
 4. **Review Pending Changes** — a screen listing products (BOSH Director always included, EAR
-   selected), errands, and a short diff summary ("stemcell changed → every VM will be
-   recreated").
+   selected), the errands for this run (Push Usage Service flagged with its known issue), the
+   leaf-certificate rotation checkbox, and a short diff summary ("stemcell changed → every VM
+   will be recreated").
 5. **Apply Changes: BOSH Director** — Director VM updated.
 6. **Apply Changes: EAR** — instance groups in the EAR order. For each group: canary VM(s) in
    the first AZ, then AZ by AZ with max in flight; each VM goes pre-stop → drain → stop →
@@ -102,12 +104,22 @@ facts file (`Updating instance diego_cell: diego_cell/<id> (0) (canary)`, `execu
    value after adding spare cells; show the time saved vs. headroom used (Broadcom's 200-cell
    example in the caption).
 7. **Version traps** (challenge-focused) — choosing EAR 11.0.0 is refused with the release-note
-   warning; skipping an EAR minor is refused; the Ops Manager jump upgrade is allowed.
+   warning; jumping 10.2 → 11.0 is refused (the Upgrade Planner path goes through 10.4.11);
+   10.4.11 → 11.0.5 and the Ops Manager jump upgrade are allowed.
+8. **The errand that runs for hours** — Push Usage Service left selected in EAR 11.0.5 runs for
+   hours after the deploy (known issue); deselecting it in Review Pending Changes avoids it.
+
+When Apply Changes fails (scenarios 2 and 5) the UI shows a Change Log entry (status FAILED,
+action per product) whose log ends with the BOSH error; captions explain that pending changes are
+kept for the retry, that a failed recreate resumes where it stopped, and that Revert is not a
+software rollback.
 
 ## Challenge mode decisions (scored)
 
 - Pre-checks: start without a BBR backup / export → allowed but a mistake in the debrief (and
-  scenario 5 becomes much harder to recover from).
+  scenario 5 becomes much harder to recover from). Running the BBR backup during business hours
+  costs a little SLO for the Cloud Controller API (unavailable during the backup lock).
+- Review Pending Changes: deselect the Push Usage Service errand (saves hours, best) vs leave it.
 - Target versions: pick EAR 11.0.5 (correct) vs 11.0.0 (refused, mistake) vs skipping a minor.
 - Diego max in flight: default 4% / 1 / 20%; too high with low headroom causes DOWN instances.
 - Capacity warning at pre-check: add cells first (best) vs proceed.

@@ -19,12 +19,21 @@ fact in captions.
   3.3 (latest 3.3.11).
 - **Default lesson:** Ops Manager 3.3.11 → 11.0.4 and EAR 10.4.11 → 11.0.5. That 11.0 is the
   next EAR minor after 10.4 is implied by the version list but UNCONFIRMED; keep it in config.
-- Stemcell line used by EAR 11.0 is UNCONFIRMED (open-source cf-deployment v62 uses
-  `ubuntu-noble` 1.715). Show stemcell versions from config without claiming the line.
+- Stemcells: EAR 10.4 and 11.0 ship on **Ubuntu Jammy**, now Broadcom's **ESM** builds numbered
+  above 1.9000 (latest **1.9073**); since Ops Manager 11.0 the open-source Jammy stemcell isn't
+  shipped. (Open-source cf-deployment v62 uses Noble — not relevant to this lesson.) Show the new
+  stemcell as "Jammy 1.9073"; the old build number is config (don't invent one in captions).
+- EAR 11.0 and 10.4 both work with Ops Manager 11.0 or 3.3 (Upgrade Planner).
 
 ## Version rules
 
-- "Do not skip minor versions when upgrading Elastic Application Runtime."
+- Docs: "Do not skip minor versions when upgrading Elastic Application Runtime." But the
+  **Upgrade Planner** (Broadcom's tool, authoritative for real paths) gives:
+  TAS 6.0.30 → 10.2.21 → 10.4.11 → 11.0.5 (skips 10.0 and 10.3); 10.3.7 → 10.4.11 → 11.0.5;
+  **10.4.11 → 11.0.5 in one step**. Each EAR hop is its own Apply Changes. The lesson treats the
+  Planner path as the rule: going 10.2 → 11.0 directly is refused; 10.4.11 → 11.0.5 is valid.
+- Planner phases for a foundation on OM 3.3.11 + EAR 10.2.21: phase 1 = OM 11.0.4, then EAR
+  10.4.11, Apply Changes; phase 2 = EAR 11.0.5, Apply Changes.
 - Ops Manager can be **jump-upgraded** to 11.0 from v2.5+, but must pass through v2.10.51 if
   starting below it.
 - Open-source cf-deployment: "No major version must be skipped."
@@ -48,14 +57,19 @@ fact in captions.
 
 ## Foundation upgrade sequence (Ops Manager)
 
-1. Upgrade service tiles to versions compatible with the new Ops Manager (not runtime tiles yet).
+1. Upgrade service tiles to versions compatible with the new Ops Manager ("Do not upgrade
+   runtime tiles, such as Elastic Application Runtime… at this time").
 2. Export the installation.
-3. Deploy the new Ops Manager VM (vSphere: the `ops-manager-vsphere` OVA) and **import** the
-   installation. **Do not roll back by restarting the old Ops Manager VM.**
+3. **Power off** the old Ops Manager VM, deploy the new one (vSphere: `ops-manager-vsphere-VERSION.ova`,
+   not the `vcf` one), choose **Import Existing Installation** and enter the decryption
+   passphrase. **Do not roll back by restarting the old Ops Manager VM.**
 4. Import the new tiles (EAR 11.0.5) and stemcells (Stemcell Library; each product is tied to
    one stemcell line; floating stemcells move within a line only).
-5. **Review Pending Changes**: shows diffs of the manifest, runtime configs, CPI and cloud
-   configs; the admin selects products and errands.
+5. **Review Pending Changes**: the admin selects which tiles deploy (BOSH Director always;
+   required dependencies must be included), which errands run this time, "See Changes" diffs
+   (manifest, runtime configs, CPI and cloud configs) and the "Rotate All Non-Configurable Leaf
+   Certificates" checkbox. Tile colors: green ready, orange incomplete, red pending delete. A tile
+   without its stemcell shows "Missing stemcell(s)" / "Stemcell(s) out of date" and can't deploy.
 6. **Apply Changes** — "applies upgrades to all tiles in a single transaction"; "transmits
    pending changes to BOSH"; the **BOSH Director is always included** and goes first (how the
    Director VM updates itself is UNCONFIRMED — keep it generic). Then each tile is a BOSH
@@ -82,12 +96,20 @@ keep them in lesson config.
   in the current availability zone." Order: bootstrap instance, rest of its AZ, then other AZs
   alphabetically. `max_in_flight` = non-canary instances in parallel **per AZ**; a percentage is
   computed per AZ and is never less than 1.
-- Ops Manager sets max in flight per job (Resource Config / API `max_in_flight`: integer,
-  percent or "default"). **Diego Cell default: 4%.** Whether Ops Manager exposes `canaries` or
-  `serial` is UNCONFIRMED — show canaries as BOSH behavior, not as an Ops Manager setting.
+- Ops Manager max in flight is set per job through the API
+  (`PUT /api/v0/staged/products/{guid}/max_in_flight`: integer, percent or "default") or
+  `om configure-product` (`resource-config: <job>: max_in_flight`). A Resource Config UI field
+  is UNCONFIRMED — present it as the API/om setting. EAR 11.0 defaults: **Diego Cell 4%**;
+  cloud_controller, doppler, loggregator_trafficcontroller and router **15%** (was 1; still 1
+  at 2 instances); other jobs use tile defaults (UNCONFIRMED values).
+- Canaries have no UI field; only via the manifest overrides API
+  (`PUT /api/v0/staged/products/{guid}/overrides` with `{"section":"update","data":{"canaries":N}}`).
+  The default canary count is UNCONFIRMED — the lesson uses 1 (config) and captions don't claim
+  a number. Tile metadata defaults `serial: true`.
 - **Watch time** (`canary_watch_time`, `update_watch_time`, ranges like `30000-1200000` ms):
   after `monit start`, wait the low value, then poll until the jobs report `running` or the high
-  value passes. cf-deployment: canaries 30 s–20 min, others 5 s–20 min.
+  value passes. **Tile default (EAR): 30000-300000 ms (30 s – 5 min) for both.**
+  (Open-source cf-deployment uses 30 s / 5 s – 20 min.)
 - **A failure stops the deploy**: the first failed instance (canary or not) stops new work;
   in-flight instances finish, then the task errors. Later instances and groups aren't touched,
   post-deploy doesn't run. Already-updated instances **stay on the new version** (mixed state);
@@ -159,3 +181,41 @@ keep them in lesson config.
   instances down within 600 s). On vSphere it **can't recover VMs on a failed ESXi host unless
   vSphere HA is on**.
 - `bosh instances` states: running, failing, starting, stopped, unknown, unresponsive agent.
+
+## Errands (EAR 11.0)
+
+- Post-deploy errands run "after the product installs but before Tanzu Operations Manager makes
+  the product available for use". Order: Smoke Test, Usage Service, Offline Docs, Apps Manager,
+  Notifications, Notifications UI, App Autoscaler, App Autoscaler Smoke Test, Metric Registrar
+  Smoke Test, NFS Broker, SMB Broker, Rotate CC Database Key.
+- Each errand can be On/Off in the tile's Errands pane (saved) or for one run in Review Pending
+  Changes. Ops Manager runs all by default. Broadcom recommends Apps Manager Off after its first
+  deploy and turning off unused post-deploy errands to save upgrade time.
+- **Known issue:** the Push Usage Service errand "can run for hours" in EAR 11.0.0–11.0.5 and
+  10.4.6–10.4.11; workaround: deselect it in Review Pending Changes.
+
+## When Apply Changes fails (Ops Manager)
+
+- **Change Log** page: each Apply Changes with STATUS, per-product ACTION (ADDED, UPDATED,
+  DELETED, NO CHANGES, FAILED) and a LOGS button for the full **Installation Log**, which carries
+  the BOSH task output (e.g. "Error: 'mysql_monitor/<uuid> (0)' is not running after update.
+  Review logs for failed jobs: replication-canary."); some failures only show "Exited with 1".
+  Exact UI banner wording is UNCONFIRMED.
+- Pending changes are **retained** for the next deployment. Retry: "Click Install or Review
+  Pending Changes, then click Apply Changes again, and the system might resolve a problem on its
+  own." Since OM 3.3 a failed recreate resumes where it stopped ("VM Recreate Threshold", 24 h).
+  Optional "Enable bosh deploy retries" (up to 5).
+- The dashboard's **Revert** discards staged changes back to the last successful installation —
+  it is **not** a software rollback.
+
+## Backups and other timing notes (Ops Manager / EAR)
+
+- BBR: `bbr director … pre-backup-check` / `backup`; `bbr deployment --deployment cf-… pre-backup-check`
+  / `backup` (EAR Backup Restore Node set to 1 instance). EAR backups take "a few minutes to
+  several hours", and **Cloud Controller is unavailable during the backup lock** (cf push etc.).
+- A fresh EAR install "generally takes a minimum of 90 minutes".
+- EAR Networking pane: "Gorouter drain timeout" (default 900 s), load balancer healthy /
+  unhealthy thresholds (defaults UNCONFIRMED); after a restart the router answers health checks
+  with 503 for 20 s while preloading routes.
+- App Containers pane: "Maximum in-flight container starts" (default 200; 0 = no limit).
+  No tile field for the evacuation timeout was found (UNCONFIRMED).
