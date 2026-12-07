@@ -533,7 +533,7 @@ export function drawHostPlate(
 }
 
 export function createVmBlockTexture(anisotropy: number): DynamicCanvasTexture {
-  const canvas = makeCanvas(512, 256);
+  const canvas = makeCanvas(768, 256);
   const ctx = canvas.getContext("2d")!;
   const texture = finalizeTexture(canvas, anisotropy);
   return { canvas, ctx, texture };
@@ -560,7 +560,7 @@ export function drawVmBlockPlate(
     lifecycle !== "failed";
 
   ctx.fillStyle = isFailed ? "#2c0b10" : isDimmed ? "#0b111c" : "#101929";
-  roundRect(ctx, 3, 3, w - 6, h - 6, 18);
+  roundRect(ctx, 4, 4, w - 8, h - 8, 20);
   ctx.fill();
 
   ctx.strokeStyle = isFailed
@@ -570,22 +570,22 @@ export function drawVmBlockPlate(
       : isNewVersion
         ? STATUS_COLORS.newVersion
         : "#475569";
-  ctx.lineWidth = 8;
+  ctx.lineWidth = 10;
   ctx.stroke();
 
-  // Top half: VM instance name (large bold typography for 16px+ legibility in workers preset)
-  const nameFontPx = name.length > 22 ? 72 : name.length > 14 ? 92 : 116;
+  // Top band (~60% height): full VM instance name sized for >= 14px tall glyphs in 1080p room view
+  const nameFontPx = name.length > 26 ? 142 : name.length > 18 ? 150 : 158;
   ctx.fillStyle = isFailed ? "#fee2e2" : isDimmed ? "#cbd5e1" : "#ffffff";
   ctx.font = `800 ${nameFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(name, w * 0.5, 68, w - 28);
+  ctx.fillText(name, w * 0.5, 78, w - 28);
 
-  // Bottom half: Version badge pill (old/new colors)
-  const pillX = 16;
-  const pillY = 128;
-  const pillW = w - 32;
-  const pillH = 112;
+  // Bottom band: high-contrast version badge pill (old/new colors)
+  const pillX = 20;
+  const pillY = 154;
+  const pillW = w - 40;
+  const pillH = 86;
   const badgeColor = isFailed
     ? "#7f1d1d"
     : isDimmed
@@ -598,13 +598,13 @@ export function drawVmBlockPlate(
   roundRect(ctx, pillX, pillY, pillW, pillH, 14);
   ctx.fill();
 
-  const checkReserve = isNewVersion && !isFailed && !isDimmed ? 56 : 0;
+  const checkReserve = isNewVersion && !isFailed && !isDimmed ? 64 : 0;
   if (checkReserve > 0) {
-    const cx = pillX + 34;
+    const cx = pillX + 38;
     const cy = pillY + pillH * 0.5;
-    const s = 16;
+    const s = 15;
     ctx.strokeStyle = "#04110b";
-    ctx.lineWidth = 9;
+    ctx.lineWidth = 10;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     ctx.beginPath();
@@ -614,13 +614,83 @@ export function drawVmBlockPlate(
     ctx.stroke();
   }
 
-  const verFontPx = version.length > 10 ? 86 : 110;
+  const verFontPx = version.length > 10 ? 74 : 84;
   ctx.fillStyle = isFailed ? "#fecaca" : isDimmed ? "#cbd5e1" : "#040a14";
   ctx.font = `800 ${verFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   const textCenterX = pillX + checkReserve + (pillW - checkReserve) * 0.5;
-  ctx.fillText(version, textCenterX, pillY + pillH * 0.54, pillW - checkReserve - 20);
+  ctx.fillText(version, textCenterX, pillY + pillH * 0.53, pillW - checkReserve - 24);
+
+  texture.needsUpdate = true;
+}
+
+export function createFollowMarkerTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(600, 128);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawFollowMarkerTag(
+  target: DynamicCanvasTexture,
+  stepText: string,
+  tone: "working" | "failed" | "info",
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const bg =
+    tone === "failed"
+      ? "#380a11"
+      : tone === "info"
+        ? "#0c1f38"
+        : "#241904";
+  const border =
+    tone === "failed"
+      ? STATUS_COLORS.failed
+      : tone === "info"
+        ? "#38bdf8"
+        : STATUS_COLORS.working;
+  const fg =
+    tone === "failed"
+      ? "#fee2e2"
+      : tone === "info"
+        ? "#e0f2fe"
+        : "#fef08a";
+
+  const boxH = 98;
+  ctx.fillStyle = bg;
+  roundRect(ctx, 6, 4, w - 12, boxH, 18);
+  ctx.fill();
+
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 7;
+  ctx.stroke();
+
+  // Downward pointer arrow so the floating step label clearly points to the active host/VM
+  ctx.fillStyle = border;
+  ctx.beginPath();
+  ctx.moveTo(w * 0.5 - 18, boxH + 4);
+  ctx.lineTo(w * 0.5 + 18, boxH + 4);
+  ctx.lineTo(w * 0.5, h - 2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Bright beacon dot on the left
+  ctx.fillStyle = border;
+  ctx.beginPath();
+  ctx.arc(40, 4 + boxH * 0.5, 13, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = fg;
+  ctx.font = "800 50px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(stepText, w * 0.5 + 14, 4 + boxH * 0.52, w - 96);
 
   texture.needsUpdate = true;
 }
