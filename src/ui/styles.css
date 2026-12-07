@@ -629,6 +629,10 @@
   align-self: start;
 }
 
+.hud-panel:not(.hud-panel-collapsed) .hud-panel-header-extra {
+  display: none;
+}
+
 .hud-panel-collapsed .hud-panel-body,
 .hud-panel-collapsed .hud-panel-header-extra {
   display: none;
@@ -669,6 +673,8 @@
   font-weight: 800;
   letter-spacing: 0.01em;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hud-panel-body {

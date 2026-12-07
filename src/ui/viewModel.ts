@@ -323,7 +323,7 @@ export function summarizeControlPlane(snapshot: ClusterSnapshot): ControlPlaneSu
     (n) => n.role === "control-plane" && (n.lifecycle === "failed" || n.power === "faulted"),
   );
   const cpNodeProgressing = snapshot.nodes.some(
-    (n) => n.role === "control-plane" && (n.lifecycle !== "ready" || !n.schedulable),
+    (n) => n.role === "control-plane" && n.lifecycle !== "ready",
   );
 
   let assessmentLabel = "Waiting";
@@ -396,8 +396,10 @@ function summarizeNodeRow(
 ): NodeRowViewModel {
   const isTargetVersion = node.version === snapshot.toVersion;
   const isFailed = node.lifecycle === "failed" || node.power === "faulted";
-  const isCompleted = isTargetVersion && node.lifecycle === "ready" && node.schedulable && !isFailed;
-  const isProgressing = !isFailed && !isCompleted && (node.lifecycle !== "ready" || !node.schedulable);
+  const isCordoned =
+    node.role === "control-plane" ? node.lifecycle !== "ready" : !node.schedulable;
+  const isCompleted = isTargetVersion && node.lifecycle === "ready" && !isCordoned && !isFailed;
+  const isProgressing = !isFailed && !isCompleted && (node.lifecycle !== "ready" || isCordoned);
 
   let assessmentKey: NodeRowViewModel["assessmentKey"] = "outdated";
   let assessmentLabel = "Outdated";

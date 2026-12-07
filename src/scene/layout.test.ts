@@ -275,8 +275,8 @@ describe("scene/layout", () => {
     const pxPerWorldUnit = 1080 / visibleHeightWorld;
     const plateWorldHeight = Math.max(w0.chassisHeight * 0.94, 0.286);
     const platePxHeight = plateWorldHeight * pxPerWorldUnit;
-    // Version text cap height is ~34% of the 216px canvas (102px font * 0.72 / 216)
-    const versionGlyphPx = platePxHeight * (102 * 0.72 / 216);
+    // Version text cap height is ~32% of the 216px canvas (96px font * 0.72 / 216)
+    const versionGlyphPx = platePxHeight * (96 * 0.72 / 216);
 
     expect(versionGlyphPx).toBeGreaterThanOrEqual(16);
     // Framing stays focused on occupied U range, not full 42U height

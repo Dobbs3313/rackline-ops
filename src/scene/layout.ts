@@ -627,7 +627,7 @@ export function computePresetCameraFraming(
       box.set(new THREE.Vector3(-4, 1.5, -1), new THREE.Vector3(4, 5, 1.5));
     }
     const sizeY = box.max.y - box.min.y;
-    return frameBox(box, aspect, 1.18, 5, 8, -sizeY * 0.08);
+    return frameBox(box, aspect, 1.32, 5, 8, -sizeY * 0.08);
   }
 
   const targetRoles =
@@ -703,7 +703,7 @@ export function computePresetCameraFraming(
       ),
     );
     const sizeY = box.max.y - box.min.y;
-    return frameBox(box, aspect, 1.22, -4, 7, -sizeY * 0.08);
+    return frameBox(box, aspect, 1.38, -4, 7, -sizeY * 0.08);
   }
 
   const sizeY = box.max.y - box.min.y;

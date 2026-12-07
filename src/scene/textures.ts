@@ -300,13 +300,13 @@ export function drawNodePlate(
   ctx.fill();
 
   // Draw crisp checkmark badge on the left edge of the pill when on new version
-  const checkReserve = isNewVersion ? (is1U ? 42 : 46) : 0;
+  const checkReserve = isNewVersion ? (is1U ? 42 : 52) : 0;
   if (isNewVersion) {
-    const cx = badgeX + (is1U ? 24 : 28);
+    const cx = badgeX + (is1U ? 24 : 26);
     const cy = h * 0.5;
-    const s = is1U ? 14 : 16;
+    const s = is1U ? 14 : 14;
     ctx.strokeStyle = isOff ? "#94a3b8" : "#04110b";
-    ctx.lineWidth = is1U ? 8 : 9;
+    ctx.lineWidth = is1U ? 8 : 8.5;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     ctx.beginPath();
@@ -316,7 +316,7 @@ export function drawNodePlate(
     ctx.stroke();
   }
 
-  const verFontPx = is1U ? 82 : 102;
+  const verFontPx = is1U ? 82 : 96;
   ctx.fillStyle = isOff ? "#cbd5e1" : "#040a14";
   ctx.font = `800 ${verFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.textAlign = "center";

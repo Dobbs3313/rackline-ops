@@ -973,7 +973,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
   function renderGroups(snapshot: ClusterSnapshot): void {
     const groupPlural = pluralize(snapshot.vocabulary.group);
     const nodeSingular = snapshot.vocabulary.node;
-    rightTitle.textContent = `${groupPlural} & Health`;
+    rightTitle.textContent = groupPlural;
     groupsHeadingText.textContent = `${groupPlural} (${pluralize(nodeSingular)})`;
 
     const groups = summarizeGroups(snapshot);
