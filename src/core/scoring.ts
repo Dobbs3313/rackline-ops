@@ -10,6 +10,14 @@ export interface DebriefEntry {
   body: string;
 }
 
+export interface AvailabilityTrackerOptions {
+  /**
+   * "quorum": 100% up while availableReplicas >= requiredHealthyReplicas (Kubernetes/OpenShift).
+   * "instance-ratio": fractional uptime availableReplicas / replicas (Diego app instances).
+   */
+  mode?: "quorum" | "instance-ratio";
+}
+
 /**
  * Integrates per-workload availability over simulated time and produces
  * platform-neutral SLO evaluations and score reports.
@@ -17,8 +25,10 @@ export interface DebriefEntry {
 export class AvailabilityTracker {
   private totalTrackedSeconds = 0;
   private availableSecondsByWorkload = new Map<Id, number>();
+  private readonly availabilityMode: "quorum" | "instance-ratio";
 
-  constructor(workloads: readonly WorkloadState[]) {
+  constructor(workloads: readonly WorkloadState[], options: AvailabilityTrackerOptions = {}) {
+    this.availabilityMode = options.mode ?? "quorum";
     for (const w of workloads) {
       this.availableSecondsByWorkload.set(w.id, 0);
     }
@@ -44,9 +54,14 @@ export class AvailabilityTracker {
     this.totalTrackedSeconds += dt;
     for (const w of workloads) {
       const prev = this.availableSecondsByWorkload.get(w.id) ?? 0;
-      const needed = this.requiredHealthyReplicas(w);
-      const isAvailable = needed === 0 || w.availableReplicas >= needed;
-      this.availableSecondsByWorkload.set(w.id, prev + (isAvailable ? dt : 0));
+      if (this.availabilityMode === "instance-ratio") {
+        const ratio = w.replicas <= 0 ? 1 : Math.max(0, Math.min(1, w.availableReplicas / w.replicas));
+        this.availableSecondsByWorkload.set(w.id, prev + ratio * dt);
+      } else {
+        const needed = this.requiredHealthyReplicas(w);
+        const isAvailable = needed === 0 || w.availableReplicas >= needed;
+        this.availableSecondsByWorkload.set(w.id, prev + (isAvailable ? dt : 0));
+      }
     }
   }
 
@@ -54,8 +69,12 @@ export class AvailabilityTracker {
     const out: Record<Id, number> = {};
     for (const w of workloads) {
       if (this.totalTrackedSeconds <= 0) {
-        const needed = this.requiredHealthyReplicas(w);
-        out[w.id] = needed === 0 || w.availableReplicas >= needed ? 1 : 0;
+        if (this.availabilityMode === "instance-ratio") {
+          out[w.id] = w.replicas <= 0 ? 1 : Math.max(0, Math.min(1, w.availableReplicas / w.replicas));
+        } else {
+          const needed = this.requiredHealthyReplicas(w);
+          out[w.id] = needed === 0 || w.availableReplicas >= needed ? 1 : 0;
+        }
       } else {
         const up = this.availableSecondsByWorkload.get(w.id) ?? 0;
         out[w.id] = Math.max(0, Math.min(1, up / this.totalTrackedSeconds));
