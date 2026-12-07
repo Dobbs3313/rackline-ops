@@ -157,6 +157,10 @@ describe("OpenShiftSimulation", () => {
 
   it("stalls scenario 2 on PDB, progresses masters, fires MCCDrainError at 1h, and compares fixes", () => {
     const simScale = createSimulation("openshift-upgrade", "pdb-blocks-drain", "walkthrough", 10);
+    runUntilStop(simScale, 5_000, 15);
+    expect(simScale.snapshot().pendingDecision?.id).toBe("precheck-pdb-risk");
+    simScale.act({ type: "choose", decisionId: "precheck-pdb-risk", optionId: "proceed-anyway" });
+
     const run = runUntilStop(simScale, 25_000, 15);
     const stalledSnap = simScale.snapshot();
 
@@ -185,7 +189,8 @@ describe("OpenShiftSimulation", () => {
     expect(mccAlertEv).toBeDefined();
     expect(mccAlertEv!.at - drainStartEv!.at).toBe(3600);
     expect(mccAlertEv!.alert.message).toContain("1h0m0s");
-    expect(stalledSnap.alerts.some((a) => a.name === "PodDisruptionBudgetLimit")).toBe(true);
+    expect(stalledSnap.alerts.some((a) => a.name === "PodDisruptionBudgetAtLimit")).toBe(true);
+    expect(stalledSnap.alerts.some((a) => a.name === "PodDisruptionBudgetLimit")).toBe(false);
     expect(stalledSnap.groups.find((g) => g.id === "worker")?.degradedCount).toBe(1);
 
     // Advancing further while stalled makes zero progress.
@@ -203,6 +208,8 @@ describe("OpenShiftSimulation", () => {
 
     // Fix 2: Relax PDB to minAvailable 0 -> finishes, but causes brief postgres outage & lower score.
     const simRelax = createSimulation("openshift-upgrade", "pdb-blocks-drain", "walkthrough", 10);
+    runUntilStop(simRelax, 5_000, 15);
+    simRelax.act({ type: "choose", decisionId: "precheck-pdb-risk", optionId: "proceed-anyway" });
     runUntilStop(simRelax, 25_000, 15);
     simRelax.act({ type: "choose", decisionId: "resolve-pdb-drain", optionId: "relax-pdb-0" });
     runUntilStop(simRelax, 25_000, 30);
@@ -427,9 +434,18 @@ describe("OpenShiftSimulation", () => {
     expect(sim.snapshot().finished).toBe(true);
     expect(steps).toBeLessThan(200);
 
-    // Scenario 2 reaches the 1h MCCDrainError decision cleanly via nextStep() as well.
+    // Scenario 2 reaches pre-check PDB decision, then 1h MCCDrainError decision cleanly via nextStep().
     const sim2 = createSimulation("openshift-upgrade", "pdb-blocks-drain", "walkthrough", 2);
     let steps2 = 0;
+    while (!sim2.snapshot().stalled && !sim2.snapshot().finished && steps2 < 300) {
+      const ev = sim2.nextStep();
+      if (ev.length === 0) break;
+      steps2++;
+    }
+    expect(sim2.snapshot().stalled).toBe(true);
+    expect(sim2.snapshot().pendingDecision?.id).toBe("precheck-pdb-risk");
+
+    sim2.act({ type: "choose", decisionId: "precheck-pdb-risk", optionId: "proceed-anyway" });
     while (!sim2.snapshot().stalled && !sim2.snapshot().finished && steps2 < 300) {
       const ev = sim2.nextStep();
       if (ev.length === 0) break;

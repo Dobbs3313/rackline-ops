@@ -22,7 +22,7 @@ export const OPENSHIFT_UPGRADE_LESSON: LessonDefinition = {
       hotkey: "2",
       title: "PDB blocks a drain",
       summary:
-        "postgres (1 replica, minAvailable: 1) blocks worker-0 drain until MCCDrainError fires at 1h; scale up or relax the PDB.",
+        "postgres (1 replica, minAvailable: 1) fires PodDisruptionBudgetAtLimit at pre-check and blocks worker-0 drain until MCCDrainError at 1h.",
     },
     {
       id: "insufficient-capacity",
