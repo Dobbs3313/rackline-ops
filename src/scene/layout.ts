@@ -14,30 +14,30 @@ import type {
 // World geometry constants (world units ~ stylized meters)
 // ---------------------------------------------------------------------------
 
-export const RACK_WIDTH = 2.48;
-export const RACK_INNER_WIDTH = 2.22;
-export const RACK_DEPTH = 1.46;
-export const RACK_SPACING = 3.08;
-export const PLINTH_HEIGHT = 0.26;
-export const HEADER_HEIGHT = 0.38;
-export const U_HEIGHT = 0.115;
+export const RACK_WIDTH = 2.10;
+export const RACK_INNER_WIDTH = 1.88;
+export const RACK_DEPTH = 1.36;
+export const RACK_SPACING = 2.38;
+export const PLINTH_HEIGHT = 0.24;
+export const HEADER_HEIGHT = 0.36;
+export const U_HEIGHT = 0.165;
 
 export const SERVER_DEPTH = RACK_DEPTH * 0.88;
 export const SERVER_FRONT_Z = RACK_DEPTH * 0.5 + 0.015;
 
-export const POD_SIZE = 0.122;
-export const POD_SPACING_X = 0.156;
-export const POD_SPACING_Z = 0.155;
-export const MAX_PODS_PER_ROW = 13;
+export const POD_SIZE = 0.185;
+export const POD_SPACING_X = 0.225;
+export const POD_SPACING_Z = 0.225;
+export const MAX_PODS_PER_ROW = 7;
 
-export const POD_SHELF_DEPTH = 0.38;
-export const POD_SHELF_THICKNESS = 0.022;
-export const POD_SHELF_Z = SERVER_FRONT_Z + 0.24;
+export const POD_SHELF_DEPTH = 0.52;
+export const POD_SHELF_THICKNESS = 0.024;
+export const POD_SHELF_Z = SERVER_FRONT_Z + 0.28;
 
-export const PENDING_PAD_WIDTH = 2.05;
-export const PENDING_PAD_DEPTH = 1.72;
-export const PENDING_OFFSET_X = 2.68;
-export const PENDING_Z = 0.52;
+export const PENDING_PAD_WIDTH = 1.65;
+export const PENDING_PAD_DEPTH = 1.50;
+export const PENDING_OFFSET_X = 2.15;
+export const PENDING_Z = 0.45;
 
 export const CAMERA_FOV_DEG = 42;
 
@@ -196,7 +196,7 @@ export function pickAutoFollowNodeId(
 }
 
 // ---------------------------------------------------------------------------
-// Rack, Server, Pod, and Pending spatial placement
+// Rack, Server, Blanking Panel, Pod, and Pending spatial placement
 // ---------------------------------------------------------------------------
 
 export interface RackPlacement {
@@ -205,6 +205,8 @@ export interface RackPlacement {
   baseY: number;
   innerBottomY: number;
   totalHeight: number;
+  occupiedMinY: number;
+  occupiedMaxY: number;
 }
 
 export interface ServerPlacement {
@@ -213,10 +215,19 @@ export interface ServerPlacement {
   centerX: number;
   centerY: number;
   bottomY: number;
+  topY: number;
   chassisHeight: number;
   frontZ: number;
   shelfCenterY: number;
   shelfCenterZ: number;
+}
+
+export interface BlankingPanelPlacement {
+  rackId: Id;
+  startU: number;
+  spanU: number;
+  centerY: number;
+  height: number;
 }
 
 export interface DatacenterLayout {
@@ -224,8 +235,60 @@ export interface DatacenterLayout {
   rackById: Map<Id, RackPlacement>;
   servers: ServerPlacement[];
   serverById: Map<Id, ServerPlacement>;
+  blankingPanels: BlankingPanelPlacement[];
   pendingOrigin: THREE.Vector3;
   bounds: THREE.Box3;
+}
+
+/**
+ * Subdivide unused U slots in a rack into standard 1U–4U blanking panels
+ * so racks look populated rather than hollow.
+ */
+export function computeRackBlankingPanels(
+  rack: RackLayout,
+  serversInRack: readonly ServerLayout[],
+): BlankingPanelPlacement[] {
+  const heightU = Math.max(4, rack.heightU || 42);
+  const occupied = new Uint8Array(heightU + 1);
+
+  for (const s of serversInRack) {
+    const spanU = s.formFactor === "2U" ? 2 : 1;
+    const startU = clamp(Math.round(s.slotU), 1, Math.max(1, heightU - spanU + 1));
+    for (let u = startU; u < startU + spanU && u <= heightU; u++) {
+      occupied[u] = 1;
+    }
+  }
+
+  const panels: BlankingPanelPlacement[] = [];
+  let u = 1;
+  while (u <= heightU) {
+    if (occupied[u] === 1) {
+      u++;
+      continue;
+    }
+    let runEnd = u;
+    while (runEnd + 1 <= heightU && occupied[runEnd + 1] === 0) {
+      runEnd++;
+    }
+    let cursor = u;
+    while (cursor <= runEnd) {
+      const rem = runEnd - cursor + 1;
+      const chunk = rem >= 4 ? 4 : rem >= 2 ? 2 : 1;
+      const bottomY = PLINTH_HEIGHT + (cursor - 1) * U_HEIGHT;
+      const slotHeight = chunk * U_HEIGHT;
+      panels.push({
+        rackId: rack.id,
+        startU: cursor,
+        spanU: chunk,
+        centerY: bottomY + slotHeight * 0.5,
+        height: slotHeight * 0.94,
+      });
+      cursor += chunk;
+    }
+    u = runEnd + 1;
+  }
+
+  return panels;
 }
 
 export function computeDatacenterLayout(
@@ -244,7 +307,7 @@ export function computeDatacenterLayout(
     sortedRacks.length > 0 ? (sortedRacks.length - 1) * RACK_SPACING : 0;
   const totalRowWidth = rackSpan + PENDING_OFFSET_X;
   const firstRackX =
-    sortedRacks.length > 0 ? -totalRowWidth * 0.5 + 0.35 : -PENDING_OFFSET_X * 0.5;
+    sortedRacks.length > 0 ? -totalRowWidth * 0.5 + 0.25 : -PENDING_OFFSET_X * 0.5;
 
   const rackPlacements: RackPlacement[] = [];
   const rackById = new Map<Id, RackPlacement>();
@@ -260,24 +323,16 @@ export function computeDatacenterLayout(
       baseY: 0,
       innerBottomY: PLINTH_HEIGHT,
       totalHeight,
+      occupiedMinY: PLINTH_HEIGHT,
+      occupiedMaxY: totalHeight,
     };
     rackPlacements.push(placement);
     rackById.set(rack.id, placement);
   }
 
-  const lastRackX =
-    rackPlacements.length > 0
-      ? rackPlacements[rackPlacements.length - 1]!.centerX
-      : -PENDING_OFFSET_X * 0.5;
-
-  const pendingOrigin = new THREE.Vector3(
-    lastRackX + PENDING_OFFSET_X,
-    0,
-    PENDING_Z,
-  );
-
   const serverPlacements: ServerPlacement[] = [];
   const serverById = new Map<Id, ServerPlacement>();
+  let globalMinServerBottomY = Infinity;
 
   for (const server of servers) {
     const rackPlacement = rackById.get(server.rackId);
@@ -293,10 +348,14 @@ export function computeDatacenterLayout(
     );
     const bottomY = rackPlacement.innerBottomY + (clampedSlot - 1) * U_HEIGHT;
     const slotHeight = spanU * U_HEIGHT;
-    const chassisHeight = slotHeight * 0.9;
+    const topY = bottomY + slotHeight;
+    const chassisHeight = slotHeight * 0.91;
     const centerY = bottomY + slotHeight * 0.5;
-    const shelfCenterY = bottomY - 0.042;
+    // Place pod shelf cleanly below the chassis so pods never occlude nameplates.
+    const shelfCenterY = bottomY - (POD_SIZE + 0.048);
     const shelfCenterZ = POD_SHELF_Z;
+
+    globalMinServerBottomY = Math.min(globalMinServerBottomY, bottomY);
 
     const placement: ServerPlacement = {
       server,
@@ -304,6 +363,7 @@ export function computeDatacenterLayout(
       centerX: rackPlacement.centerX,
       centerY,
       bottomY,
+      topY,
       chassisHeight,
       frontZ: SERVER_FRONT_Z,
       shelfCenterY,
@@ -313,16 +373,54 @@ export function computeDatacenterLayout(
     serverById.set(server.id, placement);
   }
 
+  // Record per-rack occupied vertical bounds and generate blanking panels
+  const blankingPanels: BlankingPanelPlacement[] = [];
+  for (const rp of rackPlacements) {
+    const rackServers = serverPlacements.filter((sp) => sp.rackId === rp.rack.id);
+    if (rackServers.length > 0) {
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const sp of rackServers) {
+        minY = Math.min(minY, sp.shelfCenterY - POD_SHELF_THICKNESS * 0.5 - 0.06);
+        maxY = Math.max(maxY, sp.topY + 0.34);
+      }
+      rp.occupiedMinY = Math.max(0.1, minY);
+      rp.occupiedMaxY = Math.min(rp.totalHeight, maxY);
+    }
+    blankingPanels.push(
+      ...computeRackBlankingPanels(
+        rp.rack,
+        rackServers.map((sp) => sp.server),
+      ),
+    );
+  }
+
+  const lastRackX =
+    rackPlacements.length > 0
+      ? rackPlacements[rackPlacements.length - 1]!.centerX
+      : -PENDING_OFFSET_X * 0.5;
+
+  // Elevate Pending platform alongside the lower occupied servers so framing stays tight.
+  const pendingY = Number.isFinite(globalMinServerBottomY)
+    ? clamp(globalMinServerBottomY - 0.48, 0, 2.35)
+    : 0;
+
+  const pendingOrigin = new THREE.Vector3(
+    lastRackX + PENDING_OFFSET_X,
+    pendingY,
+    PENDING_Z,
+  );
+
   const bounds = new THREE.Box3();
   if (rackPlacements.length > 0) {
     for (const r of rackPlacements) {
       bounds.expandByPoint(
-        new THREE.Vector3(r.centerX - RACK_WIDTH * 0.5, 0, -RACK_DEPTH * 0.5),
+        new THREE.Vector3(r.centerX - RACK_WIDTH * 0.5, r.occupiedMinY, -RACK_DEPTH * 0.45),
       );
       bounds.expandByPoint(
         new THREE.Vector3(
           r.centerX + RACK_WIDTH * 0.5,
-          r.totalHeight,
+          r.occupiedMaxY,
           POD_SHELF_Z + POD_SHELF_DEPTH * 0.5,
         ),
       );
@@ -331,14 +429,14 @@ export function computeDatacenterLayout(
   bounds.expandByPoint(
     new THREE.Vector3(
       pendingOrigin.x - PENDING_PAD_WIDTH * 0.5,
-      0,
+      pendingOrigin.y,
       pendingOrigin.z - PENDING_PAD_DEPTH * 0.5,
     ),
   );
   bounds.expandByPoint(
     new THREE.Vector3(
       pendingOrigin.x + PENDING_PAD_WIDTH * 0.5,
-      1.2,
+      pendingOrigin.y + 1.15,
       pendingOrigin.z + PENDING_PAD_DEPTH * 0.5,
     ),
   );
@@ -348,6 +446,7 @@ export function computeDatacenterLayout(
     rackById,
     servers: serverPlacements,
     serverById,
+    blankingPanels,
     pendingOrigin,
     bounds,
   };
@@ -363,15 +462,15 @@ export function computePodShelfPosition(
 ): THREE.Vector3 {
   const row = Math.floor(indexOnNode / MAX_PODS_PER_ROW);
   const col = indexOnNode % MAX_PODS_PER_ROW;
-  const startX = server.centerX - RACK_INNER_WIDTH * 0.44 + POD_SIZE * 0.5;
+  const startX = server.centerX - (MAX_PODS_PER_ROW - 1) * 0.5 * POD_SPACING_X;
   const x = startX + col * POD_SPACING_X;
   const y =
     server.shelfCenterY +
     POD_SHELF_THICKNESS * 0.5 +
     POD_SIZE * 0.5 +
     0.004 +
-    row * (POD_SIZE * 0.92);
-  const z = server.shelfCenterZ + (row === 0 ? -0.04 : 0.11);
+    row * (POD_SIZE * 0.85);
+  const z = server.shelfCenterZ + (row === 0 ? -0.10 : 0.13);
   return out.set(x, y, z);
 }
 
@@ -383,15 +482,15 @@ export function computePendingPodPosition(
   indexInPending: number,
   out = new THREE.Vector3(),
 ): THREE.Vector3 {
-  const cols = 6;
+  const cols = 5;
   const col = indexInPending % cols;
   const row = Math.floor(indexInPending / cols) % 4;
   const stack = Math.floor(indexInPending / (cols * 4));
-  const spacingX = 0.27;
-  const spacingZ = 0.27;
+  const spacingX = 0.28;
+  const spacingZ = 0.28;
   const x = pendingOrigin.x + (col - (cols - 1) * 0.5) * spacingX;
-  const y = 0.08 + POD_SIZE * 0.65 + stack * (POD_SIZE * 1.35);
-  const z = pendingOrigin.z - 0.26 + row * spacingZ;
+  const y = pendingOrigin.y + 0.07 + POD_SIZE * 0.55 + stack * (POD_SIZE * 1.25);
+  const z = pendingOrigin.z - 0.22 + row * spacingZ;
   return out.set(x, y, z);
 }
 
@@ -463,8 +562,8 @@ export function evaluateFlightArc(
   const vertDist = Math.abs(to.y - from.y);
   const sinArc = Math.sin(clamp(t, 0, 1) * Math.PI);
 
-  const aislePush = clamp(0.55 + horizDist * 0.14, 0.55, 1.55);
-  const verticalLift = clamp(0.32 + horizDist * 0.09 + vertDist * 0.12, 0.32, 1.15);
+  const aislePush = clamp(0.62 + horizDist * 0.14, 0.62, 1.55);
+  const verticalLift = clamp(0.32 + horizDist * 0.08 + vertDist * 0.12, 0.32, 1.15);
 
   out.z += sinArc * aislePush;
   out.y += sinArc * verticalLift;
@@ -486,11 +585,13 @@ function frameBox(
   padding: number,
   azimuthDeg: number,
   elevationDeg: number,
+  verticalTargetOffset = 0,
 ): CameraFraming {
   const center = new THREE.Vector3();
   const size = new THREE.Vector3();
   box.getCenter(center);
   box.getSize(size);
+  center.y += verticalTargetOffset;
 
   const safeAspect = clamp(Number.isFinite(aspect) ? aspect : 16 / 9, 0.5, 3.0);
   const halfFovV = THREE.MathUtils.degToRad(CAMERA_FOV_DEG) * 0.5;
@@ -498,7 +599,7 @@ function frameBox(
 
   const distV = (Math.max(1.2, size.y) * padding * 0.5) / Math.tan(halfFovV);
   const distH = (Math.max(1.5, size.x) * padding * 0.5) / Math.tan(halfFovH);
-  const dist = Math.max(distV, distH) + size.z * 0.45;
+  const dist = Math.max(distV, distH) + size.z * 0.42;
 
   const az = THREE.MathUtils.degToRad(azimuthDeg);
   const el = THREE.MathUtils.degToRad(elevationDeg);
@@ -523,9 +624,10 @@ export function computePresetCameraFraming(
   if (preset === "room" || layout.racks.length === 0) {
     const box = layout.bounds.clone();
     if (box.isEmpty()) {
-      box.set(new THREE.Vector3(-4, 0, -1), new THREE.Vector3(4, 5, 1.5));
+      box.set(new THREE.Vector3(-4, 1.5, -1), new THREE.Vector3(4, 5, 1.5));
     }
-    return frameBox(box, aspect, 1.14, 7, 10);
+    const sizeY = box.max.y - box.min.y;
+    return frameBox(box, aspect, 1.18, 5, 8, -sizeY * 0.08);
   }
 
   const targetRoles =
@@ -534,11 +636,13 @@ export function computePresetCameraFraming(
       : new Set(["worker", "infra"]);
 
   const matchingRackIds = new Set<Id>();
+  const matchingServers: ServerPlacement[] = [];
   for (const node of nodes) {
     if (!targetRoles.has(node.role)) continue;
     const sp = layout.serverById.get(node.id);
     if (sp) {
       matchingRackIds.add(sp.rackId);
+      matchingServers.push(sp);
     }
   }
 
@@ -551,7 +655,7 @@ export function computePresetCameraFraming(
         matchingRackIds.add(layout.racks[i]!.rack.id);
       }
     } else {
-      return frameBox(layout.bounds.clone(), aspect, 1.18, 7, 10);
+      return frameBox(layout.bounds.clone(), aspect, 1.18, 5, 8);
     }
   }
 
@@ -559,31 +663,51 @@ export function computePresetCameraFraming(
   for (const rackId of matchingRackIds) {
     const r = layout.rackById.get(rackId);
     if (!r) continue;
+    const rackServers = matchingServers.filter((s) => s.rackId === rackId);
+    let minY = r.occupiedMinY;
+    let maxY = r.occupiedMaxY;
+    if (rackServers.length > 0) {
+      minY = Infinity;
+      maxY = -Infinity;
+      for (const sp of rackServers) {
+        minY = Math.min(minY, sp.shelfCenterY - POD_SHELF_THICKNESS * 0.5 - 0.06);
+        maxY = Math.max(maxY, sp.topY + 0.34);
+      }
+    }
     box.expandByPoint(
-      new THREE.Vector3(r.centerX - RACK_WIDTH * 0.5, 0.1, -RACK_DEPTH * 0.4),
+      new THREE.Vector3(r.centerX - RACK_WIDTH * 0.5, minY, -RACK_DEPTH * 0.35),
     );
     box.expandByPoint(
       new THREE.Vector3(
         r.centerX + RACK_WIDTH * 0.5,
-        r.totalHeight,
-        POD_SHELF_Z + 0.35,
+        maxY,
+        POD_SHELF_Z + POD_SHELF_DEPTH * 0.4,
       ),
     );
   }
 
-  // For workers view, include the full Pending pad cleanly in view
+  // For workers view, include the Pending pad alongside the occupied U range
   if (preset === "workers") {
     box.expandByPoint(
       new THREE.Vector3(
-        layout.pendingOrigin.x + PENDING_PAD_WIDTH * 0.5 + 0.15,
-        0.5,
-        layout.pendingOrigin.z + PENDING_PAD_DEPTH * 0.5,
+        layout.pendingOrigin.x + PENDING_PAD_WIDTH * 0.5 + 0.1,
+        layout.pendingOrigin.y,
+        layout.pendingOrigin.z + PENDING_PAD_DEPTH * 0.45,
       ),
     );
-    return frameBox(box, aspect, 1.2, -5, 9);
+    box.expandByPoint(
+      new THREE.Vector3(
+        layout.pendingOrigin.x + PENDING_PAD_WIDTH * 0.5 + 0.1,
+        layout.pendingOrigin.y + 1.15,
+        layout.pendingOrigin.z - PENDING_PAD_DEPTH * 0.35,
+      ),
+    );
+    const sizeY = box.max.y - box.min.y;
+    return frameBox(box, aspect, 1.22, -4, 7, -sizeY * 0.08);
   }
 
-  return frameBox(box, aspect, 1.26, 9, 8);
+  const sizeY = box.max.y - box.min.y;
+  return frameBox(box, aspect, 1.38, 7, 7, -sizeY * 0.08);
 }
 
 export function computeNodeFollowFraming(
@@ -597,16 +721,16 @@ export function computeNodeFollowFraming(
   const rack = layout.rackById.get(sp.rackId);
   const box = new THREE.Box3(
     new THREE.Vector3(
-      sp.centerX - RACK_WIDTH * 0.62,
-      Math.max(0.15, sp.centerY - 1.15),
-      -0.2,
+      sp.centerX - RACK_WIDTH * 0.68,
+      Math.max(0.15, sp.centerY - 0.92),
+      -0.1,
     ),
     new THREE.Vector3(
-      sp.centerX + RACK_WIDTH * 0.62,
-      Math.min(rack ? rack.totalHeight : 5.5, sp.centerY + 1.15),
+      sp.centerX + RACK_WIDTH * 0.68,
+      Math.min(rack ? rack.totalHeight : 7.5, sp.centerY + 0.92),
       POD_SHELF_Z + 0.55,
     ),
   );
 
-  return frameBox(box, aspect, 1.18, 8, 7);
+  return frameBox(box, aspect, 1.22, 6, 6, -0.14);
 }
