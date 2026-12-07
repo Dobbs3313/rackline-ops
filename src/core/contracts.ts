@@ -176,6 +176,13 @@ export interface Decision {
   id: Id;
   prompt: string;
   options: DecisionOption[];
+  /**
+   * "command": the options are shell commands (labels are the exact command text); show them
+   * as a terminal-style picker. Default "choice".
+   */
+  style?: "choice" | "command";
+  /** Shell prompt shown before command options, e.g. "admin@cp-0:~$". */
+  shellPrompt?: string;
 }
 
 /** Everything the scene and UI need to draw one frame. Treat as read-only. */
@@ -209,6 +216,9 @@ export interface LogLine {
   at: number; // simSeconds
   text: string; // real wording where the facts file gives it
   level?: "info" | "warning" | "error";
+  /** "command": a typed command (render after its shellPrompt); "output": what it printed. */
+  kind?: "command" | "output";
+  shellPrompt?: string; // e.g. "admin@cp-0:~$" for kind "command"
 }
 
 // ---------------------------------------------------------------------------
