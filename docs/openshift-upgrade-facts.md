@@ -114,8 +114,15 @@ Slow-update messages: the CVO flags an operator as slow after 30 min; machine-co
 - At **1 hour**: "drain exceeded timeout: 1h0m0s. Will continue to retry", a `DrainFailed`
   event, the node and its pool go **Degraded**, and alert **`MCCDrainError`** (warning) fires.
   (`MCDDrainError` is the pre-4.13 name; don't use it.)
-- Related alerts: `PodDisruptionBudgetAtLimit` (warning, 60 min), `PodDisruptionBudgetLimit`
-  (critical, 15 min).
+- Related alerts (exact rules from `openshift/cluster-kube-controller-manager-operator`
+  `release-4.22` `manifests/0000_90_kube-controller-manager-operator_05_alerts.yaml`):
+  - `PodDisruptionBudgetAtLimit` (warning): current healthy **==** desired healthy (and
+    expected pods > 0) **for 60 min**. A 1-replica app with `minAvailable: 1` is *always* at
+    its limit, so this alert is **already firing before the upgrade starts** — and
+    `oc adm upgrade recommend` checks PDB alerts, so the pre-check should surface it.
+  - `PodDisruptionBudgetLimit` (critical): current healthy **<** desired healthy **for 15 min**
+    (the PDB is not satisfied, e.g. pods lost to a failed node or stuck Pending). It does
+    **not** fire just because a drain is blocked.
 - Effect: on a worker with `maxUnavailable` 1 that pool stalls while other pools continue; a
   Degraded pool makes the MCO set `Upgradeable=False` (reason `DegradedPool`). On a master it
   blocks ClusterVersion from completing. (Master/worker split is a reading of code + docs.)
