@@ -25,9 +25,9 @@ export const U_HEIGHT = 0.115;
 export const SERVER_DEPTH = RACK_DEPTH * 0.88;
 export const SERVER_FRONT_Z = RACK_DEPTH * 0.5 + 0.015;
 
-export const POD_SIZE = 0.112;
-export const POD_SPACING_X = 0.152;
-export const POD_SPACING_Z = 0.15;
+export const POD_SIZE = 0.122;
+export const POD_SPACING_X = 0.156;
+export const POD_SPACING_Z = 0.155;
 export const MAX_PODS_PER_ROW = 13;
 
 export const POD_SHELF_DEPTH = 0.38;
@@ -525,7 +525,7 @@ export function computePresetCameraFraming(
     if (box.isEmpty()) {
       box.set(new THREE.Vector3(-4, 0, -1), new THREE.Vector3(4, 5, 1.5));
     }
-    return frameBox(box, aspect, 1.18, 7, 10);
+    return frameBox(box, aspect, 1.14, 7, 10);
   }
 
   const targetRoles =
@@ -571,19 +571,19 @@ export function computePresetCameraFraming(
     );
   }
 
-  // For workers view, nudge slightly right to keep the Pending pad in peripheral view
+  // For workers view, include the full Pending pad cleanly in view
   if (preset === "workers") {
     box.expandByPoint(
       new THREE.Vector3(
-        layout.pendingOrigin.x + 0.3,
+        layout.pendingOrigin.x + PENDING_PAD_WIDTH * 0.5 + 0.15,
         0.5,
-        layout.pendingOrigin.z + 0.4,
+        layout.pendingOrigin.z + PENDING_PAD_DEPTH * 0.5,
       ),
     );
-    return frameBox(box, aspect, 1.16, -6, 9);
+    return frameBox(box, aspect, 1.2, -5, 9);
   }
 
-  return frameBox(box, aspect, 1.18, 9, 8);
+  return frameBox(box, aspect, 1.26, 9, 8);
 }
 
 export function computeNodeFollowFraming(

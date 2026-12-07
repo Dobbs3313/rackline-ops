@@ -277,16 +277,16 @@ export function drawNodePlate(
 
   // Node name on left half
   ctx.fillStyle = isOff ? "#64748b" : "#f8fafc";
-  ctx.font = "700 50px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.font = "800 64px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText(name, 18, h * 0.52, 224);
+  ctx.fillText(name, 14, h * 0.52, 204);
 
   // Version badge pill on right half
-  const badgeX = 252;
-  const badgeY = 18;
-  const badgeW = w - badgeX - 16;
-  const badgeH = h - 36;
+  const badgeX = 228;
+  const badgeY = 12;
+  const badgeW = w - badgeX - 12;
+  const badgeH = h - 24;
 
   const badgeColor = isNewVersion
     ? STATUS_COLORS.newVersion
@@ -297,11 +297,11 @@ export function drawNodePlate(
   ctx.fill();
 
   const label = isNewVersion ? `✓ ${version}` : version;
-  ctx.fillStyle = isOff ? "#94a3b8" : "#06101d";
-  ctx.font = "800 44px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillStyle = isOff ? "#94a3b8" : "#040a14";
+  ctx.font = "800 52px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(label, badgeX + badgeW * 0.5, h * 0.52, badgeW - 18);
+  ctx.fillText(label, badgeX + badgeW * 0.5, h * 0.52, badgeW - 14);
 
   texture.needsUpdate = true;
 }
@@ -476,25 +476,25 @@ export function drawPendingSign(
 
   // Main "PENDING" title
   ctx.fillStyle = active ? "#fef3c7" : "#cbd5e1";
-  ctx.font = "800 54px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.font = "800 62px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText("PENDING", 118, 74, 360);
+  ctx.fillText("PENDING", 116, 72, 366);
 
   // Count subtitle pill
   const pillColor = active ? STATUS_COLORS.cordoned : "#1e293b";
-  const textColor = active ? "#0d0902" : "#94a3b8";
+  const textColor = active ? "#0d0902" : "#cbd5e1";
   ctx.fillStyle = pillColor;
-  roundRect(ctx, 36, 122, w - 72, 46, 10);
+  roundRect(ctx, 26, 120, w - 52, 50, 10);
   ctx.fill();
 
   const subtitle =
     pendingCount === 1 ? "1 POD UNSCHEDULED" : `${pendingCount} PODS UNSCHEDULED`;
   ctx.fillStyle = textColor;
-  ctx.font = "800 28px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.font = "800 34px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(subtitle, w * 0.5, 146, w - 96);
+  ctx.fillText(subtitle, w * 0.5, 146, w - 76);
 
   texture.needsUpdate = true;
 }

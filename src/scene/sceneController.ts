@@ -690,7 +690,7 @@ export function createScene(container: HTMLElement): SceneController {
       if (isUpdating) {
         const progress = clamp(anim.getNodeProgress(nodeId, node.progress), 0.02, 1);
         sv.progressFillMesh.scale.x = progress;
-        sv.progressFillMesh.position.x = -0.25 + 0.25 * progress;
+        sv.progressFillMesh.position.x = -0.21 + 0.21 * progress;
       }
 
       // Cordon hazard outline & SchedulingDisabled tag
@@ -1141,8 +1141,8 @@ function createRackVisual(
 
   const innerHeight = Math.max(4, rp.rack.heightU || 42) * U_HEIGHT;
   const frameMat = new THREE.MeshStandardMaterial({
-    color: "#151b26",
-    roughness: 0.62,
+    color: "#1b2434",
+    roughness: 0.58,
     metalness: 0.42,
   });
   const backMat = new THREE.MeshStandardMaterial({
@@ -1350,20 +1350,20 @@ function createServerVisual(
   const initLifecycle = node?.lifecycle ?? "ready";
   drawNodePlate(plateTexture, initName, initVersion, initIsNew, initLifecycle);
 
-  const plateHeight = Math.max(sp.chassisHeight * 0.86, 0.095);
-  const plateGeo = new THREE.PlaneGeometry(0.60, plateHeight);
+  const plateHeight = Math.max(sp.chassisHeight * 0.9, 0.106);
+  const plateGeo = new THREE.PlaneGeometry(0.72, plateHeight);
   const plateMat = new THREE.MeshBasicMaterial({
     map: plateTexture.texture,
     transparent: true,
   });
   const plateMesh = new THREE.Mesh(plateGeo, plateMat);
-  plateMesh.position.set(0.61, 0, sp.frontZ + 0.014);
+  plateMesh.position.set(0.56, 0, sp.frontZ + 0.014);
   group.add(plateMesh);
   disposables.push(plateGeo, plateMat);
 
   // Health LED (top right ear)
-  const ledH = Math.max(sp.chassisHeight * 0.32, 0.032);
-  const healthLedGeo = new THREE.BoxGeometry(0.046, ledH, 0.022);
+  const ledH = Math.max(sp.chassisHeight * 0.34, 0.036);
+  const healthLedGeo = new THREE.BoxGeometry(0.052, ledH, 0.024);
   const healthLedMat = new THREE.MeshBasicMaterial({
     color: STATUS_COLORS.newVersion,
   });
@@ -1373,7 +1373,7 @@ function createServerVisual(
   disposables.push(healthLedGeo, healthLedMat);
 
   // Blue Identify (UID) LED (bottom right ear)
-  const idLedGeo = new THREE.BoxGeometry(0.046, ledH * 0.9, 0.022);
+  const idLedGeo = new THREE.BoxGeometry(0.052, ledH * 0.9, 0.024);
   const identifyLedMat = new THREE.MeshBasicMaterial({ color: "#1e4e8c" });
   const idLed = new THREE.Mesh(idLedGeo, identifyLedMat);
   idLed.position.set(1.015, -sp.chassisHeight * 0.22, sp.frontZ + 0.015);
@@ -1382,16 +1382,16 @@ function createServerVisual(
 
   // OS Write Progress bar on bezel
   const progressGroup = new THREE.Group();
-  progressGroup.position.set(0.04, -sp.chassisHeight * 0.16, sp.frontZ + 0.018);
+  progressGroup.position.set(-0.04, -sp.chassisHeight * 0.22, sp.frontZ + 0.02);
   progressGroup.visible = false;
   group.add(progressGroup);
 
-  const trackGeo = new THREE.PlaneGeometry(0.52, 0.032);
+  const trackGeo = new THREE.PlaneGeometry(0.44, 0.042);
   const trackMat = new THREE.MeshBasicMaterial({ color: "#090e17" });
   const trackMesh = new THREE.Mesh(trackGeo, trackMat);
   progressGroup.add(trackMesh);
 
-  const fillGeo = new THREE.PlaneGeometry(0.50, 0.022);
+  const fillGeo = new THREE.PlaneGeometry(0.42, 0.030);
   const progressFillMat = new THREE.MeshBasicMaterial({
     color: STATUS_COLORS.working,
   });
@@ -1401,16 +1401,16 @@ function createServerVisual(
   disposables.push(trackGeo, trackMat, fillGeo, progressFillMat);
 
   // "WRITING OS" tag
-  const writingTagGeo = new THREE.PlaneGeometry(0.42, 0.085);
+  const writingTagGeo = new THREE.PlaneGeometry(0.42, 0.095);
   const writingTagMat = new THREE.MeshBasicMaterial({
     map: shared.writingOsTagTex,
     transparent: true,
   });
   const writingTagMesh = new THREE.Mesh(writingTagGeo, writingTagMat);
   writingTagMesh.position.set(
-    0.04,
+    -0.04,
     sp.chassisHeight * 0.24 + 0.02,
-    sp.frontZ + 0.068,
+    sp.frontZ + 0.045,
   );
   writingTagMesh.visible = false;
   group.add(writingTagMesh);
@@ -1422,9 +1422,9 @@ function createServerVisual(
   outlineGroup.visible = false;
   group.add(outlineGroup);
 
-  const outW = RACK_INNER_WIDTH + 0.045;
-  const outH = sp.chassisHeight + 0.042;
-  const barT = 0.022;
+  const outW = RACK_INNER_WIDTH + 0.055;
+  const outH = sp.chassisHeight + 0.048;
+  const barT = 0.026;
   const hBarGeo = new THREE.PlaneGeometry(outW, barT);
   const vBarGeo = new THREE.PlaneGeometry(barT, outH);
   const outlineMats: THREE.MeshBasicMaterial[] = [];
@@ -1447,42 +1447,42 @@ function createServerVisual(
   }
   disposables.push(hBarGeo, vBarGeo);
 
-  // "SchedulingDisabled" tag (floating slightly proud above left-center bezel)
-  const cordonTagGeo = new THREE.PlaneGeometry(0.68, 0.112);
+  // "SchedulingDisabled" tag (floating above left drive-bay zone)
+  const cordonTagGeo = new THREE.PlaneGeometry(0.76, 0.125);
   const cordonTagMat = new THREE.MeshBasicMaterial({
     map: shared.cordonTagTex,
     transparent: true,
   });
   const cordonTagMesh = new THREE.Mesh(cordonTagGeo, cordonTagMat);
   cordonTagMesh.position.set(
-    -0.56,
-    sp.chassisHeight * 0.5 + 0.036,
-    sp.frontZ + 0.075,
+    -0.68,
+    sp.chassisHeight * 0.5 + 0.064,
+    sp.frontZ + 0.055,
   );
   cordonTagMesh.visible = false;
   group.add(cordonTagMesh);
   disposables.push(cordonTagGeo, cordonTagMat);
 
-  // "FAULT" badge (center front)
-  const faultGeo = new THREE.PlaneGeometry(0.46, 0.155);
+  // "FAULT" badge (left/center bezel, safely clear of nameplate on right)
+  const faultGeo = new THREE.PlaneGeometry(0.54, 0.17);
   const faultMat = new THREE.MeshBasicMaterial({
     map: shared.faultBadgeTex,
     transparent: true,
   });
   const faultBadgeMesh = new THREE.Mesh(faultGeo, faultMat);
-  faultBadgeMesh.position.set(0.02, 0, sp.frontZ + 0.095);
+  faultBadgeMesh.position.set(-0.36, 0, sp.frontZ + 0.045);
   faultBadgeMesh.visible = false;
   group.add(faultBadgeMesh);
   disposables.push(faultGeo, faultMat);
 
   // Status micro-tag (POST / REBOOTING / STARTING)
-  const statusGeo = new THREE.PlaneGeometry(0.36, 0.092);
+  const statusGeo = new THREE.PlaneGeometry(0.42, 0.105);
   const statusTagMat = new THREE.MeshBasicMaterial({
     map: shared.postTagTex,
     transparent: true,
   });
   const statusTagMesh = new THREE.Mesh(statusGeo, statusTagMat);
-  statusTagMesh.position.set(0.04, 0.01, sp.frontZ + 0.075);
+  statusTagMesh.position.set(-0.04, 0.01, sp.frontZ + 0.045);
   statusTagMesh.visible = false;
   group.add(statusTagMesh);
   disposables.push(statusGeo, statusTagMat);
