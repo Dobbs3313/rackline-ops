@@ -11,3 +11,10 @@ Problems found when playing lesson 2 (Cloud Foundry, 9 vSphere hosts, 43 VMs) at
 4. The PENDING area sign is partly hidden behind the right side panel in the room view at 1600x900 and 1920x1080. Place it (and frame the camera) so it is fully visible with compact panels, in both lessons.
 
 Verify in a real browser at 1920x1080 and 1600x900: lesson 2 walkthrough happy path to completion at 300x (watch the diego_cell group), lesson 2 scenario 3 (insufficient capacity) until the pending replacements show, and lesson 1 happy path to completion; no console errors. Save before/after screenshots in docs/screenshots/polish/ for: room view during the diego_cell rollout, auto-follow during a Diego cell evacuation, the PENDING area, and lesson 1's workers preset (must look the same or better). List them in PROGRESS-polish.md.
+
+5. Follow mode (feedback from the person presenting the game): they like auto-follow but could not find how to turn it off, and want to stay zoomed out on the whole room while the upgrade progresses. Fix:
+   - Make the follow control obvious: a clearly labelled toggle in the bottom bar ("Follow: On / Off" with an icon), plus the keyboard shortcut A, listed in the keyboard help and tooltips.
+   - Any manual camera action turns follow off automatically: clicking a camera preset (Whole room, Control plane, Workers) or orbiting/zooming with the mouse. Show a short, unobtrusive notice like "Follow off — press A to follow again".
+   - Add a zoomed-out way to keep track of the action: while follow is off, the node or VM being updated gets a clear marker in the room view (glowing outline plus a small floating label with its current step) so the presenter can stay on the whole room and still see where things are happening. The camera must not move on its own while follow is off.
+   - Remember the follow setting across restarts and scenario switches within the session.
+   - Add tests for the toggle, the auto-off on manual camera actions, and the A shortcut.
