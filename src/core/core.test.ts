@@ -4,6 +4,7 @@ import {
   AvailabilityTracker,
   buildCoreCluster,
   canEvictPod,
+  clonePods,
   computeDesiredHealthy,
   DEFAULT_POD_TIMING,
   DisruptionMonitor,
@@ -11,6 +12,7 @@ import {
   formatSimDuration,
   placeInitialPods,
   recomputeNodeAllocations,
+  recomputeWorkloadAvailability,
   scaleWorkload,
   SeededRng,
   selectBestNode,
@@ -290,5 +292,86 @@ describe("core primitives", () => {
     expect(transitions).toEqual([
       expect.objectContaining({ workloadId: "db", kind: "below-limit", active: true }),
     ]);
+  });
+
+  it("maps ClusterSpec.hosts to datacenter.servers and VMs with hostServerId and zone", () => {
+    const spec: ClusterSpec = {
+      fromVersion: "10.4.11",
+      toVersion: "11.0.5",
+      racks: [
+        { id: "rack-a", label: "Rack A", floorIndex: 0, heightU: 42, zone: "z1" },
+        { id: "rack-b", label: "Rack B", floorIndex: 1, heightU: 42, zone: "z2" },
+      ],
+      hosts: [
+        { id: "esxi-a1", name: "esxi-a1", rackId: "rack-a", slotU: 28, formFactor: "2U", model: "2U Gen11-class", zone: "z1" },
+        { id: "esxi-b1", name: "esxi-b1", rackId: "rack-b", slotU: 28, formFactor: "2U", model: "2U Gen11-class", zone: "z2" },
+      ],
+      machines: [
+        {
+          id: "cell-0",
+          name: "diego_cell/0",
+          role: "worker",
+          groupId: "diego_cell",
+          rackId: "rack-a",
+          slotU: 28,
+          formFactor: "2U",
+          model: "2U Gen11-class",
+          capacityCpu: 10,
+          hostServerId: "esxi-a1",
+          zone: "z1",
+        },
+        {
+          id: "cell-1",
+          name: "diego_cell/1",
+          role: "worker",
+          groupId: "diego_cell",
+          rackId: "rack-b",
+          slotU: 28,
+          formFactor: "2U",
+          model: "2U Gen11-class",
+          capacityCpu: 10,
+          hostServerId: "esxi-b1",
+          zone: "z2",
+        },
+      ],
+      groups: [{ id: "diego_cell", name: "diego_cell", maxUnavailable: 1 }],
+      workloads: [{ id: "app", name: "app", kind: "app", replicas: 1, cpuPerReplica: 4, colorIndex: 0 }],
+    };
+
+    const cluster = buildCoreCluster(spec);
+    expect(cluster.servers).toEqual([
+      { id: "esxi-a1", name: "esxi-a1", rackId: "rack-a", slotU: 28, formFactor: "2U", model: "2U Gen11-class", zone: "z1" },
+      { id: "esxi-b1", name: "esxi-b1", rackId: "rack-b", slotU: 28, formFactor: "2U", model: "2U Gen11-class", zone: "z2" },
+    ]);
+    expect(cluster.nodes[0]?.hostServerId).toBe("esxi-a1");
+    expect(cluster.nodes[0]?.zone).toBe("z1");
+    expect(cluster.nodes[1]?.hostServerId).toBe("esxi-b1");
+    expect(cluster.nodes[1]?.zone).toBe("z2");
+
+    // Evacuating pods keep serving in availableReplicas, consume memory, and clonePods preserves reason.
+    placeInitialPods(cluster, { app: "cell-0" });
+    setNodeLifecycleState(cluster, cluster.nodes[0]!, "draining");
+    cluster.pods[0]!.phase = "evacuating";
+    cluster.pods.push({
+      id: "app-pending",
+      workloadId: "app",
+      nodeId: null,
+      phase: "pending",
+      remainingSeconds: 0,
+      reason: "insufficient resources: memory",
+    });
+    recomputeNodeAllocations(cluster);
+    recomputeWorkloadAvailability(cluster);
+    expect(cluster.nodes[0]?.allocatedCpu).toBe(4);
+    expect(cluster.workloads[0]?.availableReplicas).toBe(1);
+    const cloned = clonePods(cluster.pods);
+    expect(cloned.find((p) => p.id === "app-pending")?.reason).toBe("insufficient resources: memory");
+
+    // Instance-ratio availability tracks fractional app instance uptime cleanly.
+    const ratioTracker = new AvailabilityTracker(cluster.workloads, { mode: "instance-ratio" });
+    ratioTracker.record(50, cluster.workloads);
+    cluster.workloads[0]!.availableReplicas = 0;
+    ratioTracker.record(50, cluster.workloads);
+    expect(ratioTracker.computeAvailability(cluster.workloads)["app"]).toBeCloseTo(0.5, 4);
   });
 });
