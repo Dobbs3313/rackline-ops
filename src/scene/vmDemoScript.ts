@@ -142,7 +142,7 @@ function setPod(
   workloadId: Id,
   nodeId: Id | null,
   phase: PodState["phase"],
-  pendingReason?: string,
+  reason?: string,
 ): void {
   const prev = state.pods.get(podId);
   state.pods.set(podId, {
@@ -150,7 +150,7 @@ function setPod(
     workloadId,
     nodeId,
     phase,
-    ...(pendingReason ? { pendingReason } : {}),
+    ...(reason ? { reason } : {}),
   });
   if (phase === "evacuating" && nodeId) {
     events.push({ type: "pod-evacuating", at: state.simSeconds, podId, nodeId });

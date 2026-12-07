@@ -546,4 +546,97 @@ describe("createUI", () => {
 
     ui.dispose();
   });
+
+  it("hides versions and machine counts for unavailable lessons and renders VM vocabularies + operation log panel with L toggle", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+
+    const lessonsWithHiddenMeta = [
+      ...SAMPLE_LESSONS,
+    ];
+    lessonsWithHiddenMeta[1] = {
+      ...SAMPLE_LESSONS[1]!,
+      cluster: {
+        ...SAMPLE_LESSONS[1]!.cluster,
+        fromVersion: "9.8.7-hidden",
+        toVersion: "9.9.9-hidden",
+        machines: [
+          {
+            id: "hidden-m1",
+            name: "hidden-m1",
+            role: "worker",
+            groupId: "w",
+            rackId: "r1",
+            slotU: 10,
+            formFactor: "2U",
+            model: "2U",
+            capacityCpu: 8,
+          },
+        ],
+      },
+    };
+    ui.showTitle(lessonsWithHiddenMeta);
+    const unavailableCard = root.findAll((n) => n.classList.contains("lesson-card-disabled"))[0]!;
+    expect(unavailableCard.textContent).toContain("Coming soon");
+    expect(unavailableCard.textContent).not.toContain("9.8.7-hidden");
+    expect(unavailableCard.textContent).not.toContain("1 servers");
+
+    // Start walkthrough on VM-style snapshot with optional vocabulary & operationLog
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    ui.update(
+      makeSnapshot({
+        platformName: "Cloud Foundry",
+        vocabulary: {
+          node: "VM",
+          group: "Instance group",
+          component: "Tile",
+          drain: "Drain",
+          disruptionRule: "none (Diego evacuation)",
+          host: "vSphere host",
+          workloadInstance: "App instance",
+          operation: "Apply Changes",
+        },
+        groups: [
+          {
+            id: "worker",
+            name: "diego_cell",
+            maxUnavailable: 2,
+            paused: false,
+            nodeIds: ["w0", "w1"],
+            updatedCount: 1,
+            updatingCount: 1,
+            degradedCount: 0,
+            order: 1,
+            canaries: 1,
+            phase: "canaries",
+            currentZone: "z1",
+          },
+        ],
+        operationLog: [
+          { at: 10, text: "Task 10 | Starting Apply Changes" },
+          { at: 40, level: "error", text: "Error: rep failed on diego_cell/0" },
+        ],
+      }),
+      { playing: true, speed: 60, captionsOn: true, autoFollow: true },
+    );
+
+    const hud = root.findAll((n) => n.classList.contains("hud-layer"))[0]!;
+    expect(hud.textContent).toContain("Apply Changes Log");
+    expect(hud.textContent).toContain("canary in z1");
+    expect(hud.textContent).toContain("App instances & Capacity");
+
+    const opLogPanel = root.findAll((n) => n.classList.contains("op-log-panel"))[0]!;
+    expect(opLogPanel.classList.contains("ui-hidden")).toBe(false);
+    expect(opLogPanel.classList.contains("op-log-compact")).toBe(true);
+    expect(opLogPanel.findAll((n) => n.classList.contains("op-log-line-error"))).toHaveLength(1);
+
+    // L hotkey toggles compact <-> expanded
+    fakeDoc.dispatchKey({ key: "l" });
+    expect(opLogPanel.classList.contains("op-log-expanded")).toBe(true);
+    fakeDoc.dispatchKey({ key: "L" });
+    expect(opLogPanel.classList.contains("op-log-compact")).toBe(true);
+
+    ui.dispose();
+  });
 });

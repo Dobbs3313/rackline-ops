@@ -368,7 +368,7 @@ export function buildVmStageSnapshots(): Record<"opsman" | "canary" | "rolling" 
       workloads: makeWorkloads({ "legacy-billing": 1 }),
       pods: makeBasePods().map((p) => {
         if (p.id === "billing-0") {
-          return { ...p, nodeId: null, phase: "pending", pendingReason: "insufficient resources: memory" };
+          return { ...p, nodeId: null, phase: "pending", reason: "insufficient resources: memory" };
         }
         if (p.nodeId === "cell-0") {
           return { ...p, phase: "evacuating" };
@@ -457,7 +457,7 @@ export function buildVmStageSnapshots(): Record<"opsman" | "canary" | "rolling" 
       workloads: makeWorkloads({ orders: 2, "legacy-billing": 1 }),
       pods: makeBasePods().map((p) => {
         if (p.nodeId === "cell-3" && p.id === "billing-1") {
-          return { ...p, nodeId: null, phase: "pending", pendingReason: "insufficient resources: memory" };
+          return { ...p, nodeId: null, phase: "pending", reason: "insufficient resources: memory" };
         }
         if (p.nodeId === "cell-3") {
           return { ...p, nodeId: "cell-4", phase: "starting" };
