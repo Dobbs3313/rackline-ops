@@ -576,12 +576,52 @@
 
 .hud-panel-left {
   grid-area: left;
-  width: clamp(275px, 23vw, 660px);
+  width: clamp(250px, 21.5vw, 440px);
 }
 
 .hud-panel-right {
   grid-area: right;
-  width: clamp(325px, 26vw, 760px);
+  width: clamp(275px, 22vw, 460px);
+}
+
+.hud-panel-left.hud-panel-compact {
+  width: clamp(245px, 19.5vw, 400px);
+  align-self: start;
+}
+
+.hud-panel-right.hud-panel-compact {
+  width: clamp(265px, 20.5vw, 415px);
+  align-self: start;
+}
+
+.hud-panel-compact .hud-panel-body {
+  padding: 8px 10px;
+  gap: 8px;
+}
+
+.hud-panel-compact .hud-left-details,
+.hud-panel-compact .hud-right-details,
+.hud-panel-compact .hud-event-log-section,
+.hud-panel-compact .node-table,
+.hud-panel-compact .hud-health-empty,
+.hud-panel-compact .workload-chip-sub {
+  display: none;
+}
+
+.hud-panel-compact .pool-header {
+  padding: 6px 8px;
+  gap: 4px;
+  border-bottom: none;
+}
+
+.hud-panel-compact .workloads-grid {
+  grid-template-columns: repeat(auto-fill, minmax(98px, 1fr));
+  gap: 4px;
+}
+
+.hud-panel-compact .workload-chip {
+  padding: 3px 6px;
+  font-size: 0.8em;
 }
 
 .hud-panel-collapsed {
@@ -599,9 +639,16 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 9px 12px;
+  padding: 8px 10px;
   background: rgba(15, 23, 42, 0.72);
   border-bottom: 1px solid var(--ui-border);
+  flex-shrink: 0;
+}
+
+.hud-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -848,13 +895,13 @@
 .node-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.84em;
+  font-size: 0.79em;
 }
 
 .node-table th {
   text-align: left;
-  padding: 5px 8px;
-  font-size: 0.84em;
+  padding: 4px 5px;
+  font-size: 0.8em;
   font-weight: 700;
   color: var(--ui-text-muted);
   text-transform: uppercase;
@@ -863,9 +910,14 @@
 }
 
 .node-table td {
-  padding: 6px 8px;
+  padding: 5px 5px;
   border-bottom: 1px solid rgba(148, 163, 184, 0.1);
   vertical-align: middle;
+}
+
+.node-table .ui-badge {
+  padding: 0.1em 0.38em;
+  font-size: 0.84em;
 }
 
 .node-table tr:last-child td {

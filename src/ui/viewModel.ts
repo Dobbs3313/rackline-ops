@@ -154,6 +154,8 @@ export type KeyAction =
   | { type: "restart" }
   | { type: "toggle-captions" }
   | { type: "toggle-fullscreen" }
+  | { type: "toggle-left-panel" }
+  | { type: "toggle-right-panel" }
   | { type: "exit-to-title" }
   | { type: "select-scenario"; scenarioId: Id }
   | { type: "select-title-scenario"; scenarioId: Id };
@@ -750,6 +752,12 @@ export function resolveKeyAction(ctx: KeyContext): KeyAction | null {
   }
   if (ctx.key === "c" || ctx.key === "C") {
     return { type: "toggle-captions" };
+  }
+  if (ctx.key === "[" || ctx.code === "BracketLeft") {
+    return { type: "toggle-left-panel" };
+  }
+  if (ctx.key === "]" || ctx.code === "BracketRight") {
+    return { type: "toggle-right-panel" };
   }
   if (ctx.key >= "1" && ctx.key <= "9") {
     const match = ctx.scenarios.find((s) => s.hotkey === ctx.key);

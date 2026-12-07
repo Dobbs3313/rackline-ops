@@ -397,5 +397,35 @@ describe("debrief and keyboard resolution", () => {
         scenarios,
       }),
     ).toBeNull();
+
+    expect(
+      resolveKeyAction({
+        key: "[",
+        code: "BracketLeft",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "run",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toEqual({ type: "toggle-left-panel" });
+
+    expect(
+      resolveKeyAction({
+        key: "]",
+        code: "BracketRight",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "run",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toEqual({ type: "toggle-right-panel" });
   });
 });

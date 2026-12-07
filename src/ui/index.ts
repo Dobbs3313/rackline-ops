@@ -119,8 +119,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
   let lastSnapshot: ClusterSnapshot | null = null;
   let lastPlayback: PlaybackState = { playing: false, speed: 1, captionsOn: true, autoFollow: true };
 
-  let leftCollapsed = false;
-  let rightCollapsed = false;
+  type PanelMode = "compact" | "expanded" | "collapsed";
+  let leftPanelMode: PanelMode = "compact";
+  let rightPanelMode: PanelMode = "compact";
   let workloadsCollapsed = false;
   let eventLogCollapsed = true;
   let decisionMinimized = false;
@@ -204,36 +205,63 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
   topBar.append(topIdentity, topMetrics);
 
   // Left panel (Control Plane & Components)
-  const leftPanel = el("aside", "hud-panel hud-panel-left");
+  const leftPanel = el("aside", "hud-panel hud-panel-left hud-panel-compact");
   const leftHeader = el("div", "hud-panel-header");
   const leftTitleGroup = el("div", "hud-panel-title-group");
   const leftTitle = el("h2", "hud-panel-title", "Control Plane");
   const leftVocabBadge = el("span", "ui-badge");
   leftTitleGroup.append(leftTitle);
 
+  const leftHeaderActions = el("div", "hud-panel-actions");
+  const leftExpandBtn = el("button", "ui-btn ui-btn-compact");
+  leftExpandBtn.type = "button";
+  leftExpandBtn.title = "Expand or compact control plane details ([)";
+
   const leftCollapseBtn = el("button", "ui-btn ui-btn-compact");
   leftCollapseBtn.type = "button";
-  leftCollapseBtn.title = "Collapse or expand control plane panel";
-  leftCollapseBtn.setAttribute("aria-expanded", "true");
-  leftCollapseBtn.appendChild(createIcon("chevron-left"));
-  leftHeader.append(leftTitleGroup, leftCollapseBtn);
+  leftCollapseBtn.title = "Collapse or restore control plane panel";
+  leftHeaderActions.append(leftExpandBtn, leftCollapseBtn);
+  leftHeader.append(leftTitleGroup, leftHeaderActions);
 
   const leftBody = el("div", "hud-panel-body");
-  const leftSubHeader = el("div", "section-heading");
+  const leftSubHeader = el("div", "section-heading hud-left-details");
   const leftToggleAllBtn = el("button", "ui-btn ui-btn-compact", "Collapse groups");
   leftToggleAllBtn.type = "button";
   leftSubHeader.append(leftVocabBadge, leftToggleAllBtn);
   const cpSummaryBox = el("div", "cp-summary-card");
-  const compGroupsContainer = el("div", "section-block");
+  const compGroupsContainer = el("div", "section-block hud-left-details");
   leftBody.append(leftSubHeader, cpSummaryBox, compGroupsContainer);
   leftPanel.append(leftHeader, leftBody);
 
+  function syncLeftPanelMode(): void {
+    leftPanel.classList.toggle("hud-panel-compact", leftPanelMode === "compact");
+    leftPanel.classList.toggle("hud-panel-collapsed", leftPanelMode === "collapsed");
+    leftExpandBtn.setAttribute("aria-expanded", String(leftPanelMode === "expanded"));
+    leftExpandBtn.replaceChildren(
+      createIcon(leftPanelMode === "expanded" ? "chevron-left" : "chevron-right"),
+      el("span", undefined, leftPanelMode === "expanded" ? "Summary" : "Details"),
+      el("kbd", "ui-kbd", "["),
+    );
+    leftCollapseBtn.setAttribute("aria-expanded", String(leftPanelMode !== "collapsed"));
+    leftCollapseBtn.replaceChildren(
+      createIcon(leftPanelMode === "collapsed" ? "chevron-right" : "chevron-left"),
+    );
+  }
+
+  function toggleLeftPanelExpand(): void {
+    leftPanelMode = leftPanelMode === "expanded" ? "compact" : "expanded";
+    syncLeftPanelMode();
+  }
+
+  leftExpandBtn.addEventListener("click", (ev) => {
+    blurOnMouseClick(leftExpandBtn, ev);
+    toggleLeftPanelExpand();
+  });
+
   leftCollapseBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(leftCollapseBtn, ev);
-    leftCollapsed = !leftCollapsed;
-    leftPanel.classList.toggle("hud-panel-collapsed", leftCollapsed);
-    leftCollapseBtn.setAttribute("aria-expanded", String(!leftCollapsed));
-    leftCollapseBtn.replaceChildren(createIcon(leftCollapsed ? "chevron-right" : "chevron-left"));
+    leftPanelMode = leftPanelMode === "collapsed" ? "compact" : "collapsed";
+    syncLeftPanelMode();
   });
 
   leftToggleAllBtn.addEventListener("click", (ev) => {
@@ -251,24 +279,28 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
   });
 
   // Right panel (Update Groups, Update Health Alerts, Workloads, Activity Log)
-  const rightPanel = el("aside", "hud-panel hud-panel-right");
+  const rightPanel = el("aside", "hud-panel hud-panel-right hud-panel-compact");
   const rightHeader = el("div", "hud-panel-header");
   const rightTitleGroup = el("div", "hud-panel-title-group");
   const rightTitle = el("h2", "hud-panel-title", "Update Groups");
   const rightAlertPill = el("span", "ui-badge hud-panel-header-extra");
   rightTitleGroup.append(rightTitle, rightAlertPill);
 
+  const rightHeaderActions = el("div", "hud-panel-actions");
+  const rightExpandBtn = el("button", "ui-btn ui-btn-compact");
+  rightExpandBtn.type = "button";
+  rightExpandBtn.title = "Expand or compact update groups details (])";
+
   const rightCollapseBtn = el("button", "ui-btn ui-btn-compact");
   rightCollapseBtn.type = "button";
-  rightCollapseBtn.title = "Collapse or expand update groups panel";
-  rightCollapseBtn.setAttribute("aria-expanded", "true");
-  rightCollapseBtn.appendChild(createIcon("chevron-right"));
-  rightHeader.append(rightTitleGroup, rightCollapseBtn);
+  rightCollapseBtn.title = "Collapse or restore update groups panel";
+  rightHeaderActions.append(rightExpandBtn, rightCollapseBtn);
+  rightHeader.append(rightTitleGroup, rightHeaderActions);
 
   const rightBody = el("div", "hud-panel-body");
 
   const groupsSection = el("section", "section-block");
-  const groupsHeading = el("div", "section-heading");
+  const groupsHeading = el("div", "section-heading hud-right-details");
   const groupsHeadingText = el("span", undefined, "Update Groups");
   groupsHeading.appendChild(groupsHeadingText);
   const groupsList = el("div", "section-block");
@@ -283,7 +315,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
   healthSection.append(healthHeading, alertsList);
 
   const workloadsSection = el("section", "section-block");
-  const workloadsHeaderBtn = el("button", "comp-group-header");
+  const workloadsHeaderBtn = el("button", "comp-group-header hud-right-details");
   workloadsHeaderBtn.type = "button";
   const workloadsHeaderText = el("span", undefined, "Workloads & Capacity");
   const workloadsChevronSlot = el("span");
@@ -299,7 +331,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
     workloadsChevronSlot.replaceChildren(createIcon(workloadsCollapsed ? "chevron-right" : "chevron-down"));
   });
 
-  const eventLogSection = el("section", "section-block");
+  const eventLogSection = el("section", "section-block hud-event-log-section");
   const eventLogHeaderBtn = el("button", "comp-group-header");
   eventLogHeaderBtn.type = "button";
   const eventLogTitle = el("span", undefined, "Activity Log (0)");
@@ -316,12 +348,35 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
   rightBody.append(groupsSection, healthSection, workloadsSection, eventLogSection);
   rightPanel.append(rightHeader, rightBody);
 
+  function syncRightPanelMode(): void {
+    rightPanel.classList.toggle("hud-panel-compact", rightPanelMode === "compact");
+    rightPanel.classList.toggle("hud-panel-collapsed", rightPanelMode === "collapsed");
+    rightExpandBtn.setAttribute("aria-expanded", String(rightPanelMode === "expanded"));
+    rightExpandBtn.replaceChildren(
+      createIcon(rightPanelMode === "expanded" ? "chevron-right" : "chevron-left"),
+      el("span", undefined, rightPanelMode === "expanded" ? "Summary" : "Details"),
+      el("kbd", "ui-kbd", "]"),
+    );
+    rightCollapseBtn.setAttribute("aria-expanded", String(rightPanelMode !== "collapsed"));
+    rightCollapseBtn.replaceChildren(
+      createIcon(rightPanelMode === "collapsed" ? "chevron-left" : "chevron-right"),
+    );
+  }
+
+  function toggleRightPanelExpand(): void {
+    rightPanelMode = rightPanelMode === "expanded" ? "compact" : "expanded";
+    syncRightPanelMode();
+  }
+
+  rightExpandBtn.addEventListener("click", (ev) => {
+    blurOnMouseClick(rightExpandBtn, ev);
+    toggleRightPanelExpand();
+  });
+
   rightCollapseBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(rightCollapseBtn, ev);
-    rightCollapsed = !rightCollapsed;
-    rightPanel.classList.toggle("hud-panel-collapsed", rightCollapsed);
-    rightCollapseBtn.setAttribute("aria-expanded", String(!rightCollapsed));
-    rightCollapseBtn.replaceChildren(createIcon(rightCollapsed ? "chevron-left" : "chevron-right"));
+    rightPanelMode = rightPanelMode === "collapsed" ? "compact" : "collapsed";
+    syncRightPanelMode();
   });
 
   // Center Area (Clear over 3D scene; hosts Decision Dialog when pendingDecision exists)
@@ -678,6 +733,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
     const shortcutItems: [string, string][] = [
       ["Space", "Play / Pause"],
       ["→", "Next step"],
+      ["[ / ]", "Panels"],
       ["1-9", "Scenario"],
       ["R", "Restart"],
       ["C", "Captions"],
@@ -1071,7 +1127,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       healthStatusPill.style.borderColor = STATUS_COLORS.newVersion;
       healthStatusPill.style.color = STATUS_COLORS.newVersion;
 
-      const emptyBox = el("div", "health-empty");
+      const emptyBox = el("div", "health-empty hud-health-empty");
       emptyBox.append(createIcon("check"), el("span", undefined, "No active alerts — update health checks nominal."));
       alertsList.replaceChildren(emptyBox);
       return;
@@ -1489,6 +1545,12 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
       case "toggle-captions":
         cb.onToggleCaptions();
         break;
+      case "toggle-left-panel":
+        toggleLeftPanelExpand();
+        break;
+      case "toggle-right-panel":
+        toggleRightPanelExpand();
+        break;
       case "select-scenario":
         currentScenarioId = action.scenarioId;
         renderScenarioSelect();
@@ -1506,6 +1568,8 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
     document.addEventListener("fullscreenchange", onFullscreenChange);
   }
 
+  syncLeftPanelMode();
+  syncRightPanelMode();
   syncCameraPresetButtons();
   syncFullscreenButton();
   renderPlaybackControls(lastPlayback);
@@ -1534,11 +1598,18 @@ export function createUI(root: HTMLElement, cb: UICallbacks): UIController {
     },
 
     startRun(lesson: LessonDefinition, mode: Mode, scenarioId: Id): void {
+      const isFreshRun = screen === "title" || currentMode !== mode;
       currentLesson = lesson;
       currentMode = mode;
       currentScenarioId = scenarioId;
       if (!lessons.some((l) => l.id === lesson.id)) {
         lessons = [lesson, ...lessons];
+      }
+      if (isFreshRun) {
+        leftPanelMode = mode === "walkthrough" ? "compact" : "expanded";
+        rightPanelMode = mode === "walkthrough" ? "compact" : "expanded";
+        syncLeftPanelMode();
+        syncRightPanelMode();
       }
       eventLog.length = 0;
       lastEventLogVersion = -1;

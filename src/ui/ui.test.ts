@@ -508,4 +508,42 @@ describe("createUI", () => {
     expect(docListeners.get("keydown") ?? []).toHaveLength(0);
     expect(root.children).toHaveLength(0);
   });
+
+  it("starts walkthrough mode with compact side panels and toggles them via [ / ] and buttons", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+
+    ui.showTitle(SAMPLE_LESSONS);
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: true };
+    ui.update(makeSnapshot(), playback);
+
+    const leftPanel = root.findAll((n) => n.classList.contains("hud-panel-left"))[0]!;
+    const rightPanel = root.findAll((n) => n.classList.contains("hud-panel-right"))[0]!;
+
+    expect(leftPanel.classList.contains("hud-panel-compact")).toBe(true);
+    expect(rightPanel.classList.contains("hud-panel-compact")).toBe(true);
+
+    // Toggle left panel via [ key -> expanded, then back to compact
+    fakeDoc.dispatchKey({ key: "[", code: "BracketLeft" });
+    expect(leftPanel.classList.contains("hud-panel-compact")).toBe(false);
+    expect(leftPanel.classList.contains("hud-panel-collapsed")).toBe(false);
+    expect(rightPanel.classList.contains("hud-panel-compact")).toBe(true);
+
+    fakeDoc.dispatchKey({ key: "[", code: "BracketLeft" });
+    expect(leftPanel.classList.contains("hud-panel-compact")).toBe(true);
+
+    // Toggle right panel via ] key -> expanded, then collapse via button
+    fakeDoc.dispatchKey({ key: "]", code: "BracketRight" });
+    expect(rightPanel.classList.contains("hud-panel-compact")).toBe(false);
+
+    const rightSummaryBtn = rightPanel.findAll(
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("Summary"),
+    )[0]!;
+    rightSummaryBtn.click();
+    expect(rightPanel.classList.contains("hud-panel-compact")).toBe(true);
+
+    ui.dispose();
+  });
 });
