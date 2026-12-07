@@ -99,6 +99,7 @@ export interface WorkloadState {
 export interface ComponentState {
   id: Id;
   name: string;
+  group?: string; // display grouping, e.g. "Runlevel 20"; components in one group update in parallel
   version: string;
   available: boolean;
   progressing: boolean;
@@ -291,6 +292,65 @@ export interface LessonDefinition {
   available: boolean; // false = shown as "coming soon" on the title screen
   scenarios: ScenarioDefinition[];
   cluster: ClusterSpec;
+}
+
+// ---------------------------------------------------------------------------
+// Entry points of the three parts. main.ts wires them together.
+//
+//   src/lessons/index.ts : export const LESSONS: LessonDefinition[];
+//                          export function createSimulation(lessonId: Id, scenarioId: Id,
+//                                                           mode: Mode, seed: number): Simulation;
+//   src/scene/index.ts   : export function createScene(container: HTMLElement): SceneController;
+//   src/ui/index.ts      : export function createUI(root: HTMLElement, cb: UICallbacks): UIController;
+//
+// The scene and UI import only this file (never src/platforms or src/lessons).
+// ---------------------------------------------------------------------------
+
+export type CameraPreset = "room" | "control-plane" | "workers";
+
+export interface PlaybackState {
+  playing: boolean;
+  speed: number; // simulated seconds per real second, e.g. 1, 10, 60, 300
+  captionsOn: boolean;
+  autoFollow: boolean;
+}
+
+export interface SceneController {
+  /** Draw the latest state. Called every frame the game loop advances. */
+  update(snapshot: ClusterSnapshot): void;
+  /** Start animations for events (pod flights, LED changes, ...). */
+  handleEvents(events: SimEvent[]): void;
+  setCameraPreset(preset: CameraPreset): void;
+  setAutoFollow(on: boolean): void;
+  /** Animations should stay readable at high sim speeds (cap or compress them). */
+  setPlaybackSpeed(speed: number): void;
+  dispose(): void;
+}
+
+export interface UICallbacks {
+  onStartLesson(lessonId: Id, mode: Mode, scenarioId: Id): void;
+  onExitToTitle(): void;
+  onPlayPause(): void;
+  onNextStep(): void;
+  onSetSpeed(speed: number): void;
+  onRestart(): void;
+  onSelectScenario(scenarioId: Id): void;
+  onAction(action: PlayerAction): void;
+  onCameraPreset(preset: CameraPreset): void;
+  onToggleAutoFollow(): void;
+  onToggleCaptions(): void;
+}
+
+export interface UIController {
+  /** Title screen with the lesson picker (unavailable lessons shown as "coming soon"). */
+  showTitle(lessons: LessonDefinition[]): void;
+  /** Switch from the title screen to the in-run HUD for this lesson/mode/scenario. */
+  startRun(lesson: LessonDefinition, mode: Mode, scenarioId: Id): void;
+  update(snapshot: ClusterSnapshot, playback: PlaybackState): void;
+  handleEvents(events: SimEvent[]): void;
+  /** Challenge mode end screen. */
+  showDebrief(report: ScoreReport): void;
+  dispose(): void;
 }
 
 // ---------------------------------------------------------------------------
