@@ -3,13 +3,16 @@ import { describe, expect, it } from "vitest";
 import type { ClusterSnapshot, NodeState } from "../core/contracts";
 import { SceneAnimationState } from "./animation";
 import {
+  CAMERA_FOV_DEG,
   computeAllPodPlacements,
+  computeAutoFollowFraming,
   computeDatacenterLayout,
   computePresetCameraFraming,
   computeVmPlacements,
 } from "./layout";
 import {
   HEADROOM_USED_THRESHOLD,
+  SELF_HEAL_BANNER_Z,
   SelfHealAnimationTracker,
   computeCrashedPodBadges,
   computeRackAzCapacitySummaries,
@@ -212,6 +215,53 @@ describe("selfHeal scene gating (Lessons 1–8 zero-change invariant)", () => {
       selfHealBannerTopY: hud.topExtentY,
     });
     expect(framingWithBanner.position.z).toBeGreaterThan(framingDefault.position.z);
+
+    // Project top edge of the Resurrector banner through a real PerspectiveCamera
+    // for both Whole room and Auto-Follow (single-rack & multi-rack) to verify
+    // it stays comfortably below the top bar (top 8.5% of screen -> ndcY < 0.83).
+    const projectTopNdcY = (framing: { position: THREE.Vector3; target: THREE.Vector3 }) => {
+      const cam = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, 16 / 9, 0.1, 100);
+      cam.position.copy(framing.position);
+      cam.lookAt(framing.target);
+      cam.updateMatrixWorld();
+      cam.updateProjectionMatrix();
+      const bannerTopPoint = new THREE.Vector3(
+        hud.clusterCenterX,
+        hud.bannerY + 0.325,
+        SELF_HEAL_BANNER_Z,
+      );
+      bannerTopPoint.project(cam);
+      return bannerTopPoint.y;
+    };
+
+    expect(projectTopNdcY(framingWithBanner)).toBeLessThan(0.83);
+
+    const followSingle = computeAutoFollowFraming(
+      "cell-2",
+      snap,
+      layout,
+      16 / 9,
+      vmLayout,
+      [],
+      false,
+      { selfHealBannerTopY: hud.topExtentY },
+    )!;
+    expect(projectTopNdcY(followSingle)).toBeLessThan(0.83);
+
+    const followMulti = computeAutoFollowFraming(
+      "cell-2",
+      snap,
+      layout,
+      16 / 9,
+      vmLayout,
+      [
+        { fromNodeId: "cell-2", toNodeId: "cell-0", toPending: false },
+        { fromNodeId: "cell-2", toNodeId: "cell-3", toPending: false },
+      ],
+      true,
+      { selfHealBannerTopY: hud.topExtentY },
+    )!;
+    expect(projectTopNdcY(followMulti)).toBeLessThan(0.83);
   });
 });
 
@@ -373,6 +423,18 @@ describe("self-healing banner and two-layer timeline strip", () => {
       activity: "no heartbeat",
     };
     snap.nodes[3] = deadCell;
+
+    // Right when cell/host fails BEFORE Locket expiry: non-suspect pods are still on the dead cell.
+    // Layer 1 must NOT report "healed" yet!
+    snap.pods = [
+      { id: "web-1", workloadId: "web", nodeId: "cell-2", phase: "running" },
+      { id: "pay-1", workloadId: "pay", nodeId: "cell-2", phase: "running" },
+    ];
+    const preLocketStrip = deriveTwoLayerStripState(deadCell, snap, 0)!;
+    expect(preLocketStrip.layer1Text).toContain("Detecting");
+    expect(preLocketStrip.layer1Text).not.toContain("healed");
+    expect(preLocketStrip.layer1Tone).toBe("warning");
+
     snap.pods = [
       { id: "web-1", workloadId: "web", nodeId: "cell-2", phase: "running", suspect: true },
       { id: "web-1-rep", workloadId: "web", nodeId: "cell-0", phase: "starting" },

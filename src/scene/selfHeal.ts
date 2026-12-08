@@ -618,6 +618,7 @@ export function deriveTwoLayerStripState(
       : "";
 
   // Layer 1: workload placement / replacement status
+  const podsOnNode = snapshot.pods.filter((p) => p.nodeId === node.id);
   const suspectWorkloadIds = new Set(suspectOnNode.map((p) => p.workloadId));
   const pendingCount = snapshot.pods.filter(
     (p) => p.nodeId === null || p.phase === "pending",
@@ -629,6 +630,7 @@ export function deriveTwoLayerStripState(
       p.phase === "starting" &&
       (suspectWorkloadIds.size === 0 || suspectWorkloadIds.has(p.workloadId)),
   ).length;
+  const nodeNoun = (snapshot.vocabulary.node || "node").toLowerCase();
 
   let layer1Text: string;
   let layer1Tone: LayerStripTone;
@@ -642,6 +644,12 @@ export function deriveTwoLayerStripState(
   } else if (suspectOnNode.length > 0) {
     layer1Text = `L1 · ${suspectOnNode.length} suspect · detecting${elapsedStr}`;
     layer1Tone = "warning";
+  } else if (dead && podsOnNode.length > 0) {
+    layer1Text = `L1 · Detecting ${nodeNoun} loss${elapsedStr}`;
+    layer1Tone = "warning";
+  } else if (startingReplacements > 0) {
+    layer1Text = `L1 · Replacing ${instPlural}${elapsedStr}`;
+    layer1Tone = "working";
   } else if (pendingCount > 0) {
     layer1Text = `L1 · ${pendingCount} waiting for room`;
     layer1Tone = "warning";
@@ -899,24 +907,24 @@ export function computeSelfHealHudPlacements(
   for (const rp of layout.racks) {
     if (rp.rack.kind === "network") continue;
     if (azRackIds.size > 0 && !azRackIds.has(rp.rack.id)) continue;
-    const pillY = rp.totalHeight + 0.34;
+    const pillY = rp.totalHeight + 0.30;
     rackPillYByRack.set(rp.rack.id, pillY);
     sumX += rp.centerX;
     countX++;
-    maxRackTopY = Math.max(maxRackTopY, pillY + 0.24);
+    maxRackTopY = Math.max(maxRackTopY, pillY + 0.22);
   }
 
   if (countX === 0 && layout.racks.length > 0) {
     for (const rp of layout.racks) {
       sumX += rp.centerX;
       countX++;
-      maxRackTopY = Math.max(maxRackTopY, rp.totalHeight + 0.30);
+      maxRackTopY = Math.max(maxRackTopY, rp.totalHeight + 0.28);
     }
   }
 
   const clusterCenterX = countX > 0 ? sumX / countX : 0;
-  const bannerY = Math.max(maxRackTopY + 0.42, 3.6);
-  const topExtentY = bannerY + 0.40;
+  const bannerY = Math.max(maxRackTopY + 0.40, 3.6);
+  const topExtentY = bannerY + 0.38;
 
   return {
     rackPillYByRack,

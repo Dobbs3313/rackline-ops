@@ -5791,6 +5791,9 @@ export function createScene(
           currentVmLayout ?? undefined,
           activeMoves,
           groupCarries,
+          {
+            selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
+          },
         );
         if (framing) {
           const durations = computeVisualDurations(playbackSpeed);
@@ -5809,6 +5812,7 @@ export function createScene(
             hasGuestVms: hasGuestVmWorkloads(currentSnapshot),
             storageServerIds: getStorageServerIds(currentSnapshot),
             storageBannerTopY: storageHudPlacementsCache?.topExtentY,
+            selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
           },
         );
         startCameraTween(framing, 0.85, true);
@@ -6088,6 +6092,9 @@ export function createScene(
               currentVmLayout ?? undefined,
               activeMoves,
               groupCarries,
+              {
+                selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
+              },
             );
             if (framing) {
               const durations = computeVisualDurations(playbackSpeed);

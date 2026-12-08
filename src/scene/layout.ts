@@ -1555,11 +1555,15 @@ export function computePresetCameraFraming(
   );
   // Storage lessons include a compact terminal + caption + controls bottom dock (~50% height)
   // alongside left Storage & right Nodes/Workloads panels. Keep Lessons 1-7 insets unchanged.
-  const insets =
+  const baseInsets =
     options?.insets ??
     (hasStorage
       ? { left: 0.215, right: 0.225, top: 0.068, bottom: 0.515 }
       : getDefaultSafeInsets(options?.hasOperationLog ?? hasVms, hasCommandLog));
+  const insets =
+    options?.selfHealBannerTopY !== undefined
+      ? { ...baseInsets, top: Math.max(baseInsets.top, 0.105) }
+      : baseInsets;
 
   if (preset === "room" || layout.racks.length === 0) {
     const box = buildRoomBoundingBox(layout, resolvedVmLayout);
@@ -1568,7 +1572,11 @@ export function computePresetCameraFraming(
       box.max.z = Math.max(box.max.z, SERVER_FRONT_Z + 0.67);
     }
     if (options?.selfHealBannerTopY !== undefined) {
-      box.max.y = Math.max(box.max.y, options.selfHealBannerTopY);
+      const topY = options.selfHealBannerTopY + 0.16;
+      const frontZ = Math.max(box.max.z, SERVER_FRONT_Z + 0.22);
+      box.expandByPoint(new THREE.Vector3(box.min.x, topY, frontZ));
+      box.expandByPoint(new THREE.Vector3(box.max.x, topY, frontZ));
+      return frameBoxInSafeViewport(box, aspect, insets, 4, 7, 1.06);
     }
     return frameBoxInSafeViewport(box, aspect, insets, 4, 7, hasVms ? 1.02 : 1.04);
   }
@@ -1797,7 +1805,10 @@ export function computePresetCameraFraming(
   // For workers view, include the Pending pad alongside the occupied U range
   if (preset === "workers") {
     if (options?.selfHealBannerTopY !== undefined) {
-      box.max.y = Math.max(box.max.y, options.selfHealBannerTopY);
+      const topY = options.selfHealBannerTopY + 0.16;
+      const frontZ = Math.max(box.max.z, SERVER_FRONT_Z + 0.22);
+      box.expandByPoint(new THREE.Vector3(box.min.x, topY, frontZ));
+      box.expandByPoint(new THREE.Vector3(box.max.x, topY, frontZ));
     }
     if (hasGuestVms && !hasVms) {
       box.min.y = Math.max(0.1, box.min.y - 0.30);
@@ -1873,16 +1884,30 @@ export function computeNodeFollowFraming(
     const box = new THREE.Box3();
     expandBoxForVmRackContent(box, rack, neighbors, vmLayout, includesTopServer);
     // Never frame narrower than one full rack width + VM shelf width
-    const minHalfW = Math.max(RACK_WIDTH, VM_SHELF_WIDTH) * 0.5;
+    const minHalfW =
+      options?.selfHealBannerTopY !== undefined
+        ? Math.max(RACK_WIDTH, VM_SHELF_WIDTH, 4.45) * 0.5
+        : Math.max(RACK_WIDTH, VM_SHELF_WIDTH) * 0.5;
     box.expandByPoint(new THREE.Vector3(rack.centerX - minHalfW, box.min.y, box.min.z));
     box.expandByPoint(new THREE.Vector3(rack.centerX + minHalfW, box.max.y, box.max.z));
 
-    const insets =
+    if (options?.selfHealBannerTopY !== undefined) {
+      const topY = options.selfHealBannerTopY + 0.16;
+      const frontZ = Math.max(box.max.z, SERVER_FRONT_Z + 0.22);
+      box.expandByPoint(new THREE.Vector3(rack.centerX - minHalfW, topY, frontZ));
+      box.expandByPoint(new THREE.Vector3(rack.centerX + minHalfW, topY, frontZ));
+    }
+
+    const rawInsets =
       options?.insets ??
       getDefaultSafeInsets(
         options?.hasOperationLog ?? true,
         Boolean(options?.hasCommandLog),
       );
+    const insets =
+      options?.selfHealBannerTopY !== undefined
+        ? { ...rawInsets, top: Math.max(rawInsets.top, 0.105) }
+        : rawInsets;
     return frameBoxInSafeViewport(box, aspect, insets, 5, 6, 1.08);
   }
 
@@ -1957,8 +1982,12 @@ export function computeAutoFollowFraming(
   }
 
   const hasOpLog = resolvedHasOpLog;
-  const insets =
+  const rawInsets =
     options?.insets ?? getDefaultSafeInsets(hasOpLog, resolvedHasCmdLog);
+  const insets =
+    options?.selfHealBannerTopY !== undefined
+      ? { ...rawInsets, top: Math.max(rawInsets.top, 0.105) }
+      : rawInsets;
   const involvedServerIds = new Set<Id>([vm.hostServerId]);
   const involvedRackIds = new Set<Id>([vm.rackId]);
   let anyPending = false;
@@ -1983,6 +2012,8 @@ export function computeAutoFollowFraming(
   if (anyPending || involvedRackIds.size >= 3) {
     return computePresetCameraFraming("room", layout, snapshot.nodes, aspect, vmLayout, {
       hasOperationLog: hasOpLog,
+      hasCommandLog: resolvedHasCmdLog,
+      selfHealBannerTopY: options?.selfHealBannerTopY,
       insets,
     });
   }
@@ -1996,6 +2027,8 @@ export function computeAutoFollowFraming(
       if (floorGap > 1) {
         return computePresetCameraFraming("room", layout, snapshot.nodes, aspect, vmLayout, {
           hasOperationLog: hasOpLog,
+          hasCommandLog: resolvedHasCmdLog,
+          selfHealBannerTopY: options?.selfHealBannerTopY,
           insets,
         });
       }
@@ -2025,13 +2058,19 @@ export function computeAutoFollowFraming(
         );
       }
       // Include vertical arc lift headroom above the upper moving shelf
-      box.expandByPoint(new THREE.Vector3(box.min.x, box.max.y + 0.35, box.max.z + 0.55));
+      const topHeadroomY =
+        options?.selfHealBannerTopY !== undefined
+          ? Math.max(box.max.y + 0.35, options.selfHealBannerTopY + 0.16)
+          : box.max.y + 0.35;
+      box.expandByPoint(new THREE.Vector3(box.min.x, topHeadroomY, box.max.z + 0.55));
       const roomBox = buildRoomBoundingBox(layout, vmLayout);
       const roomW = roomBox.max.x - roomBox.min.x;
       const twoRackW = box.max.x - box.min.x;
       if (twoRackW > roomW * 0.78) {
         return computePresetCameraFraming("room", layout, snapshot.nodes, aspect, vmLayout, {
           hasOperationLog: hasOpLog,
+          hasCommandLog: resolvedHasCmdLog,
+          selfHealBannerTopY: options?.selfHealBannerTopY,
           insets,
         });
       }
