@@ -497,7 +497,9 @@ export class BoshDeployEngine {
       const anyInFlight = this.hasAnyInFlightVm();
       if (!anyInFlight) {
         this.status = "failed";
-        this.cb.onLog(at, `Task ${this.taskId} | Error: Deployment halted (mixed state retained)`, "error");
+        // Not a real BOSH line (the facts file only says the deploy stops and updated instances stay
+        // on the new version), so it's shown as a marked comment.
+        this.cb.onLog(at, `# Task ${this.taskId} stopped; instances already updated stay on the new version (mixed state)`, "error");
       }
       return;
     }
