@@ -147,6 +147,11 @@ export function isoShadow(ox: number, oy: number, x: number, y: number, w: numbe
   ])}" fill="#02050a" fill-opacity="0.48"/>`;
 }
 
+export type DriveBaySlot = readonly [tone: BladeTone, fill?: number, pop?: number];
+
+const fQuad = (ox: number, oy: number, x0: number, x1: number, y: number, z0: number, z1: number) =>
+  pts([iso(ox, oy, x0, y, z0), iso(ox, oy, x1, y, z0), iso(ox, oy, x1, y, z1), iso(ox, oy, x0, y, z1)]);
+
 export interface RackSlot {
   tone: BladeTone;
   pop?: number;
@@ -157,18 +162,23 @@ export interface RackOpts {
   w?: number;
   d?: number;
   h?: number;
-  slots: RackSlot[];
+  z?: number;
+  slots?: RackSlot[];
+  shelves?: readonly (readonly DriveBaySlot[])[];
   topAccent?: string;
   dimmed?: boolean;
+  shadow?: boolean;
 }
 
 export function isoRack(ox: number, oy: number, x: number, y: number, p: PlatformPalette, o: RackOpts): string {
   const w = o.w ?? 42;
   const d = o.d ?? 34;
   const h = o.h ?? 94;
+  const z = o.z ?? 0;
+  const tall = h >= 50;
   const out: string[] = [
-    isoShadow(ox, oy, x, y, w, d, 5),
-    isoBox(ox, oy, x, y, 0, w, d, h, {
+    ...(o.shadow ?? true ? [isoShadow(ox, oy, x, y, w, d, tall ? 5 : 4)] : []),
+    isoBox(ox, oy, x, y, z, w, d, h, {
       top: p.rackTop,
       left: p.rackLeft,
       right: p.rackRight,
@@ -179,60 +189,92 @@ export function isoRack(ox: number, oy: number, x: number, y: number, p: Platfor
     }),
   ];
 
-  const rA = iso(ox, oy, x + 3, y + d - 2, h + 0.5);
-  const rB = iso(ox, oy, x + w - 3, y + d - 2, h + 0.5);
-  out.push(`<line x1="${rA[0]}" y1="${rA[1]}" x2="${rB[0]}" y2="${rB[1]}" stroke="${o.topAccent ?? p.accent}" stroke-width="2.2"/>`);
+  const rA = iso(ox, oy, x + 3, y + d - 2, z + h + (tall ? 0.5 : 0));
+  const rB = iso(ox, oy, x + w - 3, y + d - 2, z + h + (tall ? 0.5 : 0));
+  out.push(`<line x1="${rA[0]}" y1="${rA[1]}" x2="${rB[0]}" y2="${rB[1]}" stroke="${o.topAccent ?? p.accent}" stroke-width="${tall ? 2.2 : 1.5}"/>`);
 
   const px = 4;
   const pz = 8;
-  out.push(
-    `<polygon points="${pts([
-      iso(ox, oy, x + px, y + d, pz),
-      iso(ox, oy, x + w - px, y + d, pz),
-      iso(ox, oy, x + w - px, y + d, h - pz),
-      iso(ox, oy, x + px, y + d, h - pz),
-    ])}" fill="${p.bayFill}"/>`,
-  );
+  if (tall) out.push(`<polygon points="${fQuad(ox, oy, x + px, x + w - px, y + d, z + pz, z + h - pz)}" fill="${p.bayFill}"/>`);
 
-  const stepZ = (h - pz * 2 - 4) / Math.max(o.slots.length, 1);
-  const bh = Math.max(6, Math.min(11, stepZ - 3.5));
+  if (o.shelves) {
+    const pad = tall ? 10.5 : 3;
+    const stepZ = (h - pad * 2) / Math.max(o.shelves.length, 1);
+    const sh = tall ? Math.max(12, stepZ - 4.5) : h - 6;
+    const rx = x + (tall ? 5.5 : 4.5);
+    const rw = w - (tall ? 11 : 9);
+    const yF = y + d;
+    o.shelves.forEach((bays, si) => {
+      const sz = z + pad + si * stepZ;
+      const bw = (rw - 2.2 * (bays.length - 1)) / Math.max(bays.length, 1);
+      let popSvg = "";
+      bays.forEach(([tone, fill, pop], bi) => {
+        const bx = rx + bi * (bw + 2.2);
+        const col = toneColor(tone, p);
+        const fail = tone === "fail";
+        const sync = tone === "cyan" || tone === "work";
+        if (pop) {
+          const py = yF + pop;
+          const led = iso(ox, oy, bx + bw * 0.5, py, sz + sh - 3.6);
+          const a = iso(ox, oy, bx + 2.2, py, sz + 3);
+          const b = iso(ox, oy, bx + bw - 2.2, py, sz + sh - 7);
+          out.push(`<polygon points="${fQuad(ox, oy, bx, bx + bw, yF, sz, sz + sh)}" fill="#070a12" stroke="${ART_STATUS.fail}" stroke-opacity="0.55" stroke-width="0.8"/>`);
+          popSvg += isoBox(ox, oy, bx, yF - 6, sz, bw, 6 + pop, sh, { top: "#3b1c26", left: "#26121a", right: "#180b10", stroke: ART_STATUS.fail, hi: ART_STATUS.work, sw: 1.15 }) +
+            `<circle cx="${led[0]}" cy="${led[1]}" r="4" fill="${ART_STATUS.work}" fill-opacity="0.32"/><circle cx="${led[0]}" cy="${led[1]}" r="2.1" fill="${ART_STATUS.fail}" stroke="${ART_STATUS.work}" stroke-width="0.8"/><line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="#fecaca" stroke-width="1.35"/>`;
+          return;
+        }
+        const led = iso(ox, oy, bx + bw * 0.5, yF, sz + sh - 3.6);
+        const f = Math.max(0, Math.min(1, fill ?? (fail ? 0 : 0.52)));
+        const z0 = sz + 2.2;
+        const z1 = sz + sh - 7.4;
+        out.push(
+          `<polygon points="${fQuad(ox, oy, bx, bx + bw, yF, sz, sz + sh)}" fill="${p.rackLeft}" stroke="${sync ? col : fail ? ART_STATUS.fail : p.rackStroke}" stroke-width="${sync || fail ? "1.05" : "0.75"}"/>`,
+          ...(sync || fail ? [`<circle cx="${led[0]}" cy="${led[1]}" r="3.6" fill="${col}" fill-opacity="0.28"/>`] : []),
+          `<circle cx="${led[0]}" cy="${led[1]}" r="1.85" fill="${col}"/>`,
+        );
+        if (z1 > z0 + 1.5) {
+          out.push(`<polygon points="${fQuad(ox, oy, bx + 2.1, bx + bw - 2.1, yF, z0, z1)}" fill="#0a0f18"/>`);
+          if (f > 0.04) out.push(`<polygon points="${fQuad(ox, oy, bx + 2.3, bx + bw - 2.3, yF, z0, z0 + (z1 - z0) * f)}" fill="${col}" fill-opacity="${sync ? "0.92" : "0.78"}"/>`);
+        }
+      });
+      if (popSvg) out.push(popSvg);
+    });
+  } else {
+    const slots = o.slots ?? [];
+    const stepZ = (h - pz * 2 - 4) / Math.max(slots.length, 1);
+    const bh = Math.max(6, Math.min(11, stepZ - 3.5));
+    slots.forEach((slot, idx) => {
+      const bz = z + pz + 2 + idx * stepZ;
+      if (slot.empty) {
+        const a = iso(ox, oy, x + px + 2, y + d, bz + bh * 0.5);
+        const b = iso(ox, oy, x + w - px - 2, y + d, bz + bh * 0.5);
+        out.push(`<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="${p.rackStroke}" stroke-opacity="0.35" stroke-dasharray="2.5 2.5" stroke-width="0.9"/>`);
+        return;
+      }
+      if (slot.pop) {
+        out.push(isoServer(ox, oy, x + px, y + d - 16 + slot.pop, bz, p, { w: w - px * 2, d: 20, h: bh, tone: slot.tone }));
+        return;
+      }
+      const col = toneColor(slot.tone, p);
+      out.push(`<polygon points="${fQuad(ox, oy, x + px + 1.5, x + w - px - 1.5, y + d, bz, bz + bh)}" fill="${p.rackLeft}" stroke="${p.rackStroke}" stroke-width="0.75"/>`);
+      const led = iso(ox, oy, x + px + 5.5, y + d, bz + bh * 0.52);
+      const bA = iso(ox, oy, x + px + 10.5, y + d, bz + bh * 0.52);
+      const bB = iso(ox, oy, x + w - px - 4.5, y + d, bz + bh * 0.52);
+      out.push(
+        `<circle cx="${led[0]}" cy="${led[1]}" r="2.1" fill="${col}"/>`,
+        `<line x1="${bA[0]}" y1="${bA[1]}" x2="${bB[0]}" y2="${bB[1]}" stroke="${col}" stroke-opacity="${slot.tone === "off" ? "0.35" : "0.8"}" stroke-width="2"/>`,
+      );
+    });
+  }
 
-  o.slots.forEach((slot, idx) => {
-    const bz = pz + 2 + idx * stepZ;
-    if (slot.empty) {
-      const a = iso(ox, oy, x + px + 2, y + d, bz + bh * 0.5);
-      const b = iso(ox, oy, x + w - px - 2, y + d, bz + bh * 0.5);
-      out.push(`<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="${p.rackStroke}" stroke-opacity="0.35" stroke-dasharray="2.5 2.5" stroke-width="0.9"/>`);
-      return;
+  if (tall) {
+    for (let i = 0; i < 3; i++) {
+      const lz = z + 18 + i * 24;
+      if (lz + 8 > z + h) break;
+      const sA = iso(ox, oy, x + w, y + 6, lz);
+      const sB = iso(ox, oy, x + w, y + d - 6, lz);
+      out.push(`<line x1="${sA[0]}" y1="${sA[1]}" x2="${sB[0]}" y2="${sB[1]}" stroke="${p.rackStroke}" stroke-opacity="0.28" stroke-width="0.9"/>`);
     }
-    if (slot.pop) {
-      out.push(isoServer(ox, oy, x + px, y + d - 16 + slot.pop, bz, p, { w: w - px * 2, d: 20, h: bh, tone: slot.tone }));
-      return;
-    }
-    const col = toneColor(slot.tone, p);
-    out.push(
-      `<polygon points="${pts([
-        iso(ox, oy, x + px + 1.5, y + d, bz),
-        iso(ox, oy, x + w - px - 1.5, y + d, bz),
-        iso(ox, oy, x + w - px - 1.5, y + d, bz + bh),
-        iso(ox, oy, x + px + 1.5, y + d, bz + bh),
-      ])}" fill="${p.rackLeft}" stroke="${p.rackStroke}" stroke-width="0.75"/>`,
-    );
-    const led = iso(ox, oy, x + px + 5.5, y + d, bz + bh * 0.52);
-    const bA = iso(ox, oy, x + px + 10.5, y + d, bz + bh * 0.52);
-    const bB = iso(ox, oy, x + w - px - 4.5, y + d, bz + bh * 0.52);
-    out.push(
-      `<circle cx="${led[0]}" cy="${led[1]}" r="2.1" fill="${col}"/>`,
-      `<line x1="${bA[0]}" y1="${bA[1]}" x2="${bB[0]}" y2="${bB[1]}" stroke="${col}" stroke-opacity="${slot.tone === "off" ? "0.35" : "0.8"}" stroke-width="2"/>`,
-    );
-  });
-
-  for (let i = 0; i < 3; i++) {
-    const lz = 18 + i * 24;
-    if (lz + 8 > h) break;
-    const sA = iso(ox, oy, x + w, y + 6, lz);
-    const sB = iso(ox, oy, x + w, y + d - 6, lz);
-    out.push(`<line x1="${sA[0]}" y1="${sA[1]}" x2="${sB[0]}" y2="${sB[1]}" stroke="${p.rackStroke}" stroke-opacity="0.28" stroke-width="0.9"/>`);
   }
   return `<g>${out.join("")}</g>`;
 }
@@ -288,6 +330,8 @@ export interface VmOpts {
   tone: BladeTone;
   op?: number;
   tetherZ?: number;
+  striped?: boolean;
+  syncing?: boolean;
 }
 
 export function isoVmTile(
@@ -306,9 +350,20 @@ export function isoVmTile(
   if (o.tetherZ !== undefined && z > o.tetherZ) {
     const a = iso(ox, oy, x + s * 0.5, y + s * 0.5, z);
     const b = iso(ox, oy, x + s * 0.5, y + s * 0.5, o.tetherZ);
-    tether = `<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="${col}" stroke-opacity="0.45" stroke-dasharray="2 2" stroke-width="1"/>`;
+    tether = `<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="${col}" stroke-opacity="${o.syncing ? "0.78" : "0.45"}" stroke-dasharray="${o.syncing ? "3 2.5" : "2 2"}" stroke-width="${o.syncing ? "1.6" : "1"}"/>`;
   }
   const ins = s * 0.24;
+  const topMark = o.striped
+    ? `<path d="${[0.25, 0.5, 0.75].map((f) => { const a = iso(ox, oy, x + 4, y + s * f, z + h); const b = iso(ox, oy, x + s - 4, y + s * f, z + h); return `M${a[0]} ${a[1]}L${b[0]} ${b[1]}`; }).join("")}" stroke="#0a1220" stroke-opacity="0.46" stroke-width="1.5"/>`
+    : `<polygon points="${pts([
+      iso(ox, oy, x + ins, y + ins, z + h),
+      iso(ox, oy, x + s - ins, y + ins, z + h),
+      iso(ox, oy, x + s - ins, y + s - ins, z + h),
+      iso(ox, oy, x + ins, y + s - ins, z + h),
+    ])}" fill="#0a1220" fill-opacity="0.34" stroke="#ffffff" stroke-opacity="0.45" stroke-width="0.7"/>`;
+  const ring = o.syncing
+    ? `<polygon points="${pts([iso(ox, oy, x - 3, y - 3, z + h + 1), iso(ox, oy, x + s + 3, y - 3, z + h + 1), iso(ox, oy, x + s + 3, y + s + 3, z + h + 1), iso(ox, oy, x - 3, y + s + 3, z + h + 1)])}" fill="none" stroke="${ART_STATUS.work}" stroke-dasharray="3.5 2.5" stroke-width="1.35"/>`
+    : "";
   return (
     `<g>` +
     tether +
@@ -316,17 +371,13 @@ export function isoVmTile(
       top: col,
       left: p.rackLeft,
       right: p.rackRight,
-      stroke: "#0b111d",
+      stroke: o.syncing ? ART_STATUS.cyan : "#0b111d",
       hi: "#ffffff",
       sw: 1,
       op: o.op,
     }) +
-    `<polygon points="${pts([
-      iso(ox, oy, x + ins, y + ins, z + h),
-      iso(ox, oy, x + s - ins, y + ins, z + h),
-      iso(ox, oy, x + s - ins, y + s - ins, z + h),
-      iso(ox, oy, x + ins, y + s - ins, z + h),
-    ])}" fill="#0a1220" fill-opacity="0.34" stroke="#ffffff" stroke-opacity="0.45" stroke-width="0.7"/>` +
+    topMark +
+    ring +
     `</g>`
   );
 }
@@ -396,14 +447,7 @@ export function isoSwitch(
   o.ports.forEach((pt, idx) => {
     const px = x + 5 + idx * step;
     const pw = Math.max(2.6, step - 2.4);
-    out.push(
-      `<polygon points="${pts([
-        iso(ox, oy, px, y + d, z + 3.2),
-        iso(ox, oy, px + pw, y + d, z + 3.2),
-        iso(ox, oy, px + pw, y + d, z + h - 3.2),
-        iso(ox, oy, px, y + d, z + h - 3.2),
-      ])}" fill="${toneColor(pt, p)}"/>`,
-    );
+    out.push(`<polygon points="${fQuad(ox, oy, px, px + pw, y + d, z + 3.2, z + h - 3.2)}" fill="${toneColor(pt, p)}"/>`);
   });
   return `<g>${out.join("")}</g>`;
 }

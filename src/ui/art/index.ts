@@ -18,6 +18,7 @@ const VALID_ACTIVITIES: ReadonlySet<LessonActivity> = new Set([
   "certificates",
   "virtualization",
   "networking",
+  "storage",
   "operations",
 ]);
 
