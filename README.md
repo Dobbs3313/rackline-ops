@@ -2,7 +2,8 @@
 
 A 3D browser game that teaches DevOps engineers and platform admins how real platform operations
 play out on a rack of bare-metal servers: upgrades, failures, disaster recovery, certificate
-rotation and live migration. You can watch a lesson step by step or run it yourself and be scored.
+rotation, live migration and running out of capacity. You can watch a lesson step by step or run
+it yourself and be scored.
 
 **Play it:** https://rackline-ops-game.web.app, or **download** `rackline-ops.html` from the
 [latest release](https://github.com/Dobbs3313/rackline-ops/releases/latest) and open it in a
@@ -25,6 +26,7 @@ browser. It's one offline file: no install, no internet needed.
 | 7 | Switch maintenance night on bare-metal OpenShift | Bonded NICs, what Kubernetes does with unreachable nodes minute by minute, taint-based eviction, moving virtual IPs, worker latency profiles |
 | 8 | When a disk dies: OpenShift Data Foundation (Ceph) | Three copies across racks, what happens when a disk, server or rack is lost, replacing a disk, full thresholds, and upgrade drains held by Rook |
 | 9 | When a Diego cell dies: Cloud Foundry self-healing | Diego replacing lost app instances, the BOSH Resurrector and its meltdown and lock limits, `bosh cck`, ESXi host failures with and without vSphere HA, capacity headroom, crash restarts |
+| 10 | When the cluster is full: Kubernetes capacity | Requests vs. real usage, `FailedScheduling`, joining a new worker with `kubeadm join` (and expired tokens), QoS classes, OOM kills and node-pressure eviction, priority and preemption, ResourceQuota and LimitRange, the autoscaler hitting its ceiling, N+1 headroom for maintenance |
 
 Every lesson has several scenarios: a happy path, the failures admins actually hit, and traps.
 
