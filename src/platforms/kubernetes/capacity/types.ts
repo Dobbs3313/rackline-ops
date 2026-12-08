@@ -18,6 +18,15 @@ export interface CapacityPod extends PodState {
   remainingSeconds: number;
   /** Simulated timestamp when the Pod was created (used for FIFO tie-breaking & Age). */
   createdAtSimSeconds: number;
+  /** Simulated timestamp when the Pod was scheduled onto a node (for Scheduled event Age). */
+  scheduledAtSimSeconds?: number;
+  /** Simulated timestamp of the first/latest FailedScheduling event and occurrence count (for describe pod Events Age). */
+  firstFailedSchedulingAtSimSeconds?: number;
+  lastFailedSchedulingAtSimSeconds?: number;
+  failedSchedulingCount?: number;
+  /** Simulated timestamps for OOM kills (for RESTARTS `<n> (<age> ago)` and BackOff event Age). */
+  firstOomAtSimSeconds?: number;
+  lastOomAtSimSeconds?: number;
   /** True when this Pod is being terminated because of preemption (vs drain/rollout). */
   preemptedByPodId?: Id;
   /** Extra leaked memory (GiB) accumulated on top of the workload's baseline memoryUsagePerReplicaGiB. */
@@ -67,17 +76,43 @@ export interface InternalJoinToken {
   expired: boolean;
 }
 
+export type K8sEventSource =
+  | "default-scheduler"
+  | "kubelet"
+  | "replicaset-controller"
+  | "horizontal-pod-autoscaler";
+
+export interface K8sEventRow {
+  type: "Normal" | "Warning";
+  reason: string;
+  atSimSeconds: number;
+  firstAtSimSeconds?: number;
+  count?: number;
+  from: K8sEventSource;
+  message: string;
+}
+
 export interface NodeMemoryPressureTracker {
   /** Sim timestamp when memory.available was last < 100Mi. */
   lastPressureAtSimSeconds?: number;
+  /** Sim timestamp of the latest MemoryPressure condition transition. */
+  lastTransitionAtSimSeconds?: number;
+  /** Recorded kubelet events on this node (e.g. EvictionThresholdMet). */
+  events?: K8sEventRow[];
 }
 
 export interface HpaRuntimeState {
   workloadId: Id;
+  /** Sim timestamp when the HPA object was created (defaults to -12d). */
+  createdAtSimSeconds?: number;
   /** Sim timestamp of the last scale-up (for scale-down stabilization window). */
   lastScaleUpAtSimSeconds?: number;
   /** Last evaluated scale-up desired count history for stabilization. */
   lastDesiredReplicas?: number;
+  /** Last observed average Pod CPU usage in cores (for `describe hpa` millicores display). */
+  currentAvgCpuCores?: number;
+  /** Recorded HPA events (e.g. SuccessfulRescale). */
+  events?: K8sEventRow[];
 }
 
 export interface CapacityClusterState {

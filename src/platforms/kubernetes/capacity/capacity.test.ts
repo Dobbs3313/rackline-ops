@@ -5,15 +5,25 @@ import { KUBERNETES_CAPACITY_TIMINGS } from "../../../lessons/kubernetes-capacit
 import {
   computeOomBackoffSeconds,
   computeOomScoreAdj,
+  computePodTemplateHash,
   deriveQosClass,
   evaluatePodAdmission,
   evaluatePodScheduling,
+  formatCapacityGetNodes,
+  formatDescribeEvents,
   formatExpiredTokenJoinError,
   formatFitHistogram,
+  formatHumanDuration,
   formatKubeletMemoryEvictionMessage,
+  formatKubectlDescribeHpa,
   formatKubectlDescribeNode,
+  formatKubectlDescribePod,
   formatKubectlGetHpa,
+  formatKubectlGetPods,
+  formatLessonRfc1123Z,
+  formatMemoryKi,
   formatSuccessfulWorkerJoinOutput,
+  K8S_SAFE_ALPHANUMS,
   rankPodsForMemoryEviction,
   reconcileHpa,
   TAINT_CONTROL_PLANE_NO_SCHEDULE,
@@ -615,7 +625,7 @@ describe("Lesson 10: Topology, workload tuning, and all 8 scenarios", () => {
     expect(simTrap.score().mistakes).toHaveLength(2);
   });
 
-  it("Scenario 5 (noisy-namespace): shows ReplicaSet FailedCreate without UNCONFIRMED source name, fixes with LimitRange, handles quota ceiling", () => {
+  it("Scenario 5 (noisy-namespace): shows ReplicaSet FailedCreate with verified replicaset-controller & Age, fixes with LimitRange, handles quota ceiling", () => {
     const sim = createSimulation("kubernetes-capacity", "noisy-namespace", "challenge", 19);
     const run = runToCompletion(sim, {
       "s5-add-limitrange": "apply-limitrange",
@@ -629,8 +639,10 @@ describe("Lesson 10: Topology, workload tuning, and all 8 scenarios", () => {
       "failed quota: reports-quota: must specify limits.memory for: export; requests.cpu for: export; requests.memory for: export",
     );
     expect(logs).toContain("exceeded quota: reports-quota");
-    // Must NEVER print UNCONFIRMED replicaset-controller source name!
-    expect(logs).not.toContain("replicaset-controller");
+    // Verified in facts §11: replicaset-controller + Age column + generated Deployment Pod name
+    expect(logs).toContain("replicaset-controller");
+    expect(logs).toMatch(/Type\s+Reason\s+Age\s+From\s+Message/);
+    expect(logs).toMatch(/pods "reports-export-[bcdfghjklmnpqrstvwxz2456789]{8,10}-[bcdfghjklmnpqrstvwxz2456789]{5}" is forbidden/);
   });
 
   it("Scenario 6 (hpa-ceiling): scales 3 -> 7 -> 10 (TooManyReplicas), rewards making room before raising maxReplicas", () => {
@@ -795,5 +807,199 @@ describe("Lesson 10: Topology, workload tuning, and all 8 scenarios", () => {
       expect(sim.snapshot().finished, `walkthrough scenario ${sc.id} should finish`).toBe(true);
       expect(sim.score().total, `walkthrough scenario ${sc.id} clean score`).toBe(100);
     }
+  });
+
+  it("verifies §11 output details: HumanDuration, event tables, RFC1123Z, Pod names & hash rollouts, RESTARTS, eviction consistency, HPA describe, and plain-word alerts", () => {
+    // 1. HumanDuration across all Kubernetes thresholds (§11)
+    expect(formatHumanDuration(0)).toBe("0s");
+    expect(formatHumanDuration(45)).toBe("45s");
+    expect(formatHumanDuration(119)).toBe("119s");
+    expect(formatHumanDuration(180)).toBe("3m");
+    expect(formatHumanDuration(200)).toBe("3m20s");
+    expect(formatHumanDuration(47 * 60)).toBe("47m");
+    expect(formatHumanDuration(4 * 3600 + 15 * 60)).toBe("4h15m");
+    expect(formatHumanDuration(30 * 3600)).toBe("30h");
+    expect(formatHumanDuration(3 * 86400 + 4 * 3600)).toBe("3d4h");
+    expect(formatHumanDuration(12 * 86400)).toBe("12d");
+
+    // Zero quantities never print 0Ki
+    expect(formatMemoryKi(0)).toBe("0");
+    expect(formatMemoryKi(87432 / (1024 * 1024))).toBe("87432Ki");
+
+    // 2. Event tables: empty prints `Events:  <none>`, non-empty prints Type/Reason/Age/From/Message + repeated ages
+    expect(formatDescribeEvents([], 100)).toEqual(["Events:  <none>"]);
+    const evTable = formatDescribeEvents(
+      [
+        {
+          type: "Warning",
+          reason: "BackOff",
+          atSimSeconds: 80,
+          firstAtSimSeconds: 20,
+          count: 3,
+          from: "kubelet",
+          message: "spec.containers{resizer}: Back-off restarting failed container resizer in pod p_media(<uid>)",
+        },
+      ],
+      100,
+    ).join("\n");
+    expect(evTable).toMatch(/Type\s+Reason\s+Age\s+From\s+Message/);
+    expect(evTable).toMatch(/----\s+------\s+----\s+----\s+-------/);
+    expect(evTable).toContain("20s (x3 over 80s)");
+    expect(evTable).toContain("spec.containers{resizer}: Back-off restarting failed container resizer");
+
+    // 3. Pod naming: Deployment <name>-<8-10 hash>-<5>, DaemonSet <name>-<5>, StatefulSet <name>-<ord>, new hash on rollout
+    const hashA = computePodTemplateHash("reports-batch|rev=1|cpuReq=4");
+    const hashB = computePodTemplateHash("reports-batch|rev=2|cpuReq=0.5");
+    expect(hashA).not.toBe(hashB);
+    expect(hashA.length).toBeGreaterThanOrEqual(8);
+    expect(hashA.length).toBeLessThanOrEqual(10);
+    for (const ch of hashA) {
+      expect(K8S_SAFE_ALPHANUMS).toContain(ch);
+    }
+
+    const sim1 = createSimulation("kubernetes-capacity", "pending-idle-cpus", "challenge", 7);
+    const snapStart = sim1.snapshot();
+    const depRe = new RegExp(`^[a-z0-9-]+-[${K8S_SAFE_ALPHANUMS}]{8,10}-[${K8S_SAFE_ALPHANUMS}]{5}$`);
+    const dsRe = new RegExp(`^[a-z0-9-]+-[${K8S_SAFE_ALPHANUMS}]{5}$`);
+    for (const p of snapStart.pods) {
+      const w = snapStart.workloads.find((x) => x.id === p.workloadId)!;
+      if (w.controller === "StatefulSet") {
+        expect(p.id).toMatch(/^postgres-\d+$/);
+      } else if (w.controller === "DaemonSet") {
+        expect(p.id).toMatch(dsRe);
+      } else {
+        expect(p.id).toMatch(depRe);
+      }
+    }
+    const oldBatchHashes = new Set(
+      snapStart.pods
+        .filter((p) => p.workloadId === "reports-batch")
+        .map((p) => p.id.split("-").slice(-2, -1)[0]),
+    );
+    expect(oldBatchHashes.size).toBe(1);
+    const run1 = runToCompletion(sim1, { "s1-fix-pending": "rightsize-reports" });
+    const newBatchHashes = new Set(
+      sim1
+        .snapshot()
+        .pods.filter((p) => p.workloadId === "reports-batch")
+        .map((p) => p.id.split("-").slice(-2, -1)[0]),
+    );
+    expect(newBatchHashes.size).toBe(1);
+    expect([...newBatchHashes][0]).not.toBe([...oldBatchHashes][0]);
+
+    // 4. Describe node: dashes row + real RFC1123Z timestamps (never `-`) + Events
+    const logs1 = collectLogText(run1.snapshots);
+    expect(logs1).toMatch(/Type\s+Status\s+LastHeartbeatTime\s+LastTransitionTime\s+Reason\s+Message/);
+    expect(logs1).toMatch(/----\s+------\s+-----------------\s+------------------\s+------\s+-------/);
+    expect(logs1).toMatch(/[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} \+0000/);
+    expect(logs1).not.toMatch(/Type\s+Reason\s+From\s+Message/);
+    expect(logs1).not.toMatch(/Type\s+Reason\s+Message/);
+    expect(formatLessonRfc1123Z(845)).toBe("Sat, 05 Dec 2026 09:14:05 +0000");
+
+    // 5. kubectl get nodes AGE column (Scenario 2 joins worker-6)
+    const sim2 = createSimulation("kubernetes-capacity", "add-a-worker", "challenge", 11);
+    const run2 = runToCompletion(sim2, {
+      "s2-create-token": "create-token-24h",
+      "s2-run-join": "join-with-ca-hash",
+    });
+    const logs2 = collectLogText(run2.snapshots);
+    expect(logs2).toMatch(/NAME\s+STATUS\s+ROLES\s+AGE\s+VERSION/);
+    expect(logs2).toMatch(/worker-6\s+Ready\s+<none>\s+30s\s+v1\.37\.3/);
+    const getNodesOut = formatCapacityGetNodes(sim2.snapshot().nodes).join("\n");
+    expect(getNodesOut).toMatch(/NAME\s+STATUS\s+ROLES\s+AGE\s+VERSION/);
+
+    // 6. Scenario 3: RESTARTS `<n> (<age> ago)`, BackOff field-path, NO `available: 0Ki`, near-full worker-2 in top node, new hash on set resources & rollback
+    const sim3 = createSimulation("kubernetes-capacity", "memory-hog", "challenge", 13);
+    const run3 = runToCompletion(sim3, {
+      "s3-contain-leak": "set-memory-limits",
+      "s3-rollback-cleanup": "rollback-and-cleanup",
+    });
+    const logs3 = collectLogText(run3.snapshots);
+    expect(logs3).not.toContain("available: 0Ki");
+    expect(logs3).toContain("available: 87432Ki");
+    expect(logs3).toMatch(/worker-2\s+\d+m\s+\d+%\s+\d+Mi\s+(9[5-9]|100)%/);
+    expect(logs3).toContain("spec.containers{resizer}: Back-off restarting failed container resizer in pod image-resizer-");
+    expect(logs3).toMatch(/CrashLoopBackOff\s+1 \(\d+s ago\)/);
+
+    // Direct unit check on get pods RESTARTS format (`1 (20s ago)`) & describe pod BackOff
+    const testW: WorkloadState = {
+      id: "image-resizer",
+      name: "image-resizer",
+      kind: "app",
+      replicas: 1,
+      cpuPerReplica: 0,
+      colorIndex: 9,
+      availableReplicas: 0,
+      controller: "Deployment",
+      resources: {
+        namespace: "media",
+        cpuUsagePerReplica: 0.4,
+        memoryUsagePerReplicaGiB: 0.4,
+        qosClass: "Burstable",
+        priority: 0,
+      },
+    };
+    const oomPod = makeTestPod({
+      id: "image-resizer-6895d76c97-rcrp4",
+      workloadId: "image-resizer",
+      phase: "crashed",
+      statusText: "CrashLoopBackOff",
+      containerName: "resizer",
+      crashCount: 1,
+      lastTerminationReason: "OOMKilled",
+      firstOomAtSimSeconds: 100,
+      lastOomAtSimSeconds: 100,
+      createdAtSimSeconds: 50,
+    });
+    const getPodsOut = formatKubectlGetPods({
+      pods: [oomPod],
+      failedPods: [],
+      workloadsById: new Map([[testW.id, testW]]),
+      namespace: "media",
+      simSeconds: 120,
+    }).join("\n");
+    expect(getPodsOut).toContain("1 (20s ago)");
+    const descPodOut = formatKubectlDescribePod({
+      pod: oomPod,
+      workload: testW,
+      simSeconds: 120,
+    }).join("\n");
+    expect(descPodOut).toContain("spec.containers{resizer}: Back-off restarting failed container resizer");
+    expect(descPodOut).toMatch(/Warning\s+BackOff\s+20s\s+kubelet/);
+
+    // 7. Scenario 6: kubectl describe hpa matches §11 verbatim (CreationTimestamp, Metrics, Conditions dashes, Events table)
+    const sim6 = createSimulation("kubernetes-capacity", "hpa-ceiling", "challenge", 23);
+    const run6 = runToCompletion(sim6, {
+      "s6-order-decision": "make-room-first",
+      "s6-raise-max": "patch-max-16",
+    });
+    const logs6 = collectLogText(run6.snapshots);
+    expect(logs6).toContain("CreationTimestamp:");
+    expect(logs6).toContain("Metrics:                                               ( current / target )");
+    expect(logs6).toMatch(/resource cpu on pods\s+\(as a percentage of request\):\s+\d+% \(\d+m\) \/ 70%/);
+    expect(logs6).toContain("horizontal-pod-autoscaler");
+    const webW = sim6.snapshot().workloads.find((w) => w.id === "web-frontend")!;
+    const hpaDesc = formatKubectlDescribeHpa(webW, { simSeconds: 60 }).join("\n");
+    expect(hpaDesc).toContain("CreationTimestamp:");
+    expect(hpaDesc).toContain("Events:  <none>");
+
+    // 8. Scenario 7: plain-word alerts (no DrainBlockedByPDB or BMCCorrectableMemoryError); MemoryPressure stays in Scenario 3
+    const sim7 = createSimulation("kubernetes-capacity", "maintenance-no-headroom", "challenge", 29);
+    const run7 = runToCompletion(sim7, {
+      "s7-unblock-drain": "scale-down-batch-night",
+      "s7-uncordon": "uncordon-worker4",
+    });
+    const alertNames7 = run7.events
+      .filter((e): e is Extract<SimEvent, { type: "alert-fired" }> => e.type === "alert-fired")
+      .map((e) => e.alert.name);
+    expect(alertNames7).toContain("BMC: correctable memory errors on worker-4");
+    expect(alertNames7).toContain("Drain blocked by a PodDisruptionBudget");
+    expect(alertNames7).not.toContain("BMCCorrectableMemoryError");
+    expect(alertNames7).not.toContain("DrainBlockedByPDB");
+
+    const alertNames3 = run3.events
+      .filter((e): e is Extract<SimEvent, { type: "alert-fired" }> => e.type === "alert-fired")
+      .map((e) => e.alert.name);
+    expect(alertNames3).toContain("MemoryPressure");
   });
 });

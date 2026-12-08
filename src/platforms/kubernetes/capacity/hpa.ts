@@ -48,6 +48,7 @@ export function reconcileHpa(params: {
   if (runningPods.length === 0 || workload.cpuPerReplica <= 1e-9) {
     hpa.currentCpuUtilizationPercent = null;
     hpa.desiredReplicas = workload.replicas;
+    runtime.currentAvgCpuCores = undefined;
     delete hpa.limitedReason;
     return {
       workloadId: workload.id,
@@ -64,6 +65,7 @@ export function reconcileHpa(params: {
     totalCpuUse += getPodCpuUse(p);
   }
   const avgCpuUse = totalCpuUse / runningPods.length;
+  runtime.currentAvgCpuCores = avgCpuUse;
   const utilPct = Math.round((avgCpuUse / workload.cpuPerReplica) * 100);
   hpa.currentCpuUtilizationPercent = utilPct;
 

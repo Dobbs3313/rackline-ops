@@ -220,6 +220,17 @@ export function runMemoryPressureHousekeeping(params: {
         const taints = new Set(node.taints ?? []);
         taints.add(TAINT_MEMORY_PRESSURE_NO_SCHEDULE);
         node.taints = Array.from(taints);
+        tracker.lastTransitionAtSimSeconds = simSeconds;
+        tracker.events = [
+          ...(tracker.events ?? []),
+          {
+            type: "Warning",
+            reason: "EvictionThresholdMet",
+            atSimSeconds: simSeconds,
+            from: "kubelet",
+            message: "Attempting to reclaim memory",
+          },
+        ];
         pressureEnteredNodeIds.push(node.id);
       }
 
@@ -273,6 +284,7 @@ export function runMemoryPressureHousekeeping(params: {
         if (node.taints) {
           node.taints = node.taints.filter((t) => t !== TAINT_MEMORY_PRESSURE_NO_SCHEDULE);
         }
+        tracker.lastTransitionAtSimSeconds = simSeconds;
         pressureClearedNodeIds.push(node.id);
       }
     }

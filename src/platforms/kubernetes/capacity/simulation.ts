@@ -48,6 +48,7 @@ import { formatDrainPdbRetryLine } from "../outputFormatters";
 import { CAPACITY_CAPTIONS } from "./captions";
 import {
   formatCapacityGetNodes,
+  formatEvictedEvent,
   formatEvictionThresholdMetEvent,
   formatHpaRescaleEvent,
   formatKubeadmTokenList,
@@ -62,9 +63,15 @@ import {
   formatKubectlTopPod,
   formatOomBackOffEvent,
   formatPreemptedEvent,
+  formatReplicaSetFailedCreateEvent,
   formatScheduledEvent,
   formatSetResourcesOutput,
 } from "./formatters";
+import {
+  buildDeploymentTemplateKey,
+  computePodTemplateHash,
+  generatePodSuffix,
+} from "./podNames";
 import { reconcileHpa } from "./hpa";
 import {
   CLUSTER_CA_CERT_HASH,
@@ -115,6 +122,9 @@ export const KUBERNETES_CAPACITY_VOCABULARY: PlatformVocabulary = {
 
 const MAX_LOG_LINES = 240;
 const DAEMONSET_SET = new Set<Id>(CAPACITY_DAEMONSET_WORKLOAD_IDS);
+/** Observed available memory just under the 100Mi (102400Ki) hard eviction threshold (facts §11). */
+const TARGET_EVICTION_AVAILABLE_KI = 87432;
+const TARGET_EVICTION_AVAILABLE_GIB = TARGET_EVICTION_AVAILABLE_KI / (1024 * 1024);
 
 const SCENARIO_PHASES: Readonly<Record<Id, PhaseInfo[]>> = {
   "pending-idle-cpus": [
@@ -240,7 +250,9 @@ export class KubernetesCapacitySimulation implements Simulation {
   // Periodic loop accumulators
   private housekeepingAccumulator = 0;
   private hpaAccumulator = 0;
-  private podCounterByWorkload = new Map<Id, number>();
+  private statefulSetOrdinalByWorkload = new Map<Id, number>();
+  private templateRevisionByWorkload = new Map<Id, number>();
+  private nodeJoinedAtByNodeId = new Map<Id, number>();
 
   // Availability tracking (baseline-referenced so scaling up does not penalize SLO)
   private totalTrackedSeconds = 0;
@@ -264,6 +276,7 @@ export class KubernetesCapacitySimulation implements Simulation {
   };
   private s3SecondEvictionPending = false;
   private s3OomObserved = false;
+  private s3OomObservedAt?: number;
   private s3RolloutWaiting = false;
   private s6RoomMade = false;
   private s6MaxRaised = false;
@@ -406,10 +419,57 @@ export class KubernetesCapacitySimulation implements Simulation {
     return 1;
   }
 
-  private nextPodName(workloadId: Id): string {
-    const idx = this.podCounterByWorkload.get(workloadId) ?? 0;
-    this.podCounterByWorkload.set(workloadId, idx + 1);
-    return `${workloadId}-${idx}`;
+  private getDeploymentTemplateHash(workload: WorkloadState): string {
+    const rev = this.templateRevisionByWorkload.get(workload.id) ?? 1;
+    return computePodTemplateHash(buildDeploymentTemplateKey(workload, rev));
+  }
+
+  private getReplicaSetName(workload: WorkloadState): string {
+    return `${workload.id}-${this.getDeploymentTemplateHash(workload)}`;
+  }
+
+  private podNameInUse(candidate: string): boolean {
+    return (
+      this.state.pods.some((p) => p.id === candidate) ||
+      this.state.failedPods.some((fp) => fp.id === candidate || fp.name === candidate)
+    );
+  }
+
+  /**
+   * Generates deterministic Kubernetes Pod names (facts §11):
+   * - StatefulSet: `<name>-<ordinal>` (`postgres-0`)
+   * - DaemonSet: `<daemonset>-<5 chars>` (`cni-agent-x7k2p`)
+   * - Deployment: `<deployment>-<pod-template-hash>-<5 chars>` (`web-frontend-7c9f6d5b8-q2x7k`)
+   */
+  private nextPodName(workload: WorkloadState): string {
+    if (workload.controller === "StatefulSet") {
+      const ord = this.statefulSetOrdinalByWorkload.get(workload.id) ?? 0;
+      this.statefulSetOrdinalByWorkload.set(workload.id, ord + 1);
+      return `${workload.id}-${ord}`;
+    }
+    const prefix =
+      workload.controller === "DaemonSet" ? workload.id : this.getReplicaSetName(workload);
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const candidate = `${prefix}-${generatePodSuffix(this.rng)}`;
+      if (!this.podNameInUse(candidate)) {
+        return candidate;
+      }
+    }
+    return `${prefix}-${generatePodSuffix(this.rng)}`;
+  }
+
+  private getNodeAgeSecondsMap(): Map<string, number> {
+    const ages = new Map<string, number>();
+    for (const n of this.state.nodes) {
+      if (n.joined === false) continue;
+      const joinedAt = this.nodeJoinedAtByNodeId.get(n.id);
+      if (joinedAt !== undefined) {
+        ages.set(n.id, Math.max(0, this.clock.now - joinedAt));
+      } else {
+        ages.set(n.id, 12 * 86400 + Math.max(0, this.clock.now));
+      }
+    }
+    return ages;
   }
 
   private makePod(params: {
@@ -426,12 +486,13 @@ export class KubernetesCapacitySimulation implements Simulation {
   }): CapacityPod {
     const { workload } = params;
     return {
-      id: this.nextPodName(workload.id),
+      id: this.nextPodName(workload),
       workloadId: workload.id,
       nodeId: params.nodeId,
       phase: params.phase,
       remainingSeconds: params.remainingSeconds ?? 0,
       createdAtSimSeconds: params.createdAtSimSeconds,
+      ...(params.nodeId !== null ? { scheduledAtSimSeconds: params.createdAtSimSeconds } : {}),
       leakedMemoryGiB: 0,
       memoryUsageOverrideGiB: params.memoryUsageOverrideGiB,
       oomFlashRemainingSeconds: 0,
@@ -699,7 +760,7 @@ export class KubernetesCapacitySimulation implements Simulation {
         Math.min(
           node.capacityMemoryGiB ?? 128,
           sysMem + (usedMemByNode.get(node.id) ?? 0),
-        ).toFixed(3),
+        ).toFixed(6),
       );
     }
 
@@ -825,7 +886,7 @@ export class KubernetesCapacitySimulation implements Simulation {
     options: { missingSpecs?: boolean; quiet?: boolean } = {},
   ): CapacityPod | undefined {
     const ns = workload.resources?.namespace ?? "default";
-    const podName = this.nextPodName(workload.id);
+    const podName = this.nextPodName(workload);
     const containerName = WORKLOAD_CONTAINER_NAMES[workload.id] ?? workload.id;
     const wMap = this.workloadsById();
 
@@ -846,7 +907,7 @@ export class KubernetesCapacitySimulation implements Simulation {
     });
 
     if (!admission.admitted && admission.errorMessage) {
-      const rsName = `${workload.id}-6f8b9c4d7`;
+      const rsName = this.getReplicaSetName(workload);
       this.rsFailures.push({
         namespace: ns,
         workloadId: workload.id,
@@ -855,7 +916,7 @@ export class KubernetesCapacitySimulation implements Simulation {
         message: admission.errorMessage,
       });
       if (!options.quiet) {
-        this.pushLog(`Warning  FailedCreate  Error creating: ${admission.errorMessage}`, {
+        this.pushLog(formatReplicaSetFailedCreateEvent(admission.errorMessage), {
           kind: "output",
           level: "warning",
         });
@@ -906,6 +967,10 @@ export class KubernetesCapacitySimulation implements Simulation {
       pod.phase = "starting";
       pod.reason = undefined;
       pod.nominatedNodeId = undefined;
+      pod.scheduledAtSimSeconds = this.clock.now;
+      pod.firstFailedSchedulingAtSimSeconds = undefined;
+      pod.lastFailedSchedulingAtSimSeconds = undefined;
+      pod.failedSchedulingCount = undefined;
       pod.remainingSeconds = KUBERNETES_CAPACITY_TIMINGS.podStartingSeconds;
       recomputeCapacityAllocations(this.state.nodes, this.state.pods);
       events.push({ type: "pod-scheduled", at: this.clock.now, podId: pod.id, toNodeId: fit.fitNode.id });
@@ -943,6 +1008,13 @@ export class KubernetesCapacitySimulation implements Simulation {
     const wasAlreadyPendingWithReason = pod.phase === "pending" && pod.reason !== undefined;
     pod.phase = "pending";
     pod.reason = fit.failedSchedulingMessage;
+    if (pod.firstFailedSchedulingAtSimSeconds === undefined) {
+      pod.firstFailedSchedulingAtSimSeconds = this.clock.now;
+      pod.failedSchedulingCount = 1;
+    } else if (this.clock.now > (pod.lastFailedSchedulingAtSimSeconds ?? -Infinity)) {
+      pod.failedSchedulingCount = (pod.failedSchedulingCount ?? 1) + 1;
+    }
+    pod.lastFailedSchedulingAtSimSeconds = this.clock.now;
     if (!wasAlreadyPendingWithReason) {
       events.push({ type: "pod-pending", at: this.clock.now, podId: pod.id });
     }
@@ -1032,10 +1104,24 @@ export class KubernetesCapacitySimulation implements Simulation {
       memoryLimitGiB: w.resources.memoryLimitPerReplicaGiB,
     });
 
-    // Roll existing Pods: update their template requests/limits and reset any leaked memory
-    // (simulating Deployment rolling replacement over podStartingSeconds).
+    // Bump Deployment template revision so rolled Pods get a NEW `<pod-template-hash>` (facts §11).
+    const nextRev = (this.templateRevisionByWorkload.get(workloadId) ?? 1) + 1;
+    this.templateRevisionByWorkload.set(workloadId, nextRev);
+
+    // Roll existing Pods: replace with new ReplicaSet Pod names, updated template requests/limits,
+    // and clean runtime state (simulating Deployment rolling replacement over podStartingSeconds).
     for (const p of this.state.pods) {
       if (p.workloadId !== workloadId) continue;
+      if (w.controller === "Deployment") {
+        p.id = this.nextPodName(w);
+      }
+      p.createdAtSimSeconds = this.clock.now;
+      p.scheduledAtSimSeconds = p.nodeId !== null ? this.clock.now : undefined;
+      p.firstFailedSchedulingAtSimSeconds = undefined;
+      p.lastFailedSchedulingAtSimSeconds = undefined;
+      p.failedSchedulingCount = undefined;
+      p.firstOomAtSimSeconds = undefined;
+      p.lastOomAtSimSeconds = undefined;
       p.cpuRequest = w.cpuPerReplica;
       p.memoryRequestGiB = w.memoryPerReplicaGiB ?? 0;
       p.cpuLimit = w.resources.cpuLimitPerReplica;
@@ -1070,6 +1156,7 @@ export class KubernetesCapacitySimulation implements Simulation {
 
     const w6 = this.getNode("worker-6");
     if (w6) {
+      this.nodeJoinedAtByNodeId.set("worker-6", this.clock.now);
       w6.joined = true;
       w6.lifecycle = "not-ready";
       w6.schedulable = false;
@@ -1209,7 +1296,7 @@ export class KubernetesCapacitySimulation implements Simulation {
           this.fireAlert(
             {
               id: "drain-pdb-blocked",
-              name: "DrainBlockedByPDB",
+              name: "Drain blocked by a PodDisruptionBudget",
               severity: "warning",
               message: retryLine,
               nodeId,
@@ -1277,7 +1364,13 @@ export class KubernetesCapacitySimulation implements Simulation {
         }
         this.workerJoin.inProgress = false;
         this.workerJoin.phase = "done";
-        this.runShellCommand("cp-0", "kubectl get nodes", formatCapacityGetNodes(this.state.nodes));
+        this.runShellCommand(
+          "cp-0",
+          "kubectl get nodes",
+          formatCapacityGetNodes(this.state.nodes, {
+            ageSecondsByNodeId: this.getNodeAgeSecondsMap(),
+          }),
+        );
         this.schedulePendingQueue(events);
       }
     }
@@ -1286,12 +1379,44 @@ export class KubernetesCapacitySimulation implements Simulation {
     const wMap = this.workloadsById();
     for (const pod of this.state.pods) {
       if (pod.phase === "running" && pod.nodeId !== null && this.state.leakingWorkloads.has(pod.workloadId)) {
-        pod.leakedMemoryGiB += KUBERNETES_CAPACITY_TIMINGS.memoryLeakRateGiBPerSec * dt;
+        const leakDelta = KUBERNETES_CAPACITY_TIMINGS.memoryLeakRateGiBPerSec * dt;
+        if (pod.memoryLimitGiB === undefined) {
+          // Cap unbounded RSS at physical RAM minus observed eviction threshold (~87432Ki < 100Mi)
+          // so available memory is strictly just under 100Mi (never 0Ki) and container usage
+          // sums consistently with the node's total memory (facts §11).
+          const node = this.getNode(pod.nodeId);
+          if (node) {
+            const capMem = node.capacityMemoryGiB ?? 128;
+            const sysMem =
+              node.role === "control-plane"
+                ? NODE_SYSTEM_OVERHEAD.controlPlaneMemoryGiB
+                : NODE_SYSTEM_OVERHEAD.workerMemoryGiB;
+            let otherMem = sysMem;
+            for (const other of this.state.pods) {
+              if (other.id === pod.id || other.nodeId !== node.id || other.phase === "pending") {
+                continue;
+              }
+              otherMem += this.getPodUsage(other).memoryGiB;
+            }
+            const w = wMap.get(pod.workloadId);
+            const baseMem = pod.memoryUsageOverrideGiB ?? w?.resources?.memoryUsagePerReplicaGiB ?? 0;
+            const maxLeak = Math.max(0, capMem - TARGET_EVICTION_AVAILABLE_GIB - otherMem - baseMem);
+            pod.leakedMemoryGiB = Math.min(pod.leakedMemoryGiB + leakDelta, maxLeak);
+          } else {
+            pod.leakedMemoryGiB += leakDelta;
+          }
+        } else {
+          pod.leakedMemoryGiB += leakDelta;
+        }
         const usage = this.getPodUsage(pod);
         if (pod.memoryLimitGiB !== undefined && usage.memoryGiB > pod.memoryLimitGiB) {
           // Kernel OOM kill inside container limit (facts §4)!
           pod.phase = "crashed";
           pod.crashCount = (pod.crashCount ?? 0) + 1;
+          if (pod.firstOomAtSimSeconds === undefined) {
+            pod.firstOomAtSimSeconds = now;
+          }
+          pod.lastOomAtSimSeconds = now;
           pod.lastTerminationReason = "OOMKilled";
           pod.statusText = "OOMKilled";
           pod.oomFlashRemainingSeconds = 3;
@@ -1304,6 +1429,9 @@ export class KubernetesCapacitySimulation implements Simulation {
           pod.leakedMemoryGiB = 0;
           this.state.stats.oomKilledCount++;
           this.s3OomObserved = true;
+          if (this.s3OomObservedAt === undefined) {
+            this.s3OomObservedAt = now;
+          }
           events.push({
             type: "pod-crashed",
             at: now,
@@ -1432,7 +1560,7 @@ export class KubernetesCapacitySimulation implements Simulation {
           fromNodeId: ev.nodeId,
           reason: "node-pressure",
         });
-        this.pushLog(`Warning  Evicted  kubelet  ${ev.failedPodInfo.message}`, {
+        this.pushLog(formatEvictedEvent(ev.failedPodInfo.message), {
           kind: "output",
           level: "warning",
         });
@@ -1478,6 +1606,16 @@ export class KubernetesCapacitySimulation implements Simulation {
         });
         if (res && res.rescaled) {
           if (res.newReplicas > res.previousReplicas) {
+            runtime.events = [
+              ...(runtime.events ?? []),
+              {
+                type: "Normal",
+                reason: "SuccessfulRescale",
+                atSimSeconds: now,
+                from: "horizontal-pod-autoscaler",
+                message: `New size: ${res.newReplicas}; reason: cpu resource utilization (percentage of request) above target`,
+              },
+            ];
             this.pushLog(formatHpaRescaleEvent(res.newReplicas), { kind: "output" });
           } else {
             this.pushLog(`# HPA scaled ${w.name} down to ${res.newReplicas} replicas`, {
@@ -1626,7 +1764,11 @@ export class KubernetesCapacitySimulation implements Simulation {
         this.runShellCommand(
           "cp-0",
           `kubectl describe pod ${pendingOrderPod.id} -n shop`,
-          formatKubectlDescribePod({ pod: pendingOrderPod, workload: ordersWorkload }),
+          formatKubectlDescribePod({
+            pod: pendingOrderPod,
+            workload: ordersWorkload,
+            simSeconds: this.clock.now,
+          }),
         );
       }
       return;
@@ -1640,6 +1782,7 @@ export class KubernetesCapacitySimulation implements Simulation {
       this.runShellCommand("cp-0", "kubectl top node", formatKubectlTopNode(this.state.nodes));
       const w3 = this.getNode("worker-3");
       if (w3) {
+        const w3Tracker = this.state.memoryPressureTrackers.get(w3.id);
         this.runShellCommand(
           "cp-0",
           "kubectl describe node worker-3",
@@ -1648,6 +1791,9 @@ export class KubernetesCapacitySimulation implements Simulation {
             pods: this.state.pods,
             workloadsById: wMap,
             simSeconds: this.clock.now,
+            memoryPressureTransitionAtSimSeconds: w3Tracker?.lastTransitionAtSimSeconds,
+            nodeJoinedAtSimSeconds: this.nodeJoinedAtByNodeId.get(w3.id),
+            events: w3Tracker?.events ?? [],
           }),
         );
       }
@@ -1830,7 +1976,7 @@ export class KubernetesCapacitySimulation implements Simulation {
   // Scenario 3: The memory hog (QoS, node-pressure eviction & OOM limits)
   // ---------------------------------------------------------------------------
   private stepScenario3(events: SimEvent[]): void {
-    if (this.stage === 0 && this.stageTimer >= 120) {
+    if (this.stage === 0 && this.stageTimer >= 190) {
       this.stage = 1;
       this.overallProgress = 0.2;
       this.runShellCommand("cp-0", "kubectl top node", formatKubectlTopNode(this.state.nodes));
@@ -1898,7 +2044,12 @@ export class KubernetesCapacitySimulation implements Simulation {
       return;
     }
 
-    if (this.stage === 4 && this.s3OomObserved) {
+    if (
+      this.stage === 4 &&
+      this.s3OomObserved &&
+      this.s3OomObservedAt !== undefined &&
+      this.clock.now - this.s3OomObservedAt >= 5
+    ) {
       this.stage = 5;
       this.stageTimer = 0;
       this.overallProgress = 0.8;
@@ -1912,7 +2063,11 @@ export class KubernetesCapacitySimulation implements Simulation {
         this.runShellCommand(
           "cp-0",
           `kubectl describe pod ${crashedPod.id} -n media`,
-          formatKubectlDescribePod({ pod: crashedPod, workload: resizerW }),
+          formatKubectlDescribePod({
+            pod: crashedPod,
+            workload: resizerW,
+            simSeconds: this.clock.now,
+          }),
         );
       }
       this.runShellCommand(
@@ -1979,7 +2134,11 @@ export class KubernetesCapacitySimulation implements Simulation {
         this.runShellCommand(
           "cp-0",
           `kubectl describe pod ${pendingPay.id} -n shop`,
-          formatKubectlDescribePod({ pod: pendingPay, workload: payW }),
+          formatKubectlDescribePod({
+            pod: pendingPay,
+            workload: payW,
+            simSeconds: this.clock.now,
+          }),
         );
       }
       return;
@@ -2126,11 +2285,14 @@ export class KubernetesCapacitySimulation implements Simulation {
       this.stageTimer = 0;
       this.overallProgress = 0.5;
       this.setPhase("limitrange", events);
+      const expW = this.getWorkload("reports-export");
+      const expRsName = expW ? this.getReplicaSetName(expW) : "reports-export";
       this.runShellCommand(
         "cp-0",
-        "kubectl describe rs -n reports reports-export-6f8b9c4d7",
+        `kubectl describe rs -n reports ${expRsName}`,
         formatKubectlDescribeRsFailures(
           this.rsFailures.filter((r) => r.workloadId === "reports-export").slice(-2),
+          this.clock.now,
         ),
       );
       this.setCaption(CAPACITY_CAPTIONS.s5DescribeRs(), events);
@@ -2170,11 +2332,14 @@ export class KubernetesCapacitySimulation implements Simulation {
         "# Scaled deployment/reports-batch to 20 replicas (ReplicaSet will check reports-quota)",
       ]);
       this.scaleWorkloadInternal("reports-batch", 20, events);
+      const rbW = this.getWorkload("reports-batch");
+      const rbRsName = rbW ? this.getReplicaSetName(rbW) : "reports-batch";
       this.runShellCommand(
         "cp-0",
-        "kubectl describe rs -n reports reports-batch-6f8b9c4d7",
+        `kubectl describe rs -n reports ${rbRsName}`,
         formatKubectlDescribeRsFailures(
           this.rsFailures.filter((r) => r.workloadId === "reports-batch").slice(-1),
+          this.clock.now,
         ),
       );
       this.setCaption(CAPACITY_CAPTIONS.s5Exceeded(), events);
@@ -2235,15 +2400,21 @@ export class KubernetesCapacitySimulation implements Simulation {
       this.stageTimer = 0;
       this.overallProgress = 0.4;
       this.setPhase("ceiling", events);
+      const webHpaRuntime = this.state.hpaTrackers.get(web.id);
       this.runShellCommand(
         "cp-0",
         "kubectl get hpa -n shop",
-        formatKubectlGetHpa(this.state.workloads, "shop"),
+        formatKubectlGetHpa(this.state.workloads, "shop", this.clock.now),
       );
       this.runShellCommand(
         "cp-0",
         "kubectl describe hpa web-frontend -n shop",
-        formatKubectlDescribeHpa(web),
+        formatKubectlDescribeHpa(web, {
+          simSeconds: this.clock.now,
+          createdAtSimSeconds: webHpaRuntime?.createdAtSimSeconds ?? -12 * 86400,
+          currentAvgCpuCores: webHpaRuntime?.currentAvgCpuCores,
+          events: webHpaRuntime?.events ?? [],
+        }),
       );
       this.setCaption(CAPACITY_CAPTIONS.s6Ceiling(), events);
 
@@ -2308,7 +2479,7 @@ export class KubernetesCapacitySimulation implements Simulation {
       this.runShellCommand(
         "cp-0",
         "kubectl get hpa -n shop",
-        formatKubectlGetHpa(this.state.workloads, "shop"),
+        formatKubectlGetHpa(this.state.workloads, "shop", this.clock.now),
       );
       this.setCaption(CAPACITY_CAPTIONS.s6Done(), events);
       this.finishRun(true, events);
@@ -2326,7 +2497,7 @@ export class KubernetesCapacitySimulation implements Simulation {
       this.fireAlert(
         {
           id: "bmc-dimm-worker-4",
-          name: "BMCCorrectableMemoryError",
+          name: "BMC: correctable memory errors on worker-4",
           severity: "warning",
           message: "worker-4 BMC reports correctable ECC DIMM errors — schedule replacement",
           nodeId: "worker-4",
@@ -2528,7 +2699,11 @@ export class KubernetesCapacitySimulation implements Simulation {
       if (web && web.replicas >= 10 && web.hpa?.limitedReason === "TooManyReplicas") {
         this.s8SubStep = 6;
         this.stageTimer = 0;
-        this.runShellCommand("cp-0", "kubectl get hpa -n shop", formatKubectlGetHpa(this.state.workloads, "shop"));
+        this.runShellCommand(
+          "cp-0",
+          "kubectl get hpa -n shop",
+          formatKubectlGetHpa(this.state.workloads, "shop", this.clock.now),
+        );
         this.offerDecision(
           {
             id: "s8-beat3-hpa",
@@ -2678,6 +2853,15 @@ export class KubernetesCapacitySimulation implements Simulation {
       if (pay?.resources) {
         pay.resources.priorityClassName = "system-cluster-critical";
         pay.resources.priority = 2000000000;
+        this.templateRevisionByWorkload.set(
+          pay.id,
+          (this.templateRevisionByWorkload.get(pay.id) ?? 1) + 1,
+        );
+        for (const p of this.state.pods) {
+          if (p.workloadId === pay.id && p.phase === "pending") {
+            p.id = this.nextPodName(pay);
+          }
+        }
       }
     } else {
       if (!this.state.priorityClasses.some((c) => c.name === "business-critical")) {
@@ -2697,10 +2881,23 @@ export class KubernetesCapacitySimulation implements Simulation {
       if (pay?.resources) {
         pay.resources.priorityClassName = "business-critical";
         pay.resources.priority = 100000;
+        this.templateRevisionByWorkload.set(
+          pay.id,
+          (this.templateRevisionByWorkload.get(pay.id) ?? 1) + 1,
+        );
+        for (const p of this.state.pods) {
+          if (p.workloadId === pay.id && p.phase === "pending") {
+            p.id = this.nextPodName(pay);
+          }
+        }
       }
       if (rb?.resources) {
         rb.resources.priorityClassName = "batch-low";
         rb.resources.priority = -10;
+        this.templateRevisionByWorkload.set(
+          rb.id,
+          (this.templateRevisionByWorkload.get(rb.id) ?? 1) + 1,
+        );
       }
     }
     this.schedulePendingQueue(events);

@@ -28,5 +28,6 @@ export * from "./quota";
 export * from "./hpa";
 export * from "./kubeadmJoin";
 export * from "./formatters";
+export * from "./podNames";
 export * from "./captions";
 export * from "./types";

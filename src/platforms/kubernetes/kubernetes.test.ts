@@ -226,8 +226,11 @@ describe("KubernetesSimulation (kubeadm Ubuntu upgrade)", () => {
       expect(dsSet.has(pod?.workloadId ?? "")).toBe(false);
     }
 
-    // Verified exact kubeadm output wording from docs/kubernetes-upgrade-facts.md
+    // Verified exact kubeadm output wording from docs/kubernetes-upgrade-facts.md & kubectl get nodes AGE column (§11)
     const allLogs = getAllLogText(runA.snapshots);
+    expect(allLogs).not.toContain("kubectl get nodes -o wide");
+    expect(allLogs).toMatch(/NAME\s+STATUS\s+ROLES\s+AGE\s+VERSION/);
+    expect(allLogs).toContain("# Nodes run Ubuntu 24.04.3 LTS with containerd://2.0.2");
     expect(allLogs).toContain("[upgrade/staticpods] Waiting for the kubelet to restart the component");
     expect(allLogs).toContain("This can take up to 5m0s");
     expect(allLogs).toContain(
