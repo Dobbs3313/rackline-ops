@@ -13,8 +13,8 @@ const SIM_SOURCES = import.meta.glob(
 ) as Record<string, string>;
 
 describe("lessons registry and module isolation", () => {
-  it("lists Lessons 1, 2, 3, and 4 as available with verified topologies and versions", () => {
-    expect(LESSONS.length).toBeGreaterThanOrEqual(4);
+  it("lists Lessons 1, 2, 3, 4, and 5 as available with verified topologies and versions", () => {
+    expect(LESSONS.length).toBeGreaterThanOrEqual(5);
 
     const openshift = LESSONS.find((l) => l.id === "openshift-upgrade");
     expect(openshift?.available).toBe(true);
@@ -50,6 +50,16 @@ describe("lessons registry and module isolation", () => {
     expect(dr?.cluster.toVersion).toBe("4.22.24");
     expect(dr?.cluster.machines).toHaveLength(9);
     expect(dr?.cluster.workloads.some((w) => w.id === "orders-db")).toBe(true);
+
+    const certs = LESSONS.find((l) => l.id === "cloudfoundry-cert-rotation");
+    expect(certs).toBeDefined();
+    expect(certs?.available).toBe(true);
+    expect(certs?.platformId).toBe("cloudfoundry-certs");
+    expect(certs?.scenarios.map((s) => s.hotkey)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    expect(certs?.cluster.fromVersion).toBe("11.0.5");
+    expect(certs?.cluster.toVersion).toBe("11.0.5");
+    expect(certs?.cluster.hosts).toHaveLength(9);
+    expect(certs?.cluster.machines).toHaveLength(45);
   });
 
   it("throws clean errors for unknown lessons and scenarios", () => {
@@ -62,6 +72,9 @@ describe("lessons registry and module isolation", () => {
     ).toThrow();
     expect(() =>
       createSimulation("openshift-dr", "missing-scenario", "walkthrough", 1),
+    ).toThrow();
+    expect(() =>
+      createSimulation("cloudfoundry-cert-rotation", "missing-scenario", "walkthrough", 1),
     ).toThrow();
   });
 

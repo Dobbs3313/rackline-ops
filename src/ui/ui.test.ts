@@ -1352,4 +1352,419 @@ describe("createUI", () => {
 
     ui.dispose();
   });
+
+  it("renders Certificates panel and Expiry Timeline when snapshot.certificates is present, leaving lessons 1-4 unchanged when absent", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: false, speed: 60, captionsOn: true, autoFollow: false };
+
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+
+    // 1. Lessons 1-4 snapshot without certificates: Control Plane visible, certs hidden
+    ui.update(makeSnapshot(), playback);
+    const hudLayer = root.findAll((n) => n.classList.contains("hud-layer"))[0]!;
+    const leftPanel = root.findAll((n) => n.classList.contains("hud-panel-left"))[0]!;
+    const leftTitle = leftPanel.findAll((n) => n.classList.contains("hud-panel-title"))[0]!;
+    const certsPanel = leftPanel.findAll((n) => n.classList.contains("certs-panel"))[0]!;
+    const cpSummary = leftPanel.findAll((n) => n.classList.contains("cp-summary-card"))[0]!;
+
+    expect(hudLayer.classList.contains("hud-has-certs")).toBe(false);
+    expect(leftPanel.classList.contains("hud-panel-certs")).toBe(false);
+    expect(leftTitle.textContent).toBe("Control Plane");
+    expect(certsPanel.classList.contains("ui-hidden")).toBe(true);
+    expect(cpSummary.classList.contains("ui-hidden")).toBe(false);
+
+    // 2. Snapshot with certificates (active CA, transitional CA, expired CA, configurable leaf)
+    const day = 86400;
+    const simSeconds = 200 * day;
+    ui.update(
+      makeSnapshot({
+        simSeconds,
+        certificates: [
+          {
+            id: "ca-old",
+            name: "Platform Root CA",
+            kind: "ca",
+            location: "ops_manager",
+            configurable: false,
+            deployments: ["p-bosh", "cf"],
+            propagation: "2 of 2",
+            rotationStatus: "Ready to activate new CA",
+            expiresAtSimSeconds: simSeconds + 300 * day,
+            active: true,
+            transitional: false,
+          },
+          {
+            id: "ca-new",
+            name: "Platform Root CA",
+            kind: "ca",
+            location: "ops_manager",
+            configurable: false,
+            deployments: ["p-bosh", "cf"],
+            propagation: "1 of 2",
+            rotationStatus: "Needs propagation",
+            expiresAtSimSeconds: simSeconds + 1460 * day,
+            active: false,
+            transitional: true,
+          },
+          {
+            id: "ca-inactive",
+            name: "Legacy CA",
+            kind: "ca",
+            location: "credhub",
+            configurable: false,
+            deployments: ["cf"],
+            rotationStatus: "Ready to delete old CA",
+            expiresAtSimSeconds: simSeconds - 5 * day,
+            active: false,
+            transitional: false,
+          },
+          {
+            id: "leaf-cfg",
+            name: "Ingress Router Leaf",
+            kind: "leaf",
+            location: "ops_manager",
+            configurable: true,
+            deployments: ["cf"],
+            propagation: "1 of 1",
+            rotationStatus: "Ready to regenerate configurable leaf",
+            expiresAtSimSeconds: simSeconds + 45 * day,
+            signedBy: "ca-old",
+          },
+        ],
+      }),
+      playback,
+    );
+
+    expect(hudLayer.classList.contains("hud-has-certs")).toBe(true);
+    expect(leftPanel.classList.contains("hud-panel-certs")).toBe(true);
+    expect(leftTitle.textContent).toBe("Certificates");
+    expect(certsPanel.classList.contains("ui-hidden")).toBe(false);
+    expect(cpSummary.classList.contains("ui-hidden")).toBe(true);
+
+    // Summary strip flags expired, expiring soon, transitional, and needs propagation
+    const summaryCard = certsPanel.findAll((n) => n.classList.contains("certs-summary-card"))[0]!;
+    expect(summaryCard.textContent).toContain("4 total");
+    expect(summaryCard.textContent).toContain("3 CA");
+    expect(summaryCard.textContent).toContain("1 Leaf");
+    expect(summaryCard.textContent).toContain("1 Expired");
+    expect(summaryCard.textContent).toContain("1 Expiring soon");
+    expect(summaryCard.textContent).toContain("1 Transitional");
+    expect(summaryCard.textContent).toContain("1 Needs propagation");
+
+    // Expiry timeline renders Today marker and one bar per certificate
+    const timelineCard = certsPanel.findAll((n) => n.classList.contains("cert-timeline-card"))[0]!;
+    expect(timelineCard.textContent).toContain("Expiry Timeline");
+    expect(timelineCard.textContent).toContain("Today");
+    const tlRows = timelineCard.findAll((n) => n.classList.contains("cert-timeline-row"));
+    expect(tlRows).toHaveLength(4);
+    expect(timelineCard.findAll((n) => n.classList.contains("cert-timeline-bar-transitional"))).toHaveLength(1);
+    expect(timelineCard.findAll((n) => n.classList.contains("cert-timeline-bar-expired"))).toHaveLength(1);
+
+    // Collapsing & re-expanding the expiry timeline works cleanly
+    const tlHeaderBtn = timelineCard.findAll((n) => n.classList.contains("cert-timeline-header"))[0]!;
+    tlHeaderBtn.click();
+    expect(certsPanel.findAll((n) => n.classList.contains("cert-timeline-body"))).toHaveLength(0);
+    const tlHeaderBtn2 = certsPanel.findAll((n) => n.classList.contains("cert-timeline-header"))[0]!;
+    tlHeaderBtn2.click();
+    expect(certsPanel.findAll((n) => n.classList.contains("cert-timeline-body"))).toHaveLength(1);
+
+    // Certificate cards show all Certificates-page fields verbatim
+    const certCards = certsPanel.findAll((n) => n.classList.contains("cert-card"));
+    expect(certCards).toHaveLength(4);
+
+    const oldCard = certCards.find((c) => c.getAttribute("data-cert-id") === "ca-old")!;
+    expect(oldCard.textContent).toContain("Platform Root CA");
+    expect(oldCard.textContent).toContain("CA");
+    expect(oldCard.textContent).toContain("Active");
+    expect(oldCard.textContent).toContain("Ready to activate new CA");
+    expect(oldCard.textContent).toContain("Propagation: 2 of 2");
+    expect(oldCard.textContent).toContain("300d left");
+    expect(oldCard.textContent).toContain("Location:ops_manager");
+    expect(oldCard.textContent).toContain("Configurable:No");
+
+    const transCard = certCards.find((c) => c.getAttribute("data-cert-id") === "ca-new")!;
+    expect(transCard.textContent).toContain("Transitional");
+    expect(transCard.textContent).toContain("Needs propagation");
+    expect(transCard.textContent).toContain("Propagation: 1 of 2");
+    expect(transCard.textContent).toContain("1460d left");
+
+    const expiredCard = certCards.find((c) => c.getAttribute("data-cert-id") === "ca-inactive")!;
+    expect(expiredCard.textContent).toContain("Inactive");
+    expect(expiredCard.textContent).toContain("Expired (5d ago)");
+    expect(expiredCard.textContent).toContain("Ready to delete old CA");
+    expect(expiredCard.textContent).toContain("credhub");
+
+    const leafCard = certCards.find((c) => c.getAttribute("data-cert-id") === "leaf-cfg")!;
+    expect(leafCard.textContent).toContain("Leaf");
+    expect(leafCard.textContent).toContain("45d left");
+    expect(leafCard.textContent).toContain("Configurable:Yes");
+    expect(leafCard.textContent).toContain("Ready to regenerate configurable leaf");
+    expect(leafCard.textContent).toContain("Signed by:Platform Root CA (old active)");
+
+    // 3. Switching back to a plain snapshot restores Control Plane mode cleanly
+    ui.update(makeSnapshot(), playback);
+    expect(hudLayer.classList.contains("hud-has-certs")).toBe(false);
+    expect(leftPanel.classList.contains("hud-panel-certs")).toBe(false);
+    expect(leftTitle.textContent).toBe("Control Plane");
+    expect(certsPanel.classList.contains("ui-hidden")).toBe(true);
+    expect(cpSummary.classList.contains("ui-hidden")).toBe(false);
+
+    ui.dispose();
+  });
+
+  it("renders Trust Links breakdown, per-VM trust rows, and terminal/command-picker together without crowding or leaks", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: false, speed: 60, captionsOn: true, autoFollow: false };
+
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "happy");
+
+    // Plain snapshot has no trust-link section and no per-VM trust rows
+    ui.update(makeSnapshot(), playback);
+    const rightPanel = root.findAll((n) => n.classList.contains("hud-panel-right"))[0]!;
+    const trustSection = rightPanel.findAll((n) => n.classList.contains("trust-links-section"))[0]!;
+    expect(trustSection.classList.contains("ui-hidden")).toBe(true);
+    expect(rightPanel.findAll((n) => n.classList.contains("node-trust-row"))).toHaveLength(0);
+    expect(rightPanel.findAll((n) => n.classList.contains("pool-trust-summary"))).toHaveLength(0);
+
+    // Cert rotation snapshot with trustLinks + node.trust + terminal command picker + Apply Changes log
+    const day = 86400;
+    const base = makeSnapshot();
+    ui.update(
+      makeSnapshot({
+        simSeconds: 600,
+        vocabulary: {
+          ...base.vocabulary,
+          node: "VM",
+          group: "Instance Group",
+          operation: "Apply Changes",
+        },
+        certificates: [
+          {
+            id: "ca-1",
+            name: "Root CA",
+            kind: "ca",
+            location: "ops_manager",
+            configurable: false,
+            deployments: ["p-bosh", "cf"],
+            propagation: "2 of 2",
+            rotationStatus: "Ready to activate new CA",
+            expiresAtSimSeconds: 250 * day,
+            active: true,
+            transitional: false,
+          },
+          {
+            id: "ca-2",
+            name: "Root CA",
+            kind: "ca",
+            location: "ops_manager",
+            configurable: false,
+            deployments: ["p-bosh", "cf"],
+            propagation: "1 of 2",
+            rotationStatus: "Needs propagation",
+            expiresAtSimSeconds: 1460 * day,
+            active: false,
+            transitional: true,
+          },
+        ],
+        nodes: base.nodes.map((n) => ({
+          ...n,
+          trust:
+            n.id === "w0"
+              ? { trusts: ["ca-1", "ca-2"], leafSignedBy: "ca-1" }
+              : { trusts: ["ca-1"], leafSignedBy: "ca-1" },
+        })),
+        trustLinks: [
+          {
+            id: "tl-1",
+            fromNodeId: "w0",
+            toNodeId: "w1",
+            label: "agent ↔ Director (NATS)",
+            status: "transition",
+            reason: "trusting both CAs; leaf still signed by old CA",
+          },
+          {
+            id: "tl-2",
+            fromNodeId: "w1",
+            toNodeId: "w0",
+            label: "agent ↔ Director (NATS)",
+            status: "broken",
+            reason: "unresponsive agent",
+          },
+          {
+            id: "tl-3",
+            fromNodeId: "w0",
+            toNodeId: "w1",
+            label: "internal TLS",
+            status: "ok",
+          },
+        ],
+        operationLog: [
+          { at: 120, kind: "command", shellPrompt: "admin@ops:~$", text: "om certificate-authorities" },
+          { at: 122, kind: "output", text: "id | active | expires on" },
+          { at: 300, text: "Apply Changes: Updating instance group worker" },
+        ],
+        pendingDecision: {
+          id: "cert-step",
+          prompt: "Activate the new CA now?",
+          style: "command",
+          shellPrompt: "admin@ops:~$",
+          options: [
+            { id: "act", label: "om activate-certificate-authority --id ca-2", detail: "Activate new CA" },
+            { id: "del", label: "om delete-certificate-authority --id ca-1", detail: "Delete old CA" },
+          ],
+        },
+      }),
+      playback,
+    );
+
+    // Trust Links section shows summary counts, broken reason, and expandable group items
+    expect(trustSection.classList.contains("ui-hidden")).toBe(false);
+    expect(trustSection.textContent).toContain("Trust Links (3)");
+    expect(trustSection.textContent).toContain("OK: 1");
+    expect(trustSection.textContent).toContain("Transition: 1");
+    expect(trustSection.textContent).toContain("Broken: 1");
+    expect(trustSection.textContent).toContain("unresponsive agent");
+    expect(trustSection.textContent).toContain("trusting both CAs; leaf still signed by old CA");
+
+    // Broken group (<= 4 links) auto-opens individual endpoint items
+    const linkItems = trustSection.findAll((n) => n.classList.contains("trust-link-item"));
+    expect(linkItems).toHaveLength(2);
+    expect(linkItems[0]!.textContent).toContain("worker-1 → worker-0");
+    expect(linkItems[0]!.textContent).toContain("Broken");
+
+    // Clicking the healthy trust-link group header expands its link row
+    const groupHeaders = trustSection.findAll((n) => n.classList.contains("trust-group-header"));
+    expect(groupHeaders).toHaveLength(2);
+    groupHeaders[1]!.click();
+    expect(trustSection.findAll((n) => n.classList.contains("trust-link-item"))).toHaveLength(3);
+
+    // Per-group and per-VM trust rows render cleanly in expanded challenge mode
+    const poolTrustSummaries = rightPanel.findAll((n) => n.classList.contains("pool-trust-summary"));
+    expect(poolTrustSummaries.length).toBeGreaterThanOrEqual(1);
+    const nodeTrustRows = rightPanel.findAll((n) => n.classList.contains("node-trust-row"));
+    expect(nodeTrustRows).toHaveLength(base.nodes.length);
+    expect(nodeTrustRows.some((r) => r.textContent.includes("New (trans.)"))).toBe(true);
+    expect(nodeTrustRows.every((r) => r.textContent.includes("Leaf:"))).toBe(true);
+
+    // Terminal + command picker coexist cleanly alongside Certificates panel
+    const opLogPanel = root.findAll((n) => n.classList.contains("op-log-panel"))[0]!;
+    expect(opLogPanel.classList.contains("ui-hidden")).toBe(false);
+    expect(opLogPanel.classList.contains("op-log-terminal")).toBe(true);
+    expect(opLogPanel.textContent).toContain("om certificate-authorities");
+    expect(opLogPanel.textContent).toContain("Apply Changes: Updating instance group worker");
+
+    const dialog = root.findAll((n) => n.classList.contains("decision-dialog"))[0]!;
+    expect(dialog.classList.contains("ui-hidden")).toBe(false);
+    expect(dialog.classList.contains("decision-dialog-command")).toBe(true);
+    expect(dialog.textContent).toContain("om activate-certificate-authority --id ca-2");
+
+    // Pressing '1' picks option 1 on the command picker
+    fakeDoc.dispatchKey({ key: "1" });
+    expect(cb.onAction).toHaveBeenCalledWith({
+      type: "choose",
+      decisionId: "cert-step",
+      optionId: "act",
+    });
+
+    ui.dispose();
+  });
+
+  it("shows neutral Scenario Complete or Completed with Issues badge on certificate snapshots while preserving operation completion text on lessons 1-4", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: false, speed: 60, captionsOn: true, autoFollow: false };
+
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+
+    const base = makeSnapshot();
+    const topBar = root.findAll((n) => n.classList.contains("hud-top-bar"))[0]!;
+
+    // 1. Non-certificate lesson with vocabulary.operation -> "<operation> Complete"
+    ui.update(
+      makeSnapshot({
+        finished: true,
+        stalled: false,
+        overallProgress: 1,
+        alerts: [],
+        vocabulary: { ...base.vocabulary, operation: "Apply Changes" },
+      }),
+      playback,
+    );
+    expect(topBar.textContent).toContain("Apply Changes Complete");
+
+    // 2. Certificate lesson finished cleanly (no expired certs, no broken trust links) -> "Scenario Complete"
+    const day = 86400;
+    ui.update(
+      makeSnapshot({
+        simSeconds: 600,
+        finished: true,
+        stalled: false,
+        overallProgress: 1,
+        alerts: [],
+        vocabulary: { ...base.vocabulary, operation: "Apply Changes" },
+        certificates: [
+          {
+            id: "ca-ok",
+            name: "Root CA",
+            kind: "ca",
+            location: "ops_manager",
+            configurable: false,
+            deployments: ["p-bosh"],
+            expiresAtSimSeconds: 1000 * day,
+            active: true,
+          },
+        ],
+        trustLinks: [
+          { id: "t1", fromNodeId: "w0", toNodeId: "w1", label: "internal TLS", status: "ok" },
+        ],
+      }),
+      playback,
+    );
+    expect(topBar.textContent).toContain("Scenario Complete");
+    expect(topBar.textContent).not.toContain("Apply Changes Complete");
+
+    // 3. Certificate lesson finished with expired cert / broken links -> "Completed with Issues"
+    ui.update(
+      makeSnapshot({
+        simSeconds: 600,
+        finished: true,
+        stalled: false,
+        overallProgress: 1,
+        alerts: [],
+        vocabulary: { ...base.vocabulary, operation: "Apply Changes" },
+        certificates: [
+          {
+            id: "ca-exp",
+            name: "Expired CA",
+            kind: "ca",
+            location: "credhub",
+            configurable: false,
+            deployments: ["p-bosh"],
+            expiresAtSimSeconds: -10 * day,
+            active: true,
+          },
+        ],
+        trustLinks: [
+          {
+            id: "t1",
+            fromNodeId: "w0",
+            toNodeId: "w1",
+            label: "agent ↔ Director (NATS)",
+            status: "broken",
+            reason: "unresponsive agent",
+          },
+        ],
+      }),
+      playback,
+    );
+    expect(topBar.textContent).toContain("Completed with Issues");
+    expect(topBar.textContent).not.toContain("Apply Changes Complete");
+
+    ui.dispose();
+  });
 });

@@ -6,6 +6,11 @@ import {
   type PowerState,
 } from "../core/contracts";
 import type { DatastoreMemberBadgeInfo } from "./layout";
+import {
+  TRUST_COLORS,
+  type NodeTrustBadgeInfo,
+  type TrustReasonLabelPlacement,
+} from "./trust";
 
 function makeCanvas(width: number, height: number): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
@@ -553,6 +558,7 @@ export function drawVmBlockPlate(
   isNewVersion: boolean,
   lifecycle: NodeLifecycle,
   isFailed = false,
+  compactForTrust = false,
 ): void {
   const { ctx, canvas, texture } = target;
   const w = canvas.width;
@@ -580,13 +586,30 @@ export function drawVmBlockPlate(
   ctx.lineWidth = 10;
   ctx.stroke();
 
-  // Top band (~60% height): full VM instance name sized for >= 14px tall glyphs in 1080p room view
-  const nameFontPx = name.length > 26 ? 142 : name.length > 18 ? 150 : 158;
+  // Top band: full VM instance name sized for >= 14px tall glyphs in 1080p room view
+  const nameFontPx = compactForTrust
+    ? name.length > 24
+      ? 112
+      : name.length > 16
+        ? 122
+        : 132
+    : name.length > 26
+      ? 142
+      : name.length > 18
+        ? 150
+        : 158;
   ctx.fillStyle = isFailed ? "#fee2e2" : isDimmed ? "#cbd5e1" : "#ffffff";
   ctx.font = `800 ${nameFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(name, w * 0.5, 78, w - 28);
+  ctx.fillText(name, w * 0.5, compactForTrust ? 68 : 78, w - 28);
+
+  if (compactForTrust) {
+    // Bottom band reserved for the dedicated 3D Trust Badge overlay mesh so
+    // VM trust state and leaf signer stay crisp without overlapping version text.
+    texture.needsUpdate = true;
+    return;
+  }
 
   // Bottom band: high-contrast version badge pill (old/new colors)
   const pillX = 20;
@@ -1178,6 +1201,307 @@ export function drawRewindBanner(
   ctx.fillStyle = "#c4b5fd";
   ctx.font = "700 30px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
   ctx.fillText(sub, 118, 102, w - 144);
+
+  texture.needsUpdate = true;
+}
+
+export function createTrustBadgeTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(768, 128);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+/**
+ * Draw a crisp, color-blind-friendly VM/node trust badge showing:
+ * - Left chip: which CA version(s) the node trusts (CA1 old / 1+2 both / CA2 new / ! EXP / NO CA)
+ * - Right chip (when `leafSignedBy` is present): which CA signed its leaf (L1 / L2 / !L1)
+ */
+export function drawTrustBadge(
+  target: DynamicCanvasTexture,
+  info: NodeTrustBadgeInfo,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  // Badge container backing
+  ctx.fillStyle = info.hasExpiredCa || info.leafExpired ? "#29090e" : "#0b1220";
+  roundRect(ctx, 3, 3, w - 6, h - 6, 18);
+  ctx.fill();
+
+  ctx.save();
+  ctx.strokeStyle = info.accentHex;
+  ctx.lineWidth = 6;
+  if (info.trustMode === "none") {
+    ctx.setLineDash([14, 10]);
+  }
+  roundRect(ctx, 3, 3, w - 6, h - 6, 18);
+  ctx.stroke();
+  ctx.restore();
+
+  const hasLeaf = info.leafGeneration !== "none";
+  const padX = 12;
+  const padY = 12;
+  const chipH = h - padY * 2;
+  const gap = 12;
+  const trustW = hasLeaf ? Math.round((w - padX * 2 - gap) * 0.60) : w - padX * 2;
+  const leafX = padX + trustW + gap;
+  const leafW = w - padX - leafX;
+
+  // --- Left chip: Trusted CA(s) ---
+  if (info.hasExpiredCa) {
+    ctx.fillStyle = TRUST_COLORS.expired;
+    roundRect(ctx, padX, padY, trustW, chipH, 12);
+    ctx.fill();
+
+    // Crisp warning triangle glyph on left
+    const gx = padX + 40;
+    const gy = h * 0.5;
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.moveTo(gx, gy - 24);
+    ctx.lineTo(gx + 24, gy + 20);
+    ctx.lineTo(gx - 24, gy + 20);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#7f1d1d";
+    ctx.font = "900 32px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("!", gx, gy + 6);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "900 72px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(info.trustLabel, padX + 54 + (trustW - 58) * 0.5, h * 0.53, trustW - 76);
+  } else if (info.trustMode === "both") {
+    // Split Blue (CA1) + Green (CA2) background with amber rim & high-contrast center pill
+    ctx.save();
+    roundRect(ctx, padX, padY, trustW, chipH, 12);
+    ctx.clip();
+    ctx.fillStyle = TRUST_COLORS.oldCa;
+    ctx.fillRect(padX, padY, trustW * 0.5, chipH);
+    ctx.fillStyle = TRUST_COLORS.newCa;
+    ctx.fillRect(padX + trustW * 0.5, padY, trustW * 0.5 + 1, chipH);
+    ctx.restore();
+
+    ctx.strokeStyle = TRUST_COLORS.bothCa;
+    ctx.lineWidth = 6;
+    roundRect(ctx, padX, padY, trustW, chipH, 12);
+    ctx.stroke();
+
+    // Dark central label plate so "1+2" stays ultra-legible at distance
+    const innerPadX = 34;
+    const innerPadY = 8;
+    ctx.fillStyle = "rgba(8, 13, 24, 0.88)";
+    roundRect(
+      ctx,
+      padX + innerPadX,
+      padY + innerPadY,
+      trustW - innerPadX * 2,
+      chipH - innerPadY * 2,
+      10,
+    );
+    ctx.fill();
+
+    ctx.fillStyle = "#fef08a";
+    ctx.font = "900 76px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(info.trustLabel, padX + trustW * 0.5, h * 0.53, trustW - innerPadX * 2 - 12);
+  } else if (info.trustMode === "new") {
+    ctx.fillStyle = TRUST_COLORS.newCa;
+    roundRect(ctx, padX, padY, trustW, chipH, 12);
+    ctx.fill();
+
+    // Solid diamond glyph (distinct shape from old CA's circle)
+    const gx = padX + 42;
+    const gy = h * 0.5;
+    ctx.fillStyle = "#04110b";
+    ctx.beginPath();
+    ctx.moveTo(gx, gy - 22);
+    ctx.lineTo(gx + 22, gy);
+    ctx.lineTo(gx, gy + 22);
+    ctx.lineTo(gx - 22, gy);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = "#04110b";
+    ctx.font = "900 76px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(info.trustLabel, padX + 54 + (trustW - 58) * 0.5, h * 0.53, trustW - 76);
+  } else if (info.trustMode === "old") {
+    ctx.fillStyle = TRUST_COLORS.oldCa;
+    roundRect(ctx, padX, padY, trustW, chipH, 12);
+    ctx.fill();
+
+    // Crisp hollow ring glyph (distinct shape from new CA's diamond)
+    const gx = padX + 42;
+    const gy = h * 0.5;
+    ctx.strokeStyle = "#040a14";
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.arc(gx, gy, 17, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = "#040a14";
+    ctx.font = "900 76px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(info.trustLabel, padX + 54 + (trustW - 58) * 0.5, h * 0.53, trustW - 76);
+  } else {
+    ctx.fillStyle = "#1e293b";
+    roundRect(ctx, padX, padY, trustW, chipH, 12);
+    ctx.fill();
+    ctx.fillStyle = "#cbd5e1";
+    ctx.font = "900 68px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(info.trustLabel, padX + trustW * 0.5, h * 0.53, trustW - 24);
+  }
+
+  // --- Right chip: Leaf signer (`leafSignedBy`) ---
+  if (hasLeaf) {
+    if (info.leafExpired) {
+      ctx.fillStyle = "#7f1d1d";
+      roundRect(ctx, leafX, padY, leafW, chipH, 12);
+      ctx.fill();
+      ctx.strokeStyle = TRUST_COLORS.expired;
+      ctx.lineWidth = 6;
+      ctx.stroke();
+
+      ctx.fillStyle = "#fee2e2";
+      ctx.font = "900 72px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(info.leafLabel, leafX + leafW * 0.5, h * 0.53, leafW - 18);
+    } else if (info.leafGeneration === "new") {
+      // Bright green solid chip so leaf rollover L1 -> L2 pops unmistakably
+      ctx.fillStyle = "#10b981";
+      roundRect(ctx, leafX, padY, leafW, chipH, 12);
+      ctx.fill();
+      ctx.strokeStyle = "#a7f3d0";
+      ctx.lineWidth = 4;
+      ctx.stroke();
+
+      ctx.fillStyle = "#03120c";
+      ctx.font = "900 76px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(info.leafLabel, leafX + leafW * 0.5, h * 0.53, leafW - 18);
+    } else {
+      // Deep blue framed chip for L1 (old CA leaf)
+      ctx.fillStyle = "#122645";
+      roundRect(ctx, leafX, padY, leafW, chipH, 12);
+      ctx.fill();
+      ctx.strokeStyle = TRUST_COLORS.oldCa;
+      ctx.lineWidth = 6;
+      ctx.stroke();
+
+      ctx.fillStyle = "#dbeafe";
+      ctx.font = "900 76px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(info.leafLabel, leafX + leafW * 0.5, h * 0.53, leafW - 18);
+    }
+  }
+
+  texture.needsUpdate = true;
+}
+
+export function createTrustLinkReasonTexture(
+  anisotropy: number,
+): DynamicCanvasTexture {
+  const canvas = makeCanvas(768, 136);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawTrustLinkReasonLabel(
+  target: DynamicCanvasTexture,
+  placement: TrustReasonLabelPlacement,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const isBroken = placement.status === "broken";
+  const bg = isBroken ? "rgba(44, 9, 15, 0.96)" : "rgba(38, 25, 4, 0.95)";
+  const border = isBroken ? TRUST_COLORS.linkBroken : TRUST_COLORS.linkTransition;
+  const titleCol = isBroken ? "#fecaca" : "#fef08a";
+  const subCol = isBroken ? "#fca5a5" : "#fde68a";
+
+  ctx.fillStyle = bg;
+  roundRect(ctx, 5, 5, w - 10, h - 10, 20);
+  ctx.fill();
+
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 7;
+  ctx.stroke();
+
+  // Left icon (broken = red circle with X; transition = amber triangle with !)
+  const iconCx = 56;
+  const iconCy = h * 0.5;
+  if (isBroken) {
+    ctx.fillStyle = border;
+    ctx.beginPath();
+    ctx.arc(iconCx, iconCy, 30, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 8;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(iconCx - 12, iconCy - 12);
+    ctx.lineTo(iconCx + 12, iconCy + 12);
+    ctx.moveTo(iconCx + 12, iconCy - 12);
+    ctx.lineTo(iconCx - 12, iconCy + 12);
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = border;
+    ctx.beginPath();
+    ctx.moveTo(iconCx, iconCy - 28);
+    ctx.lineTo(iconCx + 30, iconCy + 24);
+    ctx.lineTo(iconCx - 30, iconCy + 24);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#1c1303";
+    ctx.font = "900 38px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("!", iconCx, iconCy + 8);
+  }
+
+  const textX = 104;
+  const maxTextW = w - textX - 24;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+
+  const eyebrow =
+    placement.count > 1
+      ? isBroken
+        ? "TRUST BROKEN"
+        : "TRUST TRANSITION"
+      : placement.linkLabel
+        ? placement.linkLabel
+        : isBroken
+          ? "TRUST BROKEN"
+          : "TRUST TRANSITION";
+
+  ctx.fillStyle = subCol;
+  ctx.font = "800 30px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillText(eyebrow, textX, 42, maxTextW);
+
+  ctx.fillStyle = titleCol;
+  ctx.font = "800 40px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillText(placement.text, textX, 92, maxTextW);
 
   texture.needsUpdate = true;
 }

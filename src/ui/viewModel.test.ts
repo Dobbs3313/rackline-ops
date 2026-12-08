@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { STATUS_COLORS, WORKLOAD_PALETTE, type ClusterSnapshot, type ScoreReport } from "../core/contracts";
 import {
+  buildCaBadgeMap,
   buildDebriefViewModel,
   extractTargetVersion,
   formatBackupTime,
+  formatCertificateDaysLeft,
   formatClock,
   formatDrainLabel,
   formatDurationSince,
@@ -18,11 +20,13 @@ import {
   resolveKeyAction,
   summarizeAlerts,
   summarizeBackups,
+  summarizeCertificates,
   summarizeControlPlane,
   summarizeDatastore,
   summarizeGroups,
   summarizeOperationLog,
   summarizeTerminalSessions,
+  summarizeTrustLinks,
   summarizeWorkloads,
   toggleFollowState,
   turnFollowOffOnManualCamera,
@@ -1018,5 +1022,320 @@ describe("datastore quorum, backup markers, and per-host shell sessions", () => 
     expect(sessions[1]).toMatchObject({ hostId: "cp-0", commandCount: 3, warningCount: 1, errorCount: 0, isActive: false });
     expect(sessions[2]).toMatchObject({ hostId: "cp-1", commandCount: 1, errorCount: 1, isActive: false });
     expect(sessions[3]).toMatchObject({ hostId: "cp-2", commandCount: 0, isActive: true });
+  });
+
+  it("formats certificate days left across expired, expiring-soon, upcoming, and healthy windows", () => {
+    const day = 86400;
+    expect(formatCertificateDaysLeft(0)).toMatchObject({
+      expired: true,
+      expiringSoon: false,
+      urgency: "expired",
+      daysLeftText: "Expired",
+      daysLeftShortText: "EXP",
+    });
+    expect(formatCertificateDaysLeft(-10 * day)).toMatchObject({
+      expired: true,
+      urgency: "expired",
+      daysLeftText: "Expired (10d ago)",
+      daysLeftShortText: "-10d",
+    });
+    expect(formatCertificateDaysLeft(-4 * 3600)).toMatchObject({
+      expired: true,
+      urgency: "expired",
+      daysLeftText: "Expired (4h ago)",
+      daysLeftShortText: "-4h",
+    });
+    expect(formatCertificateDaysLeft(12 * 3600)).toMatchObject({
+      expired: false,
+      expiringSoon: true,
+      urgency: "expiring-soon",
+      daysLeftText: "12h left",
+      daysLeftShortText: "12h",
+    });
+    expect(formatCertificateDaysLeft(45 * day)).toMatchObject({
+      expired: false,
+      expiringSoon: true,
+      urgency: "expiring-soon",
+      daysLeftText: "45d left",
+      daysLeftShortText: "45d",
+    });
+    expect(formatCertificateDaysLeft(240 * day)).toMatchObject({
+      expired: false,
+      expiringSoon: false,
+      urgency: "upcoming",
+      daysLeftText: "240d left",
+      daysLeftShortText: "240d",
+    });
+    expect(formatCertificateDaysLeft(1460 * day)).toMatchObject({
+      expired: false,
+      expiringSoon: false,
+      urgency: "healthy",
+      daysLeftText: "1460d left",
+      daysLeftShortText: "1460d",
+    });
+  });
+
+  it("summarizes certificates, CA lifecycle badges, propagation, rotation status, and expiry timeline", () => {
+    expect(summarizeCertificates(undefined, 0)).toBeNull();
+    expect(summarizeCertificates([], 0)).toBeNull();
+
+    const day = 86400;
+    const simSeconds = 100 * day;
+    const summary = summarizeCertificates(
+      [
+        {
+          id: "leaf-router",
+          name: "Router ingress certificate",
+          kind: "leaf",
+          location: "platform_store",
+          configurable: true,
+          deployments: ["runtime"],
+          propagation: "1 of 1",
+          rotationStatus: "Ready to regenerate configurable leaf",
+          expiresAtSimSeconds: simSeconds + 60 * day,
+          signedBy: "root-ca-old",
+        },
+        {
+          id: "root-ca-old",
+          name: "Platform root CA",
+          kind: "ca",
+          location: "platform_store",
+          configurable: false,
+          deployments: ["director", "runtime"],
+          propagation: "2 of 2",
+          rotationStatus: "Ready to activate new CA",
+          expiresAtSimSeconds: simSeconds + 300 * day,
+          active: true,
+          transitional: false,
+        },
+        {
+          id: "root-ca-new",
+          name: "Platform root CA",
+          kind: "ca",
+          location: "platform_store",
+          configurable: false,
+          deployments: ["director", "runtime"],
+          propagation: "1 of 2",
+          rotationStatus: "Needs propagation",
+          expiresAtSimSeconds: simSeconds + 1460 * day,
+          active: false,
+          transitional: true,
+        },
+        {
+          id: "nats-ca-expired",
+          name: "Agent bus CA",
+          kind: "ca",
+          location: "secret_store",
+          configurable: false,
+          deployments: ["director"],
+          rotationStatus: "Unknown state - contact support",
+          expiresAtSimSeconds: simSeconds - 15 * day,
+          active: true,
+        },
+      ],
+      simSeconds,
+    );
+
+    expect(summary).not.toBeNull();
+    expect(summary!.totalCount).toBe(4);
+    expect(summary!.caCount).toBe(3);
+    expect(summary!.leafCount).toBe(1);
+    expect(summary!.expiredCount).toBe(1);
+    expect(summary!.expiringSoonCount).toBe(1);
+    expect(summary!.transitionalCount).toBe(1);
+    expect(summary!.needsPropagationCount).toBe(1);
+    expect(summary!.overallLabel).toBe("1 Expired");
+    expect(summary!.overallColor).toBe(STATUS_COLORS.failed);
+
+    // CAs are listed before leaves
+    expect(summary!.rows.map((r) => r.id)).toEqual([
+      "root-ca-old",
+      "root-ca-new",
+      "nats-ca-expired",
+      "leaf-router",
+    ]);
+
+    const oldCa = summary!.rows[0]!;
+    expect(oldCa.kindLabel).toBe("CA");
+    expect(oldCa.caStateLabel).toBe("Active");
+    expect(oldCa.propagationComplete).toBe(true);
+    expect(oldCa.rotationStatus).toBe("Ready to activate new CA");
+    expect(oldCa.rotationStatusTone).toBe("action");
+    expect(oldCa.configurableLabel).toBe("No");
+
+    const newCa = summary!.rows[1]!;
+    expect(newCa.caStateLabel).toBe("Transitional");
+    expect(newCa.propagationComplete).toBe(false);
+    expect(newCa.propagationPct).toBe(50);
+    expect(newCa.rotationStatusTone).toBe("working");
+
+    const expiredCa = summary!.rows[2]!;
+    expect(expiredCa.expired).toBe(true);
+    expect(expiredCa.daysLeftText).toBe("Expired (15d ago)");
+    expect(expiredCa.rotationStatusTone).toBe("error");
+
+    const leaf = summary!.rows[3]!;
+    expect(leaf.kindLabel).toBe("Leaf");
+    expect(leaf.configurableLabel).toBe("Yes");
+    expect(leaf.expiringSoon).toBe(true);
+    expect(leaf.signedByName).toBe("Platform root CA (old active)");
+
+    // Expiry timeline with expired + future certs
+    const tl = summary!.timeline;
+    expect(tl.hasExpired).toBe(true);
+    expect(tl.todayPct).toBe(24);
+    expect(tl.futureSpanDays).toBe(1460);
+    expect(tl.axisTicks.some((t) => t.isToday && t.label === "Today")).toBe(true);
+
+    const expiredBar = tl.bars.find((b) => b.certId === "nats-ca-expired")!;
+    expect(expiredBar.barLeftPct + expiredBar.barWidthPct).toBeCloseTo(tl.todayPct, 1);
+    expect(expiredBar.expired).toBe(true);
+
+    const newCaBar = tl.bars.find((b) => b.certId === "root-ca-new")!;
+    expect(newCaBar.barLeftPct).toBe(tl.todayPct);
+    expect(newCaBar.barWidthPct).toBeGreaterThan(70);
+    expect(newCaBar.isTransitional).toBe(true);
+  });
+
+  it("summarizes trust links by label with broken-first sorting, reason aggregation, and node name resolution", () => {
+    const snap = makeSnapshot();
+    expect(summarizeTrustLinks(undefined, snap.nodes)).toBeNull();
+    expect(summarizeTrustLinks([], snap.nodes)).toBeNull();
+
+    const summary = summarizeTrustLinks(
+      [
+        {
+          id: "l1",
+          fromNodeId: "cp-0",
+          toNodeId: "w-0",
+          label: "internal TLS",
+          status: "ok",
+        },
+        {
+          id: "l2",
+          fromNodeId: "w-0",
+          toNodeId: "cp-0",
+          label: "agent ↔ controller",
+          status: "transition",
+          reason: "trusting both CAs; leaf on old CA",
+        },
+        {
+          id: "l3",
+          fromNodeId: "w-1",
+          toNodeId: "cp-0",
+          label: "agent ↔ controller",
+          status: "broken",
+          reason: "x509: certificate has expired",
+        },
+        {
+          id: "l4",
+          fromNodeId: "w-2",
+          toNodeId: "cp-0",
+          label: "agent ↔ controller",
+          status: "broken",
+          reason: "x509: certificate has expired",
+        },
+      ],
+      snap.nodes,
+    );
+
+    expect(summary).not.toBeNull();
+    expect(summary!.totalCount).toBe(4);
+    expect(summary!.okCount).toBe(1);
+    expect(summary!.transitionCount).toBe(1);
+    expect(summary!.brokenCount).toBe(2);
+    expect(summary!.overallStatus).toBe("broken");
+    expect(summary!.overallLabel).toBe("2 Broken");
+    expect(summary!.overallColor).toBe(STATUS_COLORS.failed);
+
+    // Broken group sorts before all-OK group
+    expect(summary!.groups.map((g) => g.label)).toEqual(["agent ↔ controller", "internal TLS"]);
+    const brokenGroup = summary!.groups[0]!;
+    expect(brokenGroup.brokenCount).toBe(2);
+    expect(brokenGroup.transitionCount).toBe(1);
+    expect(brokenGroup.reasons).toEqual([
+      { status: "broken", text: "x509: certificate has expired", count: 2 },
+      { status: "transition", text: "trusting both CAs; leaf on old CA", count: 1 },
+    ]);
+    // Node names resolved (and unknown ID falls back gracefully)
+    expect(brokenGroup.links[0]!.fromNodeName).toBe("worker-1");
+    expect(brokenGroup.links[0]!.toNodeName).toBe("cp-0");
+    expect(brokenGroup.links[1]!.fromNodeName).toBe("w-2");
+
+    // Zero-broken trust summary keeps brokenPct strictly 0
+    const healthyOnly = summarizeTrustLinks(
+      [
+        { id: "ok1", fromNodeId: "cp-0", toNodeId: "w-0", label: "internal TLS", status: "ok" },
+        { id: "tr1", fromNodeId: "cp-0", toNodeId: "w-1", label: "internal TLS", status: "transition" },
+        { id: "tr2", fromNodeId: "w-0", toNodeId: "w-1", label: "internal TLS", status: "transition" },
+      ],
+      snap.nodes,
+    );
+    expect(healthyOnly!.brokenPct).toBe(0);
+    expect(healthyOnly!.overallStatus).toBe("transition");
+  });
+
+  it("populates per-node and per-group trust summaries only when node.trust is present", () => {
+    // Lessons 1-4 snapshot without node.trust -> trust fields are strictly undefined
+    const plainGroups = summarizeGroups(makeSnapshot());
+    expect(plainGroups.every((g) => g.trustSummary === undefined)).toBe(true);
+    expect(plainGroups.flatMap((g) => g.nodes).every((n) => n.trust === undefined)).toBe(true);
+
+    const day = 86400;
+    const certs = [
+      {
+        id: "ca-old",
+        name: "Root CA",
+        kind: "ca" as const,
+        location: "store",
+        configurable: false,
+        deployments: ["core"],
+        expiresAtSimSeconds: 200 * day,
+        active: true,
+        transitional: false,
+      },
+      {
+        id: "ca-new",
+        name: "Root CA",
+        kind: "ca" as const,
+        location: "store",
+        configurable: false,
+        deployments: ["core"],
+        expiresAtSimSeconds: 1460 * day,
+        active: false,
+        transitional: true,
+      },
+    ];
+    const caMap = buildCaBadgeMap(certs, 0);
+    expect(caMap.get("ca-old")?.shortLabel).toBe("Old CA");
+    expect(caMap.get("ca-new")?.shortLabel).toBe("New (trans.)");
+
+    const base = makeSnapshot();
+    const withTrust = makeSnapshot({
+      simSeconds: 0,
+      certificates: certs,
+      nodes: base.nodes.map((n) =>
+        n.id === "w-0"
+          ? { ...n, trust: { trusts: ["ca-old", "ca-new"], leafSignedBy: "ca-old" } }
+          : n.id === "w-1"
+            ? { ...n, trust: { trusts: ["ca-old"], leafSignedBy: "ca-old" } }
+            : n,
+      ),
+    });
+
+    const groups = summarizeGroups(withTrust);
+    const master = groups.find((g) => g.id === "master")!;
+    expect(master.trustSummary).toBeUndefined();
+
+    const worker = groups.find((g) => g.id === "worker")!;
+    expect(worker.trustSummary).toBeDefined();
+    expect(worker.trustSummary!.nodesWithTrust).toBe(2);
+    expect(worker.trustSummary!.trustsMultipleCount).toBe(1);
+    expect(worker.trustSummary!.summaryText).toContain("1/2 dual-CA");
+    expect(worker.trustSummary!.summaryText).toContain("Old CA");
+
+    const w0Row = worker.nodes.find((n) => n.node.id === "w-0")!;
+    expect(w0Row.trust!.trustedCAs.map((c) => c.shortLabel)).toEqual(["Old CA", "New (trans.)"]);
+    expect(w0Row.trust!.leafSignedBy?.shortLabel).toBe("Old CA");
   });
 });
