@@ -14,8 +14,8 @@ const SIM_SOURCES = import.meta.glob(
 ) as Record<string, string>;
 
 describe("lessons registry and module isolation", () => {
-  it("lists Lessons 1–9 as available with verified topologies and versions", () => {
-    expect(LESSONS.length).toBeGreaterThanOrEqual(9);
+  it("lists Lessons 1–10 as available with verified topologies and versions", () => {
+    expect(LESSONS.length).toBeGreaterThanOrEqual(10);
 
     const openshift = LESSONS.find((l) => l.id === "openshift-upgrade");
     expect(openshift?.available).toBe(true);
@@ -111,6 +111,18 @@ describe("lessons registry and module isolation", () => {
     expect(cfHeal?.cluster.machines).toHaveLength(43);
     expect(cfHeal?.cluster.networkDevices).toHaveLength(13);
     expect(cfHeal?.catalog?.activity).toBe("self-healing");
+
+    const k8sCap = LESSONS.find((l) => l.id === "kubernetes-capacity");
+    expect(k8sCap).toBeDefined();
+    expect(k8sCap?.available).toBe(true);
+    expect(k8sCap?.platformId).toBe("kubernetes-capacity");
+    expect(k8sCap?.scenarios.map((s) => s.hotkey)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    expect(k8sCap?.cluster.fromVersion).toBe("1.37.3");
+    expect(k8sCap?.cluster.toVersion).toBe("1.37.3");
+    expect(k8sCap?.cluster.machines).toHaveLength(10);
+    expect(k8sCap?.cluster.machines.find((m) => m.id === "worker-6")?.joined).toBe(false);
+    expect(k8sCap?.cluster.networkDevices).toHaveLength(13);
+    expect(k8sCap?.catalog?.activity).toBe("operations");
   });
 
   it("throws clean errors for unknown lessons and scenarios", () => {
@@ -139,6 +151,9 @@ describe("lessons registry and module isolation", () => {
     expect(() =>
       createSimulation("cloudfoundry-cell-failure", "missing-scenario", "walkthrough", 1),
     ).toThrow();
+    expect(() =>
+      createSimulation("kubernetes-capacity", "missing-scenario", "walkthrough", 1),
+    ).toThrow();
     expect(
       createSimulation("network-maintenance", "happy-path", "walkthrough", 1).snapshot().network,
     ).toBeDefined();
@@ -153,6 +168,15 @@ describe("lessons registry and module isolation", () => {
     ).snapshot();
     expect(cfHealSnap.selfHealing).toBeDefined();
     expect(cfHealSnap.hostStates).toHaveLength(9);
+    const k8sCapSnap = createSimulation(
+      "kubernetes-capacity",
+      "pending-idle-cpus",
+      "walkthrough",
+      1,
+    ).snapshot();
+    expect(k8sCapSnap.capacity).toBeDefined();
+    expect(k8sCapSnap.nodes).toHaveLength(10);
+    expect(k8sCapSnap.nodes.find((n) => n.id === "worker-6")?.joined).toBe(false);
   });
 
   it("keeps simulation directories free of three.js and DOM globals", () => {
@@ -166,7 +190,7 @@ describe("lessons registry and module isolation", () => {
     }
   });
 
-  it("provides valid catalog metadata for all 9 lessons while keeping catalog optional in the contract", () => {
+  it("provides valid catalog metadata for all 10 lessons while keeping catalog optional in the contract", () => {
     const validActivities = new Set<LessonActivity>([
       "upgrade",
       "disaster-recovery",
@@ -231,6 +255,11 @@ describe("lessons registry and module isolation", () => {
       "cloudfoundry-cell-failure": {
         platform: "Cloud Foundry",
         activity: "self-healing",
+        level: "Intermediate",
+      },
+      "kubernetes-capacity": {
+        platform: "Kubernetes",
+        activity: "operations",
         level: "Intermediate",
       },
     };

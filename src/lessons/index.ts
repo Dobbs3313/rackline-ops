@@ -3,6 +3,7 @@ import { cloudfoundryPlatform } from "../platforms/cloudfoundry";
 import { cloudfoundryCertsPlatform } from "../platforms/cloudfoundry/certs";
 import { cloudfoundrySelfHealPlatform } from "../platforms/cloudfoundry/selfheal";
 import { kubernetesPlatform } from "../platforms/kubernetes";
+import { kubernetesCapacityPlatform } from "../platforms/kubernetes/capacity";
 import { openshiftPlatform } from "../platforms/openshift";
 import { openshiftNetworkPlatform } from "../platforms/openshift/network";
 import { openshiftStoragePlatform } from "../platforms/openshift/storage";
@@ -12,6 +13,7 @@ import { OpenShiftSimulation } from "../platforms/openshift/simulation";
 import { CERT_ROTATION_LESSON } from "./cert-rotation";
 import { CLOUDFOUNDRY_CELL_FAILURE_LESSON } from "./cloudfoundry-cell-failure";
 import { CLOUDFOUNDRY_UPGRADE_LESSON } from "./cloudfoundry-upgrade";
+import { KUBERNETES_CAPACITY_LESSON } from "./kubernetes-capacity";
 import { KUBERNETES_UPGRADE_LESSON } from "./kubernetes-upgrade";
 import { NETWORK_MAINTENANCE_LESSON } from "./network-maintenance";
 import { OPENSHIFT_DR_LESSON } from "./openshift-dr";
@@ -29,6 +31,7 @@ export const LESSONS: LessonDefinition[] = [
   NETWORK_MAINTENANCE_LESSON,
   STORAGE_DISK_FAILURE_LESSON,
   CLOUDFOUNDRY_CELL_FAILURE_LESSON,
+  KUBERNETES_CAPACITY_LESSON,
 ];
 
 const PLATFORM_REGISTRY: Record<Id, PlatformModule> = {
@@ -40,6 +43,7 @@ const PLATFORM_REGISTRY: Record<Id, PlatformModule> = {
   [cloudfoundryCertsPlatform.id]: cloudfoundryCertsPlatform,
   [cloudfoundrySelfHealPlatform.id]: cloudfoundrySelfHealPlatform,
   [kubernetesPlatform.id]: kubernetesPlatform,
+  [kubernetesCapacityPlatform.id]: kubernetesCapacityPlatform,
   [openshiftDrPlatform.id]: openshiftDrPlatform,
 };
 
