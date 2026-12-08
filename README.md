@@ -53,6 +53,32 @@ npm run build          # writes one self-contained dist/index.html
 for presenting from a locked-down work laptop. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
 tests and project layout.
 
+## Host it inside your own network
+
+If your company network blocks the public site, run your own copy. The whole game is one HTML
+file that never loads anything from the internet, so any of these work:
+
+- **Just the file.** Build it once on any machine that can reach npm (`npm ci && npm run build`),
+  then copy `dist/index.html` anywhere: a laptop, a file share or any internal web server. It
+  opens straight from disk, too.
+- **A container**, built from the included [`Dockerfile`](Dockerfile) on Red Hat Universal Base
+  Images (Node.js 22 to build, nginx to serve, non-root, port 8080):
+
+  ```bash
+  podman build -t rackline-ops .        # or: docker build -t rackline-ops .
+  podman run --rm -p 8080:8080 rackline-ops
+  ```
+
+  Then open http://localhost:8080. The build needs `registry.access.redhat.com` and the npm
+  registry, or your internal mirrors of them.
+- **On OpenShift**, mirror this repository to your internal Git server, then build it from there
+  with the same `Dockerfile` and give it a route:
+
+  ```bash
+  oc new-app --strategy=docker --name=rackline-ops https://git.example.internal/you/rackline-ops.git
+  oc create route edge rackline-ops --service=rackline-ops --port=8080-tcp
+  ```
+
 ## How it was built
 
 The design ([`SPEC.md`](SPEC.md)), the facts files, the shared contract
