@@ -298,7 +298,16 @@ export const KUBERNETES_CAPTIONS = {
     };
   },
 
-  drainFlagError(kind: "daemonset" | "emptydir", nodeName: string): Caption {
+  drainFlagError(kind: "daemonset" | "emptydir" | "both", nodeName: string): Caption {
+    if (kind === "both") {
+      return {
+        title: `Drain refused on ${nodeName}: DaemonSet Pods and an emptyDir Pod`,
+        body:
+          "kubectl lists every blocker at once. DaemonSet pods (cni-agent, kube-proxy, node-exporter) " +
+          "need --ignore-daemonsets; reports-batch's emptyDir scratch data is lost on eviction, so it " +
+          "needs --delete-emptydir-data.",
+      };
+    }
     return kind === "daemonset"
       ? {
           title: `Drain refused on ${nodeName}: DaemonSet-managed Pods present`,

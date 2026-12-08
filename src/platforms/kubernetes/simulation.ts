@@ -1838,7 +1838,11 @@ export class KubernetesSimulation implements Simulation {
             this.appendOutput(at, formatDrainEmptyDirError(emptyDirRefs), "error");
             this.setCaption(KUBERNETES_CAPTIONS.drainFlagError("emptydir", "worker-0"), at, events);
           } else {
-            this.setCaption(KUBERNETES_CAPTIONS.drainFlagError("daemonset", "worker-0"), at, events);
+            this.setCaption(
+              KUBERNETES_CAPTIONS.drainFlagError(firstEmptyDirRefs.length > 0 ? "both" : "daemonset", "worker-0"),
+              at,
+              events,
+            );
           }
 
           this.stalled = true;
