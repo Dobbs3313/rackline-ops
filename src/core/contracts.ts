@@ -79,6 +79,11 @@ export interface NodeState {
   zone?: string; // availability zone
   /** The current step in the platform's own words, e.g. "executing drain", "starting jobs". */
   activity?: string;
+  /** Certificate trust on this node (certificate rotation lessons). */
+  trust?: {
+    trusts: Id[]; // CertificateState ids of the CA versions this node trusts
+    leafSignedBy?: Id; // CA version that signed this node's own leaf certificate
+  };
 }
 
 /**
@@ -111,6 +116,8 @@ export interface WorkloadState {
   colorIndex: number; // index into WORKLOAD_PALETTE
   availableReplicas: number;
   sloTarget?: number; // 0..1 availability target, used by challenge scoring
+  /** When the workload was created; workloads newer than a restored backup disappear. */
+  createdAtSimSeconds?: number;
 }
 
 /** A control-plane component: OpenShift ClusterOperator, Cloud Foundry BOSH job, ... */
@@ -210,6 +217,61 @@ export interface ClusterSnapshot {
   pendingDecision?: Decision; // set when the simulation waits for the player
   /** Task-log style lines (e.g. the Apply Changes log), oldest first, capped at ~200. */
   operationLog?: LogLine[];
+  /** The cluster's consensus datastore (etcd for OpenShift/kubeadm), when the lesson shows it. */
+  datastore?: DatastoreState;
+  /** Backups the lesson knows about, for timeline markers. */
+  backups?: BackupMarker[];
+  /** Certificates-page style rows (certificate rotation lessons). */
+  certificates?: CertificateState[];
+  /** TLS trust relationships to draw between nodes (certificate rotation lessons). */
+  trustLinks?: TrustLink[];
+}
+
+export interface CertificateState {
+  id: Id;
+  name: string; // e.g. "Ops Manager root CA", "Gorouter certificate", or a variable path
+  kind: "ca" | "leaf";
+  location: string; // e.g. "ops_manager" | "credhub"
+  configurable: boolean;
+  deployments: string[]; // where it's used, e.g. ["p-bosh", "cf"]
+  propagation?: string; // e.g. "1 of 5"
+  rotationStatus?: string; // the platform's own status text, e.g. "Ready to activate new CA"
+  expiresAtSimSeconds: number; // relative to the lesson clock (can be far in the future)
+  active?: boolean; // for CAs: the active signer
+  transitional?: boolean; // for CAs: a new version not yet signing
+  signedBy?: Id; // for leaves: the CA certificate id that signed it
+}
+
+export interface TrustLink {
+  id: Id;
+  fromNodeId: Id;
+  toNodeId: Id;
+  label: string; // generic, e.g. "agent ↔ Director (NATS)"
+  status: "ok" | "transition" | "broken";
+  reason?: string; // e.g. "x509: certificate signed by unknown authority"
+}
+
+export interface DatastoreState {
+  kind: string; // "etcd"
+  members: {
+    nodeId: Id; // the node hosting this member
+    name: string;
+    healthy: boolean;
+    isLeader: boolean;
+    removed?: boolean; // removed from the member list (e.g. during replacement)
+  }[];
+  quorum: "healthy" | "no-tolerance" | "lost"; // all up / majority but can't lose another / no majority
+  message?: string; // e.g. "2 of 3 members are available, cp-1 is unhealthy"
+}
+
+export interface BackupMarker {
+  id: Id;
+  label: string; // e.g. "snapshot_2026-12-07_190035.db"
+  takenAtSimSeconds: number; // may be negative (taken before the lesson starts)
+  version: string; // platform version when it was taken, e.g. "4.22.24"
+  location: string; // e.g. "cp-0:/home/core/assets/backup" or "off-cluster"
+  usable: boolean;
+  reason?: string; // why it's not usable, e.g. "taken on 4.22.20; restore needs the same z-stream"
 }
 
 export interface LogLine {
