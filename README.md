@@ -23,6 +23,7 @@ browser. It's one offline file: no install, no internet needed.
 | 5 | Certificate rotation on a Tanzu foundation | CA rotation order, trust between components, what breaks when steps are skipped |
 | 6 | VMs and pods on one OpenShift cluster | OpenShift Virtualization: live migration during an upgrade, eviction strategies, migration limits |
 | 7 | Switch maintenance night on bare-metal OpenShift | Bonded NICs, what Kubernetes does with unreachable nodes minute by minute, taint-based eviction, moving virtual IPs, worker latency profiles |
+| 8 | When a disk dies: OpenShift Data Foundation (Ceph) | Three copies across racks, what happens when a disk, server or rack is lost, replacing a disk, full thresholds, and upgrade drains held by Rook |
 
 Every lesson has several scenarios: a happy path, the failures admins actually hit, and traps.
 
