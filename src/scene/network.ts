@@ -215,6 +215,27 @@ export function resolveLinkStateMap(
 }
 
 /**
+ * True when a server's data links should appear unlit/idle (e.g. a spare unjoined
+ * server before `kubeadm join`, or a newly-joined capacity server still `NotReady`).
+ * Always false for Lessons 1–9 where `node.joined` is undefined.
+ */
+export function isServerDataLinkIdle(
+  node: NodeState | undefined,
+  hasExplicitNetworkState: boolean,
+): boolean {
+  if (!node) return false;
+  if (node.joined === false) return true;
+  if (
+    !hasExplicitNetworkState &&
+    node.joined === true &&
+    (node.lifecycle === "not-ready" || node.readyCondition === "False")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Resolve every network device's live state and per-port LED states.
  */
 export function resolveNetworkDevices(
@@ -229,13 +250,28 @@ export function resolveNetworkDevices(
     }
   }
 
+  const nodeById = new Map<Id, NodeState>();
+  for (const n of snapshot.nodes) {
+    if (!n.hostServerId) nodeById.set(n.id, n);
+  }
+  const hasExplicitNet = Boolean(snapshot.network);
+
   const linkStates = resolveLinkStateMap(snapshot);
   const links = snapshot.datacenter.networkLinks ?? [];
 
   // Map links connected to each device by port string
   const linksByDevice = new Map<Id, { port: string; state: NetworkLinkState }[]>();
   for (const link of links) {
-    const ls = linkStates.get(link.id) ?? { id: link.id, status: "up" };
+    const rawLs = linkStates.get(link.id) ?? { id: link.id, status: "up" };
+    const serverEnd =
+      link.a.kind === "server" ? link.a : link.b.kind === "server" ? link.b : null;
+    const idleData =
+      link.role === "data" &&
+      serverEnd !== null &&
+      isServerDataLinkIdle(nodeById.get(serverEnd.id), hasExplicitNet);
+    const ls: NetworkLinkState = idleData
+      ? { ...rawLs, status: "down", active: false, flapping: false }
+      : rawLs;
     for (const end of [link.a, link.b]) {
       if (end.kind === "device") {
         let list = linksByDevice.get(end.id);
@@ -530,6 +566,11 @@ export function computeResolvedNetworkLinks(
   const linkStateById = resolveLinkStateMap(snapshot);
   const upstream = computeUpstreamWallPlacement(layout, rawLinks);
   const rackIdxById = getRackIndexMap(layout.racks);
+  const nodeById = new Map<Id, NodeState>();
+  for (const n of snapshot.nodes) {
+    if (!n.hostServerId) nodeById.set(n.id, n);
+  }
+  const hasExplicitNet = Boolean(snapshot.network);
 
   // Assign deterministic slot indices per rack+side so vertical server cables fan cleanly
   const serverIndexInRack = new Map<Id, number>();
@@ -564,7 +605,15 @@ export function computeResolvedNetworkLinks(
     const status = ls.status;
     const flapping = Boolean(ls.flapping);
     const isBondMember = Boolean(link.bond);
-    const active = status === "up" && (isBondMember ? ls.active !== false : true);
+    const attachedServer = endA.server ?? endB.server;
+    const isUnlitSpareDataLink =
+      link.role === "data" &&
+      attachedServer !== undefined &&
+      isServerDataLinkIdle(nodeById.get(attachedServer.server.id), hasExplicitNet);
+    const active =
+      !isUnlitSpareDataLink &&
+      status === "up" &&
+      (isBondMember ? ls.active !== false : true);
 
     let points: THREE.Vector3[] = [];
     let downMarkerPos = new THREE.Vector3();
@@ -751,7 +800,14 @@ export function computeResolvedNetworkLinks(
     let showBeads = false;
     let beadSpeed = 0.65;
 
-    if (status === "down") {
+    if (isUnlitSpareDataLink) {
+      // Unjoined spare server (or newly-joined NotReady server before CNI): dim/unlit data cables
+      colorHex = "#334155";
+      pattern = "dashed";
+      opacity = 0.24;
+      radius = 0.011;
+      showBeads = false;
+    } else if (status === "down") {
       colorHex = NETWORK_COLORS.downCable;
       pattern = "dashed";
       opacity = 0.96;
