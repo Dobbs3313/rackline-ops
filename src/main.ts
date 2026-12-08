@@ -6,12 +6,16 @@ import type {
   Mode,
   PlaybackState,
   PlayerAction,
-  SceneController,
+  RoomStyle,
   SimEvent,
   Simulation,
 } from "./core/contracts";
 import { LESSONS, createSimulation } from "./lessons";
-import { createScene } from "./scene";
+import {
+  createScene,
+  type ExtendedSceneController,
+  type ScenePerformanceStats,
+} from "./scene";
 import { createUI, type ExtendedUICallbacks } from "./ui";
 import {
   resolveFollowForRun,
@@ -20,10 +24,11 @@ import {
   turnFollowOffOnManualCamera,
   type FollowState,
 } from "./ui/viewModel";
-
-type SceneWithNetworkOverlay = SceneController & {
-  setNetworkOverlay?: (on: boolean) => void;
-};
+import {
+  loadViewPreferences,
+  updateViewPreferences,
+  type CaptionMode,
+} from "./ui/viewPreferences";
 
 const DEFAULT_SEED = 20261207;
 const DEFAULT_SPEED = 60;
@@ -49,35 +54,64 @@ uiRoot.style.pointerEvents = "none";
 
 app.replaceChildren(sceneContainer, uiRoot);
 
+const initialViewPrefs = loadViewPreferences();
+
 let activeLesson: LessonDefinition | null = null;
 let activeMode: Mode = "walkthrough";
 let activeScenarioId: Id = "";
 let activeCameraPreset: CameraPreset = "room";
 let sim: Simulation | null = null;
 let latestSnapshot: ClusterSnapshot | null = null;
-let scene: SceneWithNetworkOverlay | null = null;
+let scene: ExtendedSceneController | null = null;
 let debriefShown = false;
 let lastFrameMs = performance.now();
-let followState: FollowState = { autoFollow: true, hasUserPreference: false };
+let followState: FollowState =
+  initialViewPrefs.autoFollow !== undefined
+    ? { autoFollow: initialViewPrefs.autoFollow, hasUserPreference: true }
+    : { autoFollow: true, hasUserPreference: false };
 let networkOverlayOn = false;
 let networkOverlayUserSet = false;
 
 const playback: PlaybackState = {
   playing: false,
   speed: DEFAULT_SPEED,
-  captionsOn: true,
-  autoFollow: true,
+  captionsOn: initialViewPrefs.captionMode !== "off",
+  autoFollow: followState.autoFollow,
+  roomStyle: initialViewPrefs.roomStyle,
 };
+
+declare global {
+  interface Window {
+    __racklineStats?: () => ScenePerformanceStats | null;
+  }
+}
+
+window.__racklineStats = () => scene?.getPerformanceStats?.() ?? null;
+
+function syncSafeViewportInsets(): void {
+  if (!scene) return;
+  scene.setSafeViewportInsets?.(ui.getSafeViewportInsets());
+}
 
 function handleManualCameraInteract(): void {
   const res = turnFollowOffOnManualCamera(followState);
   followState = res.next;
   if (!res.becameOff) return;
   playback.autoFollow = false;
+  updateViewPreferences({ autoFollow: false });
   if (latestSnapshot) {
     ui.update(latestSnapshot, { ...playback });
   }
   ui.showFollowNotice("Follow off — press A to follow again");
+}
+
+function handleRoomStyleAutoFallback(nextStyle: RoomStyle, message: string): void {
+  playback.roomStyle = nextStyle;
+  ui.setRoomStyleDisplay(nextStyle);
+  ui.showRoomNotice(message);
+  if (latestSnapshot) {
+    ui.update(latestSnapshot, { ...playback });
+  }
 }
 
 function dispatchEvents(events: SimEvent[]): void {
@@ -116,12 +150,13 @@ function startOrResetRun(
   if (fromTitle) {
     activeCameraPreset = "room";
     playback.speed = DEFAULT_SPEED;
-    playback.captionsOn = true;
 
     sceneContainer.style.visibility = "visible";
     scene?.dispose();
     scene = createScene(sceneContainer, {
       onUserCameraInteract: handleManualCameraInteract,
+      initialRoomStyle: playback.roomStyle ?? "daylight",
+      onRoomStyleAutoFallback: handleRoomStyleAutoFallback,
     });
   }
 
@@ -143,6 +178,7 @@ function startOrResetRun(
     scene.setNetworkOverlay?.(networkOverlayOn);
   }
   syncSnapshotAndDebrief(snapshot);
+  syncSafeViewportInsets();
   if (scene) {
     if (!fromTitle) {
       scene.setCameraPreset(activeCameraPreset);
@@ -150,6 +186,9 @@ function startOrResetRun(
     scene.setAutoFollow(playback.autoFollow);
     scene.setNetworkOverlay?.(networkOverlayOn);
   }
+  requestAnimationFrame(() => {
+    syncSafeViewportInsets();
+  });
 }
 
 const callbacks: ExtendedUICallbacks = {
@@ -219,11 +258,13 @@ const callbacks: ExtendedUICallbacks = {
 
   onCameraPreset(preset: CameraPreset): void {
     activeCameraPreset = preset;
+    syncSafeViewportInsets();
     scene?.setCameraPreset(preset);
     const res = turnFollowOffOnManualCamera(followState);
     followState = res.next;
     if (res.becameOff) {
       playback.autoFollow = false;
+      updateViewPreferences({ autoFollow: false });
       if (latestSnapshot) {
         ui.update(latestSnapshot, { ...playback });
       }
@@ -234,6 +275,7 @@ const callbacks: ExtendedUICallbacks = {
   onToggleAutoFollow(): void {
     followState = toggleFollowState(followState);
     playback.autoFollow = followState.autoFollow;
+    updateViewPreferences({ autoFollow: playback.autoFollow });
     scene?.setAutoFollow(playback.autoFollow);
     if (playback.autoFollow) {
       ui.clearFollowNotice();
@@ -250,11 +292,34 @@ const callbacks: ExtendedUICallbacks = {
     ui.setNetworkOverlay(networkOverlayOn);
   },
 
+  onSetCaptionMode(mode: CaptionMode): void {
+    playback.captionsOn = mode !== "off";
+    if (latestSnapshot) {
+      ui.update(latestSnapshot, { ...playback });
+    }
+    syncSafeViewportInsets();
+  },
+
   onToggleCaptions(): void {
     playback.captionsOn = !playback.captionsOn;
     if (latestSnapshot) {
       ui.update(latestSnapshot, { ...playback });
     }
+    syncSafeViewportInsets();
+  },
+
+  onSetRoomStyle(style: RoomStyle): void {
+    playback.roomStyle = style;
+    updateViewPreferences({ roomStyle: style });
+    scene?.setRoomStyle?.(style);
+    ui.clearRoomNotice();
+    if (latestSnapshot) {
+      ui.update(latestSnapshot, { ...playback });
+    }
+  },
+
+  onLayoutChange(): void {
+    syncSafeViewportInsets();
   },
 };
 

@@ -258,7 +258,26 @@ function makeCallbacks(): UICallbacks {
     onCameraPreset: vi.fn(),
     onToggleAutoFollow: vi.fn(),
     onToggleCaptions: vi.fn(),
+    onSetRoomStyle: vi.fn(),
   };
+}
+
+function installFakeStorage(): Map<string, string> {
+  const store = new Map<string, string>();
+  const fakeStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    clear: () => {
+      store.clear();
+    },
+  };
+  (globalThis as unknown as { localStorage: unknown }).localStorage = fakeStorage;
+  return store;
 }
 
 const SAMPLE_LESSONS: LessonDefinition[] = [
@@ -442,15 +461,25 @@ function makeSnapshot(overrides: Partial<ClusterSnapshot> = {}): ClusterSnapshot
 describe("createUI", () => {
   let fakeDoc: ReturnType<typeof installFakeDocument>["fakeDocument"];
   let docListeners: ReturnType<typeof installFakeDocument>["docListeners"];
+  let fakeStore: Map<string, string>;
 
   beforeEach(() => {
     const installed = installFakeDocument();
     fakeDoc = installed.fakeDocument;
     docListeners = installed.docListeners;
+    fakeStore = installFakeStorage();
+    (globalThis as unknown as { window?: unknown }).window = {
+      innerWidth: 1440,
+      innerHeight: 900,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
   });
 
   afterEach(() => {
     delete (globalThis as unknown as { document?: unknown }).document;
+    delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+    delete (globalThis as unknown as { window?: unknown }).window;
   });
 
   it("renders catalog with coming soon cards, navigates to lesson page, and starts selected mode/scenario", () => {
@@ -700,7 +729,14 @@ describe("createUI", () => {
     expect(hud.textContent).toContain("ClusterOperators");
     expect(hud.textContent).toContain("50% (1/2)");
     expect(hud.textContent).toContain("MCCDrainError");
-    expect(hud.textContent).toContain("Glossary · PDB");
+
+    // Captions start Off by default; pressing C cycles to Compact and shows Glossary chip
+    const captionCard = root.findAll((n) => n.classList.contains("caption-card"))[0]!;
+    expect(captionCard.classList.contains("ui-hidden")).toBe(true);
+    fakeDoc.dispatchKey({ key: "c" });
+    expect(cb.onToggleCaptions).toHaveBeenCalledTimes(1);
+    expect(captionCard.classList.contains("ui-hidden")).toBe(false);
+    expect(captionCard.textContent).toContain("Glossary · PDB");
 
     // Click decision option
     const optBtn = hud.findAll(
@@ -719,9 +755,6 @@ describe("createUI", () => {
 
     fakeDoc.dispatchKey({ key: "ArrowRight" });
     expect(cb.onNextStep).toHaveBeenCalledTimes(1);
-
-    fakeDoc.dispatchKey({ key: "c" });
-    expect(cb.onToggleCaptions).toHaveBeenCalledTimes(1);
 
     fakeDoc.dispatchKey({ key: "1" });
     expect(cb.onSelectScenario).toHaveBeenCalledWith("happy");
@@ -760,14 +793,16 @@ describe("createUI", () => {
     expect(root.children).toHaveLength(0);
   });
 
-  it("starts walkthrough mode with compact side panels and toggles them via [ / ] and buttons", () => {
+  it("starts walkthrough mode with compact side panels at >=1600px and collapsed below 1600px, toggling via [ / ] and buttons", () => {
+    // At >=1600px, panels start compact
+    (globalThis as unknown as { window: { innerWidth: number } }).window.innerWidth = 1680;
     const root = new FakeNode("div");
     const cb = makeCallbacks();
     const ui = createUI(root as unknown as HTMLElement, cb);
 
     ui.showTitle(SAMPLE_LESSONS);
     ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
-    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: true };
+    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: false, autoFollow: true };
     ui.update(makeSnapshot(), playback);
 
     const leftPanel = root.findAll((n) => n.classList.contains("hud-panel-left"))[0]!;
@@ -785,7 +820,7 @@ describe("createUI", () => {
     fakeDoc.dispatchKey({ key: "[", code: "BracketLeft" });
     expect(leftPanel.classList.contains("hud-panel-compact")).toBe(true);
 
-    // Toggle right panel via ] key -> expanded, then collapse via button
+    // Toggle right panel via ] key -> expanded, then back to compact via button
     fakeDoc.dispatchKey({ key: "]", code: "BracketRight" });
     expect(rightPanel.classList.contains("hud-panel-compact")).toBe(false);
 
@@ -796,6 +831,23 @@ describe("createUI", () => {
     expect(rightPanel.classList.contains("hud-panel-compact")).toBe(true);
 
     ui.dispose();
+
+    // Below 1600px on a fresh session, panels start collapsed to slim tabs and [ / ] opens them
+    fakeStore.clear();
+    (globalThis as unknown as { window: { innerWidth: number } }).window.innerWidth = 1440;
+    const rootNarrow = new FakeNode("div");
+    const uiNarrow = createUI(rootNarrow as unknown as HTMLElement, cb);
+    uiNarrow.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    uiNarrow.update(makeSnapshot(), playback);
+    const leftNarrow = rootNarrow.findAll((n) => n.classList.contains("hud-panel-left"))[0]!;
+    const rightNarrow = rootNarrow.findAll((n) => n.classList.contains("hud-panel-right"))[0]!;
+    expect(leftNarrow.classList.contains("hud-panel-collapsed")).toBe(true);
+    expect(rightNarrow.classList.contains("hud-panel-collapsed")).toBe(true);
+
+    fakeDoc.dispatchKey({ key: "[", code: "BracketLeft" });
+    expect(leftNarrow.classList.contains("hud-panel-compact")).toBe(true);
+    expect(leftNarrow.classList.contains("hud-panel-collapsed")).toBe(false);
+    uiNarrow.dispose();
   });
 
   it("hides versions and machine counts for unavailable lessons and renders VM vocabularies + operation log panel with L toggle", () => {
@@ -879,14 +931,14 @@ describe("createUI", () => {
 
     const opLogPanel = root.findAll((n) => n.classList.contains("op-log-panel"))[0]!;
     expect(opLogPanel.classList.contains("ui-hidden")).toBe(false);
-    expect(opLogPanel.classList.contains("op-log-compact")).toBe(true);
+    expect(opLogPanel.classList.contains("op-log-collapsed")).toBe(true);
     expect(opLogPanel.findAll((n) => n.classList.contains("op-log-line-error"))).toHaveLength(1);
 
-    // L hotkey toggles compact <-> expanded
+    // L hotkey toggles collapsed <-> expanded
     fakeDoc.dispatchKey({ key: "l" });
     expect(opLogPanel.classList.contains("op-log-expanded")).toBe(true);
     fakeDoc.dispatchKey({ key: "L" });
-    expect(opLogPanel.classList.contains("op-log-compact")).toBe(true);
+    expect(opLogPanel.classList.contains("op-log-collapsed")).toBe(true);
 
     ui.dispose();
   });
@@ -964,11 +1016,11 @@ describe("createUI", () => {
     }
   });
 
-  it("renders terminal-styled log panel auto-expanded for command logs while preserving compact layout for non-command logs", () => {
+  it("keeps terminal collapsed by default in walkthrough, preserves command prompt in strip, and auto-opens only for challenge command decisions", () => {
     const root = new FakeNode("div");
     const cb = makeCallbacks();
     const ui = createUI(root as unknown as HTMLElement, cb);
-    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: true };
+    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: false, autoFollow: true };
 
     ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
     ui.update(
@@ -994,29 +1046,16 @@ describe("createUI", () => {
     const opLogPanel = root.findAll((n) => n.classList.contains("op-log-panel"))[0]!;
     expect(opLogPanel.classList.contains("ui-hidden")).toBe(false);
     expect(opLogPanel.classList.contains("op-log-terminal")).toBe(true);
-    // Auto-expanded by default in walkthrough mode when command lines are present
-    expect(opLogPanel.classList.contains("op-log-expanded")).toBe(true);
-    expect(opLogPanel.classList.contains("op-log-compact")).toBe(false);
+    // Walkthrough NEVER auto-opens the terminal
+    expect(opLogPanel.classList.contains("op-log-collapsed")).toBe(true);
+    expect(opLogPanel.classList.contains("op-log-expanded")).toBe(false);
 
-    const cmdLines = opLogPanel.findAll((n) => n.classList.contains("op-log-line-command"));
-    expect(cmdLines).toHaveLength(1);
-    expect(cmdLines[0]!.findAll((n) => n.classList.contains("op-log-prompt"))[0]!.textContent).toBe(
-      "admin@cp-0:~$",
-    );
-    expect(cmdLines[0]!.findAll((n) => n.classList.contains("op-log-command-text"))[0]!.textContent).toBe(
-      "sudo tool upgrade plan",
-    );
+    // Collapsed strip shows newest line + count
+    const strip = opLogPanel.findAll((n) => n.classList.contains("op-log-strip"))[0]!;
+    expect(strip.textContent).toContain("error: cannot evict pod");
+    expect(strip.textContent).toContain("4 lines");
 
-    const outLines = opLogPanel.findAll((n) => n.classList.contains("op-log-line-output"));
-    expect(outLines).toHaveLength(3);
-    expect(opLogPanel.findAll((n) => n.classList.contains("op-log-line-warning"))).toHaveLength(1);
-    expect(opLogPanel.findAll((n) => n.classList.contains("op-log-line-error"))).toHaveLength(1);
-    expect(opLogPanel.textContent).toContain("1 warning");
-    expect(opLogPanel.textContent).toContain("1 error");
-
-    // Manual L toggle switches to compact and stays respected on subsequent updates
-    fakeDoc.dispatchKey({ key: "l" });
-    expect(opLogPanel.classList.contains("op-log-compact")).toBe(true);
+    // When newest line is a command, collapsed strip preserves admin@cp-0:~$ prompt
     ui.update(
       makeSnapshot({
         operationLog: [
@@ -1026,32 +1065,56 @@ describe("createUI", () => {
       }),
       playback,
     );
-    expect(opLogPanel.classList.contains("op-log-compact")).toBe(true);
+    expect(strip.textContent).toContain("admin@cp-0:~$");
+    expect(strip.textContent).toContain("sudo tool upgrade apply");
 
-    // Switching to a different lesson without command lines restores compact non-terminal layout
-    const nonTerminalLesson: LessonDefinition = {
-      ...SAMPLE_LESSONS[1]!,
-      available: true,
-      scenarios: [{ id: "cf-happy", hotkey: "1", title: "Happy", summary: "" }],
-    };
-    ui.startRun(nonTerminalLesson, "walkthrough", "cf-happy");
+    // Manual L toggle opens and collapses cleanly
+    fakeDoc.dispatchKey({ key: "l" });
+    expect(opLogPanel.classList.contains("op-log-expanded")).toBe(true);
+    fakeDoc.dispatchKey({ key: "L" });
+    expect(opLogPanel.classList.contains("op-log-collapsed")).toBe(true);
+
+    // Challenge mode: pending command decision auto-opens, and answering auto-collapses
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "happy");
     ui.update(
       makeSnapshot({
-        vocabulary: {
-          node: "VM",
-          group: "Instance group",
-          component: "Tile",
-          drain: "Drain",
-          disruptionRule: "none",
-          operation: "Apply Changes",
-        },
-        operationLog: [{ at: 10, text: "Task 10 | Starting Apply Changes" }],
+        operationLog: [
+          { at: 10, kind: "command", shellPrompt: "admin@cp-0:~$", text: "sudo tool upgrade plan" },
+        ],
       }),
       playback,
     );
-    expect(opLogPanel.classList.contains("op-log-terminal")).toBe(false);
-    expect(opLogPanel.classList.contains("op-log-compact")).toBe(true);
-    expect(opLogPanel.textContent).toContain("Apply Changes Log");
+    expect(opLogPanel.classList.contains("op-log-collapsed")).toBe(true);
+
+    ui.update(
+      makeSnapshot({
+        operationLog: [
+          { at: 10, kind: "command", shellPrompt: "admin@cp-0:~$", text: "sudo tool upgrade plan" },
+        ],
+        pendingDecision: {
+          id: "cmd-1",
+          style: "command",
+          shellPrompt: "admin@cp-0:~$",
+          prompt: "Pick the next upgrade command",
+          options: [{ id: "apply", label: "sudo tool upgrade apply" }],
+        },
+      }),
+      playback,
+    );
+    expect(opLogPanel.classList.contains("op-log-expanded")).toBe(true);
+
+    // Decision resolved -> auto-collapses back because it was auto-opened
+    ui.update(
+      makeSnapshot({
+        operationLog: [
+          { at: 10, kind: "command", shellPrompt: "admin@cp-0:~$", text: "sudo tool upgrade plan" },
+          { at: 20, kind: "command", shellPrompt: "admin@cp-0:~$", text: "sudo tool upgrade apply" },
+        ],
+        pendingDecision: undefined,
+      }),
+      playback,
+    );
+    expect(opLogPanel.classList.contains("op-log-collapsed")).toBe(true);
 
     ui.dispose();
   });
@@ -3289,5 +3352,201 @@ describe("createUI", () => {
     expect(leftTitle.textContent).toBe("Control Plane");
 
     ui.dispose();
+  });
+
+  it("enforces first-start defaults (captions Off, collapsed terminal, Medium text, Daylight room), C/T/D/V/? hotkeys, More + glossary popover, and persistence", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+
+    // Lesson page walkthrough copy tells player how to turn captions on
+    ui.showTitle(SAMPLE_LESSONS);
+    const card = root.findAll((n) => n.classList.contains("catalog-card"))[0]!;
+    card.click();
+    const wtBtn = root.findAll((n) => n.classList.contains("lesson-play-btn-walkthrough"))[0]!;
+    expect(wtBtn.textContent).toContain("press C for captions");
+
+    // Start walkthrough: check all defaults
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    const longBody =
+      "This is a detailed explanation of why the cluster operator drains worker nodes one at a time while respecting PodDisruptionBudgets and keeping application replicas available throughout the rollout.";
+    ui.update(
+      makeSnapshot({
+        caption: {
+          title: "Draining worker-1",
+          body: longBody,
+          term: { word: "PDB", meaning: "PodDisruptionBudget protects minimum replicas." },
+        },
+      }),
+      { playing: true, speed: 60, captionsOn: false, autoFollow: true, roomStyle: "daylight" },
+    );
+
+    const captionCard = root.findAll((n) => n.classList.contains("caption-card"))[0]!;
+    const captionsBtn = root.findAll((n) => n.getAttribute("data-control") === "captions")[0]!;
+    expect(captionCard.classList.contains("ui-hidden")).toBe(true);
+    expect(captionsBtn.textContent).toContain("Captions: Off");
+    expect(fakeDoc.documentElement.style.fontSize).toBe("15px");
+    expect(fakeDoc.documentElement.getAttribute("data-text-size")).toBe("medium");
+
+    // C cycles Off -> Compact -> Full -> Off
+    fakeDoc.dispatchKey({ key: "c" });
+    expect(captionCard.classList.contains("ui-hidden")).toBe(false);
+    expect(captionCard.classList.contains("caption-card-compact")).toBe(true);
+    expect(captionsBtn.textContent).toContain("Captions: Compact");
+
+    // Compact "More" expands until next caption; glossary chip opens popover
+    const moreBtn = captionCard.findAll((n) => n.classList.contains("caption-more-btn"))[0]!;
+    expect(moreBtn.classList.contains("ui-hidden")).toBe(false);
+    moreBtn.click();
+    expect(captionCard.classList.contains("caption-card-expanded")).toBe(true);
+
+    const glossaryChip = captionCard.findAll((n) => n.classList.contains("caption-glossary-chip"))[0]!;
+    const glossaryPopover = captionCard.findAll((n) => n.classList.contains("caption-glossary-popover"))[0]!;
+    expect(glossaryPopover.classList.contains("ui-hidden")).toBe(true);
+    glossaryChip.click();
+    expect(glossaryPopover.classList.contains("ui-hidden")).toBe(false);
+    expect(glossaryPopover.textContent).toContain("PodDisruptionBudget protects minimum replicas.");
+
+    // Next caption resets "More" back to clamped
+    ui.update(
+      makeSnapshot({
+        caption: {
+          title: "Rebooting worker-1",
+          body: longBody + " Firmware POST is now running.",
+        },
+      }),
+      { playing: true, speed: 60, captionsOn: true, autoFollow: true, roomStyle: "daylight" },
+    );
+    expect(captionCard.classList.contains("caption-card-expanded")).toBe(false);
+
+    // C again -> Full
+    fakeDoc.dispatchKey({ key: "C" });
+    expect(captionCard.classList.contains("caption-card-full")).toBe(true);
+    expect(captionsBtn.textContent).toContain("Captions: Full");
+
+    // C again -> Off
+    fakeDoc.dispatchKey({ key: "c" });
+    expect(captionCard.classList.contains("ui-hidden")).toBe(true);
+    expect(captionsBtn.textContent).toContain("Captions: Off");
+
+    // C once more -> Compact so we can verify persistence across reload
+    fakeDoc.dispatchKey({ key: "c" });
+
+    // T cycles text size Medium -> Large (18px) -> XL (22px) -> Small (13px) -> Medium (15px)
+    fakeDoc.dispatchKey({ key: "t" });
+    expect(fakeDoc.documentElement.style.fontSize).toBe("18px");
+    fakeDoc.dispatchKey({ key: "T" });
+    expect(fakeDoc.documentElement.style.fontSize).toBe("22px");
+    fakeDoc.dispatchKey({ key: "t" });
+    expect(fakeDoc.documentElement.style.fontSize).toBe("13px");
+    fakeDoc.dispatchKey({ key: "t" });
+    expect(fakeDoc.documentElement.style.fontSize).toBe("15px");
+    // Leave at Large (18px) to verify persistence
+    fakeDoc.dispatchKey({ key: "t" });
+    expect(fakeDoc.documentElement.style.fontSize).toBe("18px");
+
+    // D cycles room style Daylight -> Simple -> Night -> Daylight
+    fakeDoc.dispatchKey({ key: "d" });
+    expect(cb.onSetRoomStyle).toHaveBeenLastCalledWith("simple");
+    fakeDoc.dispatchKey({ key: "D" });
+    expect(cb.onSetRoomStyle).toHaveBeenLastCalledWith("night");
+
+    // V toggles View settings popover; Esc closes popover instead of exiting to title
+    const vsPopover = root.findAll((n) => n.classList.contains("view-settings-popover"))[0]!;
+    expect(vsPopover.classList.contains("ui-hidden")).toBe(true);
+    fakeDoc.dispatchKey({ key: "v" });
+    expect(vsPopover.classList.contains("ui-hidden")).toBe(false);
+    fakeDoc.dispatchKey({ key: "Escape" });
+    expect(vsPopover.classList.contains("ui-hidden")).toBe(true);
+    expect(cb.onExitToTitle).not.toHaveBeenCalled();
+
+    // ? toggles in-run help popover listing C, L, T, D, V
+    const helpPopover = root.findAll((n) => n.classList.contains("hud-help-popover"))[0]!;
+    fakeDoc.dispatchKey({ key: "?" });
+    expect(helpPopover.classList.contains("ui-hidden")).toBe(false);
+    expect(helpPopover.textContent).toContain("Cycle text size");
+    expect(helpPopover.textContent).toContain("Cycle room style");
+    expect(helpPopover.textContent).toContain("View settings");
+    fakeDoc.dispatchKey({ key: "Escape" });
+    expect(helpPopover.classList.contains("ui-hidden")).toBe(true);
+
+    // Side panel status dots reflect worst status (error on stalled/degraded, warning on warning/progressing, ok when healthy)
+    const rightDot = root.findAll((n) => n.classList.contains("hud-panel-right"))[0]!
+      .findAll((n) => n.classList.contains("hud-panel-status-dot"))[0]!;
+    expect(rightDot.getAttribute("data-status")).toBe("error");
+    ui.update(
+      makeSnapshot({
+        stalled: false,
+        alerts: [{ id: "w1", name: "MinorNotice", severity: "warning", message: "Draining", firedAtSimSeconds: 10 }],
+        groups: [
+          {
+            id: "worker",
+            name: "worker",
+            nodeIds: ["w0"],
+            paused: false,
+            maxUnavailable: 1,
+            updatedCount: 0,
+            updatingCount: 1,
+            degradedCount: 0,
+          },
+        ],
+      }),
+      { playing: true, speed: 60, captionsOn: true, autoFollow: true, roomStyle: "night" },
+    );
+    expect(rightDot.getAttribute("data-status")).toBe("warning");
+    ui.update(
+      makeSnapshot({
+        stalled: false,
+        alerts: [],
+        groups: [
+          {
+            id: "worker",
+            name: "worker",
+            nodeIds: ["w0"],
+            paused: false,
+            maxUnavailable: 1,
+            updatedCount: 1,
+            updatingCount: 0,
+            degradedCount: 0,
+          },
+        ],
+        nodes: [
+          {
+            id: "w0",
+            name: "worker-0",
+            role: "worker",
+            groupId: "worker",
+            lifecycle: "ready",
+            schedulable: true,
+            version: "4.22.24",
+            power: "on",
+            healthLed: "green",
+            capacityCpu: 16,
+            allocatedCpu: 2,
+          },
+        ],
+        pods: [],
+      }),
+      { playing: true, speed: 60, captionsOn: true, autoFollow: true, roomStyle: "night" },
+    );
+    expect(rightDot.getAttribute("data-status")).toBe("ok");
+
+    // Room fallback notice shows and dismisses cleanly
+    ui.showRoomNotice("Switched to the simple room for speed — change it in View settings");
+    const roomNotice = root.findAll((n) => n.classList.contains("room-notice"))[0]!;
+    expect(roomNotice.classList.contains("ui-hidden")).toBe(false);
+    expect(roomNotice.textContent).toContain("Switched to the simple room for speed");
+
+    ui.dispose();
+
+    // Reload: a brand new createUI instance restores persisted preferences from rackline.view.v1
+    const root2 = new FakeNode("div");
+    const ui2 = createUI(root2 as unknown as HTMLElement, cb);
+    ui2.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    ui2.update(makeSnapshot(), { playing: true, speed: 60, captionsOn: true, autoFollow: true, roomStyle: "night" });
+    expect(fakeDoc.documentElement.style.fontSize).toBe("18px");
+    const captionsBtn2 = root2.findAll((n) => n.getAttribute("data-control") === "captions")[0]!;
+    expect(captionsBtn2.textContent).toContain("Captions: Compact");
+    ui2.dispose();
   });
 });

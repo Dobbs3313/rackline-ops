@@ -7,12 +7,14 @@ import {
   type Mode,
   type PlatformVocabulary,
   type PlaybackState,
+  type RoomStyle,
   type ScoreReport,
   type SimEvent,
   type UICallbacks,
   type UIController,
 } from "../core/contracts";
 import { createCatalogController } from "./catalog";
+import { SHORTCUT_GROUPS } from "./catalog/model";
 import { createIcon, type UiIconName } from "./icons";
 import "./styles.css";
 import {
@@ -25,6 +27,26 @@ import {
   buildStoragePanelMemoKey,
   type StoragePanelUiState,
 } from "./storagePanel";
+import {
+  applyTextSize,
+  CAPTION_MODE_LABELS,
+  CAPTION_MODE_ORDER,
+  clampTerminalHeightRem,
+  cycleCaptionMode,
+  cycleRoomStyle,
+  cycleTextSize,
+  getDefaultSidePanelMode,
+  loadViewPreferences,
+  ROOM_STYLE_LABELS,
+  ROOM_STYLE_ORDER,
+  TEXT_SIZE_LABELS,
+  TEXT_SIZE_ORDER,
+  TEXT_SIZE_PX,
+  updateViewPreferences,
+  type CaptionMode,
+  type SidePanelMode,
+  type TextSize,
+} from "./viewPreferences";
 import {
   buildDebriefViewModel,
   clamp01,
@@ -58,22 +80,35 @@ import {
 
 const SPEED_OPTIONS = [1, 10, 60, 300] as const;
 
+export interface SafeViewportInsetsPx {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
 export interface ExtendedUICallbacks extends UICallbacks {
   onToggleNetworkOverlay?: () => void;
+  onSetCaptionMode?: (mode: CaptionMode) => void;
+  onLayoutChange?: () => void;
 }
 
 export interface ExtendedUIController extends UIController {
   showFollowNotice(message: string): void;
   clearFollowNotice(): void;
+  showRoomNotice(message: string): void;
+  clearRoomNotice(): void;
   setNetworkOverlay(on: boolean): void;
+  setRoomStyleDisplay(style: RoomStyle): void;
+  getSafeViewportInsets(): SafeViewportInsetsPx;
 }
 
-const CAMERA_PRESETS: readonly { id: CameraPreset; label: string }[] = [
-  { id: "room", label: "Whole room" },
-  { id: "control-plane", label: "Control plane" },
-  { id: "workers", label: "Workers" },
-  { id: "network", label: "Network" },
-  { id: "storage", label: "Storage" },
+const CAMERA_PRESETS: readonly { id: CameraPreset; label: string; icon: UiIconName }[] = [
+  { id: "room", label: "Whole room", icon: "grid" },
+  { id: "control-plane", label: "Control plane", icon: "crown" },
+  { id: "workers", label: "Workers", icon: "server" },
+  { id: "network", label: "Network", icon: "network" },
+  { id: "storage", label: "Storage", icon: "disk" },
 ];
 
 interface EventLogEntry {
@@ -173,7 +208,10 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const shell = el("div", "ui-shell");
   root.replaceChildren(shell);
 
-  // State
+  // State (seeded from persisted rackline.view.v1 preferences)
+  const initialPrefs = loadViewPreferences();
+  applyTextSize(initialPrefs.textSize);
+
   let screen: ScreenMode = "title";
   let lessons: LessonDefinition[] = [];
   let hasRunToReturnTo = false;
@@ -185,15 +223,37 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   let networkOverlayOn = false;
   let networkOverlayExplicit = false;
   let lastSnapshot: ClusterSnapshot | null = null;
-  let lastPlayback: PlaybackState = { playing: false, speed: 1, captionsOn: true, autoFollow: true };
+  let captionMode: CaptionMode = initialPrefs.captionMode;
+  let textSize: TextSize = initialPrefs.textSize;
+  let roomStyle: RoomStyle = initialPrefs.roomStyle;
+  let lastPlayback: PlaybackState = {
+    playing: false,
+    speed: 1,
+    captionsOn: captionMode !== "off",
+    autoFollow: initialPrefs.autoFollow ?? true,
+    roomStyle,
+  };
 
-  type PanelMode = "compact" | "expanded" | "collapsed";
-  let leftPanelMode: PanelMode = "compact";
-  let rightPanelMode: PanelMode = "compact";
-  let opLogMode: PanelMode = "compact";
-  let opLogUserToggled = false;
+  let leftPanelMode: SidePanelMode = initialPrefs.leftPanel ?? getDefaultSidePanelMode();
+  let rightPanelMode: SidePanelMode = initialPrefs.rightPanel ?? getDefaultSidePanelMode();
+  let leftPanelUserSet = initialPrefs.leftPanel !== undefined;
+  let rightPanelUserSet = initialPrefs.rightPanel !== undefined;
+  let opLogOpen: boolean = initialPrefs.terminalOpen;
+  let opLogAutoOpened = false;
+  let opLogHeightRem: number = initialPrefs.terminalHeightRem;
+  let opLogSearchQuery = "";
+  let opLogCopyTimer: ReturnType<typeof setTimeout> | null = null;
   let opLogIsTerminal = false;
+  let opLogVisible = false;
   let selectedOpLogHost = "all";
+  let captionMoreExpanded = false;
+  let captionGlossaryOpen = false;
+  let lastCaptionSig = "";
+  let lastCaptionTermWord = "";
+  let phasesPopoverOpen = false;
+  let viewSettingsOpen = false;
+  let helpPopoverOpen = false;
+  let layoutRafId: number | null = null;
   let workloadsCollapsed = false;
   let vmsCollapsed = false;
   let vmFilter: "all" | "migrating" | "not-migratable" | "outdated" = "all";
@@ -325,22 +385,25 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const leftPanel = el("aside", "hud-panel hud-panel-left hud-panel-compact");
   const leftHeader = el("div", "hud-panel-header");
   const leftTitleGroup = el("div", "hud-panel-title-group");
+  const leftStatusDot = el("span", "hud-panel-status-dot");
+  leftStatusDot.setAttribute("data-status", "ok");
+  leftStatusDot.setAttribute("aria-hidden", "true");
   const leftTitle = el("h2", "hud-panel-title", "Control Plane");
   const leftCertsBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftNetBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftStorageBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftSelfHealBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftVocabBadge = el("span", "ui-badge");
-  leftTitleGroup.append(leftTitle, leftCertsBadge, leftNetBadge, leftStorageBadge, leftSelfHealBadge);
+  leftTitleGroup.append(leftStatusDot, leftTitle, leftCertsBadge, leftNetBadge, leftStorageBadge, leftSelfHealBadge);
 
   const leftHeaderActions = el("div", "hud-panel-actions");
-  const leftExpandBtn = el("button", "ui-btn ui-btn-compact");
+  const leftExpandBtn = el("button", "ui-btn ui-btn-compact hud-panel-expand-btn");
   leftExpandBtn.type = "button";
   leftExpandBtn.title = "Expand or compact control plane details ([)";
 
   const leftCollapseBtn = el("button", "ui-btn ui-btn-compact");
   leftCollapseBtn.type = "button";
-  leftCollapseBtn.title = "Collapse or restore control plane panel";
+  leftCollapseBtn.title = "Collapse or restore control plane panel ([)";
   leftHeaderActions.append(leftExpandBtn, leftCollapseBtn);
   leftHeader.append(leftTitleGroup, leftHeaderActions);
 
@@ -391,10 +454,30 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     );
   }
 
-  function toggleLeftPanelExpand(): void {
-    leftPanelMode = leftPanelMode === "expanded" ? "compact" : "expanded";
+  function setLeftPanelMode(next: SidePanelMode, persist = true): void {
+    leftPanelMode = next;
+    if (persist) {
+      leftPanelUserSet = true;
+      updateViewPreferences({ leftPanel: next });
+    }
     syncLeftPanelMode();
+    notifyLayoutChange();
   }
+
+  function toggleLeftPanelExpand(): void {
+    if (leftPanelMode === "collapsed") {
+      setLeftPanelMode("compact", true);
+    } else {
+      setLeftPanelMode(leftPanelMode === "expanded" ? "compact" : "expanded", true);
+    }
+  }
+
+  leftHeader.addEventListener("click", (ev) => {
+    if (leftPanelMode !== "collapsed") return;
+    const target = ev.target as HTMLElement | null;
+    if (target && typeof target.closest === "function" && target.closest("button")) return;
+    setLeftPanelMode("compact", true);
+  });
 
   leftExpandBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(leftExpandBtn, ev);
@@ -403,8 +486,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
 
   leftCollapseBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(leftCollapseBtn, ev);
-    leftPanelMode = leftPanelMode === "collapsed" ? "compact" : "collapsed";
-    syncLeftPanelMode();
+    setLeftPanelMode(leftPanelMode === "collapsed" ? "compact" : "collapsed", true);
   });
 
   leftToggleAllBtn.addEventListener("click", (ev) => {
@@ -425,18 +507,21 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const rightPanel = el("aside", "hud-panel hud-panel-right hud-panel-compact");
   const rightHeader = el("div", "hud-panel-header");
   const rightTitleGroup = el("div", "hud-panel-title-group");
+  const rightStatusDot = el("span", "hud-panel-status-dot");
+  rightStatusDot.setAttribute("data-status", "ok");
+  rightStatusDot.setAttribute("aria-hidden", "true");
   const rightTitle = el("h2", "hud-panel-title", "Update Groups");
   const rightAlertPill = el("span", "ui-badge hud-panel-header-extra");
-  rightTitleGroup.append(rightTitle, rightAlertPill);
+  rightTitleGroup.append(rightStatusDot, rightTitle, rightAlertPill);
 
   const rightHeaderActions = el("div", "hud-panel-actions");
-  const rightExpandBtn = el("button", "ui-btn ui-btn-compact");
+  const rightExpandBtn = el("button", "ui-btn ui-btn-compact hud-panel-expand-btn");
   rightExpandBtn.type = "button";
   rightExpandBtn.title = "Expand or compact update groups details (])";
 
   const rightCollapseBtn = el("button", "ui-btn ui-btn-compact");
   rightCollapseBtn.type = "button";
-  rightCollapseBtn.title = "Collapse or restore update groups panel";
+  rightCollapseBtn.title = "Collapse or restore update groups panel (])";
   rightHeaderActions.append(rightExpandBtn, rightCollapseBtn);
   rightHeader.append(rightTitleGroup, rightHeaderActions);
 
@@ -512,10 +597,30 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     );
   }
 
-  function toggleRightPanelExpand(): void {
-    rightPanelMode = rightPanelMode === "expanded" ? "compact" : "expanded";
+  function setRightPanelMode(next: SidePanelMode, persist = true): void {
+    rightPanelMode = next;
+    if (persist) {
+      rightPanelUserSet = true;
+      updateViewPreferences({ rightPanel: next });
+    }
     syncRightPanelMode();
+    notifyLayoutChange();
   }
+
+  function toggleRightPanelExpand(): void {
+    if (rightPanelMode === "collapsed") {
+      setRightPanelMode("compact", true);
+    } else {
+      setRightPanelMode(rightPanelMode === "expanded" ? "compact" : "expanded", true);
+    }
+  }
+
+  rightHeader.addEventListener("click", (ev) => {
+    if (rightPanelMode !== "collapsed") return;
+    const target = ev.target as HTMLElement | null;
+    if (target && typeof target.closest === "function" && target.closest("button")) return;
+    setRightPanelMode("compact", true);
+  });
 
   rightExpandBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(rightExpandBtn, ev);
@@ -524,24 +629,27 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
 
   rightCollapseBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(rightCollapseBtn, ev);
-    rightPanelMode = rightPanelMode === "collapsed" ? "compact" : "collapsed";
-    syncRightPanelMode();
+    setRightPanelMode(rightPanelMode === "collapsed" ? "compact" : "collapsed", true);
   });
 
-  // Center Area (Clear over 3D scene; hosts Decision Dialog, restore notice & follow notice)
+  // Center Area (Clear over 3D scene; hosts Decision Dialog, restore notice, room notice & follow notice)
   const centerArea = el("div", "hud-center");
   const restoreNotice = el("div", "restore-notice ui-hidden");
   restoreNotice.setAttribute("role", "status");
   restoreNotice.setAttribute("aria-live", "polite");
+  const roomNotice = el("div", "room-notice ui-hidden");
+  roomNotice.setAttribute("role", "status");
+  roomNotice.setAttribute("aria-live", "polite");
   const followNotice = el("div", "follow-notice ui-hidden");
   followNotice.setAttribute("role", "status");
   followNotice.setAttribute("aria-live", "polite");
   const decisionDialog = el("div", "decision-dialog ui-hidden");
   decisionDialog.setAttribute("role", "dialog");
   decisionDialog.setAttribute("aria-modal", "false");
-  centerArea.append(restoreNotice, followNotice, decisionDialog);
+  centerArea.append(restoreNotice, roomNotice, followNotice, decisionDialog);
   let followNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   let restoreNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let roomNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 
   function showRestoreNotice(backupLabel: string, removedNames: string[]): void {
     if (restoreNoticeTimer !== null) {
@@ -575,6 +683,34 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     restoreNotice.classList.add("ui-hidden");
   }
 
+  function showRoomNotice(message: string): void {
+    if (roomNoticeTimer !== null) {
+      clearTimeout(roomNoticeTimer);
+    }
+    const dismissBtn = el("button", "room-notice-dismiss", "×");
+    dismissBtn.type = "button";
+    dismissBtn.title = "Dismiss notice";
+    dismissBtn.setAttribute("aria-label", "Dismiss room notice");
+    dismissBtn.addEventListener("click", (ev) => {
+      blurOnMouseClick(dismissBtn, ev);
+      clearRoomNotice();
+    });
+    roomNotice.replaceChildren(createIcon("info"), el("span", undefined, message), dismissBtn);
+    roomNotice.classList.remove("ui-hidden");
+    roomNoticeTimer = setTimeout(() => {
+      roomNotice.classList.add("ui-hidden");
+      roomNoticeTimer = null;
+    }, 9000);
+  }
+
+  function clearRoomNotice(): void {
+    if (roomNoticeTimer !== null) {
+      clearTimeout(roomNoticeTimer);
+      roomNoticeTimer = null;
+    }
+    roomNotice.classList.add("ui-hidden");
+  }
+
   function showFollowNotice(message: string): void {
     if (followNoticeTimer !== null) {
       clearTimeout(followNoticeTimer);
@@ -595,11 +731,135 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     followNotice.classList.add("ui-hidden");
   }
 
-  // Bottom Area (Operation Log + Caption + Timeline + Controls)
+  // Floating Caption Card (bottom-left of 3D view; not part of docked bottom chrome)
+  const captionCard = el("div", "caption-card caption-card-compact ui-hidden");
+  captionCard.setAttribute("aria-live", "polite");
+  const captionMain = el("div", "caption-main");
+  const captionTitleRow = el("div", "caption-title-row");
+  const captionTitleLeft = el("div", "caption-title-left");
+  const captionTitle = el("h2", "caption-title");
+  const captionStallNote = makeBadge("warning", "Paused for action", STATUS_COLORS.cordoned, "ui-hidden");
+  captionTitleLeft.append(captionTitle, captionStallNote);
+
+  const captionTitleActions = el("div", "caption-title-actions");
+  const captionGlossaryChip = el("button", "caption-glossary-chip ui-hidden");
+  captionGlossaryChip.type = "button";
+  captionGlossaryChip.setAttribute("aria-haspopup", "dialog");
+  captionGlossaryChip.setAttribute("aria-expanded", "false");
+  const captionGlossaryLabel = el("span");
+  captionGlossaryChip.append(createIcon("book"), captionGlossaryLabel);
+
+  const captionMoreBtn = el("button", "caption-more-btn ui-hidden", "More");
+  captionMoreBtn.type = "button";
+  captionMoreBtn.setAttribute("aria-expanded", "false");
+
+  const captionGlossaryPopover = el("div", "caption-glossary-popover ui-hidden");
+  captionGlossaryPopover.setAttribute("role", "dialog");
+  captionGlossaryPopover.setAttribute("aria-label", "Glossary definition");
+  const captionTermHead = el("div", "caption-term-head");
+  const captionTermWord = el("span");
+  captionTermHead.append(createIcon("book"), captionTermWord);
+  const captionTermMeaning = el("div", "caption-term-meaning");
+  captionGlossaryPopover.append(captionTermHead, captionTermMeaning);
+
+  captionTitleActions.append(captionGlossaryChip, captionMoreBtn, captionGlossaryPopover);
+  captionTitleRow.append(captionTitleLeft, captionTitleActions);
+  const captionBody = el("p", "caption-body");
+  captionMain.append(captionTitleRow, captionBody);
+  captionCard.append(captionMain);
+
+  function syncCaptionGlossaryPopover(): void {
+    captionGlossaryPopover.classList.toggle("ui-hidden", !captionGlossaryOpen);
+    captionGlossaryChip.setAttribute("aria-expanded", String(captionGlossaryOpen));
+  }
+
+  captionGlossaryChip.addEventListener("click", (ev) => {
+    blurOnMouseClick(captionGlossaryChip, ev);
+    captionGlossaryOpen = !captionGlossaryOpen;
+    syncCaptionGlossaryPopover();
+  });
+
+  captionMoreBtn.addEventListener("click", (ev) => {
+    blurOnMouseClick(captionMoreBtn, ev);
+    captionMoreExpanded = !captionMoreExpanded;
+    captionCard.classList.toggle("caption-card-expanded", captionMoreExpanded);
+    captionMoreBtn.textContent = captionMoreExpanded ? "Less" : "More";
+    captionMoreBtn.setAttribute("aria-expanded", String(captionMoreExpanded));
+    notifyLayoutChange();
+  });
+
+  // Bottom Area (Backups + Collapsed Terminal Strip + Single-Row Controls Bar)
   const bottomArea = el("footer", "hud-bottom");
 
-  const opLogPanel = el("section", "op-log-panel op-log-compact ui-hidden");
+  const timelineBackups = el("div", "timeline-backups ui-hidden");
+  timelineBackups.setAttribute("aria-label", "Cluster Backups");
+
+  // Terminal / Operation Log (Collapsed 1-line strip in flow, or Open floating resizable panel)
+  const opLogPanel = el("section", "op-log-panel op-log-collapsed ui-hidden");
   opLogPanel.setAttribute("aria-label", "Operation Log");
+  opLogPanel.style.setProperty?.("--op-log-open-h", `${opLogHeightRem}rem`);
+
+  const opLogResizeHandle = el("div", "op-log-resize-handle");
+  opLogResizeHandle.title = "Drag to resize terminal height";
+  opLogResizeHandle.setAttribute("role", "separator");
+  opLogResizeHandle.setAttribute("aria-orientation", "horizontal");
+
+  let opLogResizing = false;
+  let opLogResizeStartY = 0;
+  let opLogResizeStartRem = opLogHeightRem;
+
+  const onOpLogResizeMove = (ev: PointerEvent | MouseEvent): void => {
+    if (!opLogResizing) return;
+    const rootPx = TEXT_SIZE_PX[textSize] ?? 15;
+    const deltaRem = (opLogResizeStartY - ev.clientY) / rootPx;
+    opLogHeightRem = clampTerminalHeightRem(opLogResizeStartRem + deltaRem);
+    opLogPanel.style.setProperty?.("--op-log-open-h", `${opLogHeightRem}rem`);
+  };
+
+  const onOpLogResizeEnd = (): void => {
+    if (!opLogResizing) return;
+    opLogResizing = false;
+    updateViewPreferences({ terminalHeightRem: opLogHeightRem });
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("pointermove", onOpLogResizeMove);
+      window.removeEventListener("pointerup", onOpLogResizeEnd);
+      window.removeEventListener("mousemove", onOpLogResizeMove);
+      window.removeEventListener("mouseup", onOpLogResizeEnd);
+    }
+  };
+
+  opLogResizeHandle.addEventListener("pointerdown", (ev) => {
+    const pe = ev as PointerEvent;
+    opLogResizing = true;
+    opLogResizeStartY = pe.clientY;
+    opLogResizeStartRem = opLogHeightRem;
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("pointermove", onOpLogResizeMove);
+      window.addEventListener("pointerup", onOpLogResizeEnd);
+    }
+  });
+
+  // Collapsed 1-line strip
+  const opLogStrip = el("div", "op-log-strip");
+  const opLogStripLead = el("div", "op-log-strip-lead");
+  const opLogStripTitle = el("span", "op-log-strip-title", "Operation Log");
+  const opLogStripHostBadge = el("span", "ui-badge ui-mono op-log-active-host ui-hidden");
+  opLogStripLead.append(createIcon("terminal"), opLogStripTitle, opLogStripHostBadge);
+
+  const opLogStripPreview = el("div", "op-log-strip-preview ui-mono");
+  const opLogStripMeta = el("div", "op-log-strip-meta");
+  const opLogStripCount = el("span", "ui-badge ui-mono", "0 lines");
+  const opLogStripWarn = makeBadge("warning", "0", STATUS_COLORS.cordoned, "ui-hidden");
+  const opLogStripErr = makeBadge("error", "0", STATUS_COLORS.failed, "ui-hidden");
+  const opLogStripExpandBtn = el("button", "ui-btn ui-btn-compact ui-btn-icon");
+  opLogStripExpandBtn.type = "button";
+  opLogStripExpandBtn.title = "Open terminal / operation log (L)";
+  opLogStripExpandBtn.setAttribute("aria-label", "Open terminal / operation log");
+  opLogStripExpandBtn.append(createIcon("chevron-up"));
+  opLogStripMeta.append(opLogStripCount, opLogStripWarn, opLogStripErr, opLogStripExpandBtn);
+  opLogStrip.append(opLogStripLead, opLogStripPreview, opLogStripMeta);
+
+  // Open header
   const opLogHeader = el("div", "op-log-header");
   const opLogTitleGroup = el("div", "hud-panel-title-group");
   const opLogTitleIcon = createIcon("terminal");
@@ -618,13 +878,43 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   );
 
   const opLogActions = el("div", "hud-panel-actions");
+  const opLogSearchWrap = el("div", "op-log-search-wrap");
+  const opLogSearchInput = el("input", "op-log-search-input");
+  opLogSearchInput.type = "search";
+  opLogSearchInput.placeholder = "Filter log…";
+  opLogSearchInput.setAttribute("aria-label", "Filter terminal or operation log");
+  opLogSearchInput.addEventListener("input", () => {
+    opLogSearchQuery = opLogSearchInput.value.trim().toLowerCase();
+    lastOpLogKey = "";
+    if (lastSnapshot) renderOperationLog(lastSnapshot);
+  });
+  opLogSearchWrap.appendChild(opLogSearchInput);
+
+  const opLogCopyBtn = el("button", "ui-btn ui-btn-compact");
+  opLogCopyBtn.type = "button";
+  opLogCopyBtn.title = "Copy visible log lines";
+  opLogCopyBtn.append(createIcon("copy"), el("span", undefined, "Copy"));
+  opLogCopyBtn.addEventListener("click", (ev) => {
+    blurOnMouseClick(opLogCopyBtn, ev);
+    const lines = lastSnapshot?.operationLog ?? [];
+    const text = lines
+      .map((l) => (l.kind === "command" ? `${l.shellPrompt ?? "$"} ${l.text}` : l.text))
+      .join("\n");
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      void navigator.clipboard.writeText(text).catch(() => {});
+    }
+    opLogCopyBtn.replaceChildren(createIcon("check"), el("span", undefined, "Copied"));
+    if (opLogCopyTimer !== null) clearTimeout(opLogCopyTimer);
+    opLogCopyTimer = setTimeout(() => {
+      opLogCopyBtn.replaceChildren(createIcon("copy"), el("span", undefined, "Copy"));
+      opLogCopyTimer = null;
+    }, 1500);
+  });
+
   const opLogExpandBtn = el("button", "ui-btn ui-btn-compact");
   opLogExpandBtn.type = "button";
-  opLogExpandBtn.title = "Expand or compact operation log (L)";
-  const opLogCollapseBtn = el("button", "ui-btn ui-btn-compact");
-  opLogCollapseBtn.type = "button";
-  opLogCollapseBtn.title = "Collapse or restore operation log";
-  opLogActions.append(opLogExpandBtn, opLogCollapseBtn);
+  opLogExpandBtn.title = "Collapse terminal / operation log (L)";
+  opLogActions.append(opLogSearchWrap, opLogCopyBtn, opLogExpandBtn);
   opLogHeader.append(opLogTitleGroup, opLogActions);
 
   const opLogHostTabs = el("div", "op-log-host-tabs ui-hidden");
@@ -632,73 +922,55 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   opLogHostTabs.setAttribute("aria-label", "Terminal host sessions");
 
   const opLogList = el("div", "op-log-list ui-mono");
-  opLogPanel.append(opLogHeader, opLogHostTabs, opLogList);
+  opLogPanel.append(opLogResizeHandle, opLogStrip, opLogHeader, opLogHostTabs, opLogList);
 
   function syncOpLogMode(): void {
-    opLogPanel.classList.toggle("op-log-compact", opLogMode === "compact");
-    opLogPanel.classList.toggle("op-log-expanded", opLogMode === "expanded");
-    opLogPanel.classList.toggle("op-log-collapsed", opLogMode === "collapsed");
-    opLogExpandBtn.setAttribute("aria-expanded", String(opLogMode === "expanded"));
+    opLogPanel.classList.toggle("op-log-expanded", opLogOpen);
+    opLogPanel.classList.toggle("op-log-collapsed", !opLogOpen);
+    opLogPanel.classList.remove("op-log-compact");
+    opLogExpandBtn.setAttribute("aria-expanded", String(opLogOpen));
     opLogExpandBtn.replaceChildren(
-      createIcon(opLogMode === "expanded" ? "chevron-down" : "terminal"),
-      el("span", undefined, opLogMode === "expanded" ? "Compact" : "Expand"),
+      createIcon("chevron-down"),
+      el("span", undefined, "Collapse"),
       el("kbd", "ui-kbd", "L"),
     );
-    opLogCollapseBtn.setAttribute("aria-expanded", String(opLogMode !== "collapsed"));
-    opLogCollapseBtn.replaceChildren(
-      createIcon(opLogMode === "collapsed" ? "chevron-right" : "chevron-down"),
-    );
+    opLogStripExpandBtn.setAttribute("aria-expanded", String(opLogOpen));
+    syncViewSettingsControls();
+  }
+
+  function setOpLogOpen(nextOpen: boolean, userInitiated: boolean): void {
+    opLogOpen = nextOpen;
+    if (userInitiated) {
+      opLogAutoOpened = false;
+      updateViewPreferences({ terminalOpen: nextOpen });
+    }
+    syncOpLogMode();
+    if (opLogOpen) {
+      const box = opLogList as unknown as { scrollTop?: number; scrollHeight?: number };
+      if (typeof box.scrollHeight === "number") {
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+    notifyLayoutChange();
   }
 
   function toggleOpLogExpand(): void {
-    opLogUserToggled = true;
-    opLogMode = opLogMode === "expanded" ? "compact" : "expanded";
-    syncOpLogMode();
-    const box = opLogList as unknown as { scrollTop?: number; scrollHeight?: number };
-    if (typeof box.scrollHeight === "number") {
-      box.scrollTop = box.scrollHeight;
-    }
+    setOpLogOpen(!opLogOpen, true);
   }
+
+  opLogStrip.addEventListener("click", (ev) => {
+    const target = ev.target as HTMLElement | null;
+    if (target) blurOnMouseClick(target, ev);
+    setOpLogOpen(true, true);
+  });
 
   opLogExpandBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(opLogExpandBtn, ev);
-    toggleOpLogExpand();
+    setOpLogOpen(false, true);
   });
 
-  opLogCollapseBtn.addEventListener("click", (ev) => {
-    blurOnMouseClick(opLogCollapseBtn, ev);
-    opLogUserToggled = true;
-    opLogMode = opLogMode === "collapsed" ? "compact" : "collapsed";
-    syncOpLogMode();
-  });
-
-  const captionCard = el("div", "caption-card");
-  const captionMain = el("div", "caption-main");
-  const captionTitleRow = el("div", "caption-title-row");
-  const captionTitle = el("h2", "caption-title");
-  const captionStallNote = makeBadge("warning", "Paused for action", STATUS_COLORS.cordoned, "ui-hidden");
-  captionTitleRow.append(captionTitle, captionStallNote);
-  const captionBody = el("p", "caption-body");
-  captionMain.append(captionTitleRow, captionBody);
-
-  const captionTermBox = el("div", "caption-term ui-hidden");
-  const captionTermHead = el("div", "caption-term-head");
-  const captionTermWord = el("span");
-  captionTermHead.append(createIcon("book"), captionTermWord);
-  const captionTermMeaning = el("div", "caption-term-meaning");
-  captionTermBox.append(captionTermHead, captionTermMeaning);
-  captionCard.append(captionMain, captionTermBox);
-
+  // Single-row Bottom Controls + Inline Timeline Bar
   const timelineControlsBar = el("div", "timeline-controls-bar");
-  const timelineWrap = el("div", "timeline-track-wrap");
-  const timelineBackups = el("div", "timeline-backups ui-hidden");
-  timelineBackups.setAttribute("aria-label", "Cluster Backups");
-  const timelineBar = el("div", "timeline-bar");
-  const timelineFill = el("div", "timeline-bar-fill");
-  timelineBar.appendChild(timelineFill);
-  const timelinePhases = el("div", "timeline-phases");
-  timelineWrap.append(timelineBackups, timelineBar, timelinePhases);
-
   const controlsRow = el("div", "controls-row");
 
   // Playback buttons
@@ -714,14 +986,16 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const stepBtn = el("button", "ui-btn");
   stepBtn.type = "button";
   stepBtn.title = "Jump to next simulation step (Right Arrow)";
-  stepBtn.append(createIcon("step"), el("span", undefined, "Step"), el("kbd", "ui-kbd", "→"));
+  stepBtn.append(createIcon("step"), el("span", "controls-btn-collapse-label", "Step"));
   stepBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(stepBtn, ev);
     cb.onNextStep();
   });
 
   const speedButtons = new Map<number, HTMLButtonElement>();
-  const speedGroup = el("div", "controls-group");
+  const speedGroup = el("div", "speed-segmented");
+  speedGroup.setAttribute("role", "group");
+  speedGroup.setAttribute("aria-label", "Simulation speed");
   for (const spd of SPEED_OPTIONS) {
     const btn = el("button", "ui-btn ui-btn-compact ui-mono", `${spd}×`);
     btn.type = "button";
@@ -734,24 +1008,73 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     speedGroup.appendChild(btn);
   }
 
-  const restartBtn = el("button", "ui-btn");
+  const restartBtn = el("button", "ui-btn ui-btn-icon");
   restartBtn.type = "button";
   restartBtn.title = "Restart current scenario (R)";
-  restartBtn.append(createIcon("restart"), el("span", undefined, "Restart"), el("kbd", "ui-kbd", "R"));
+  restartBtn.setAttribute("aria-label", "Restart current scenario");
+  restartBtn.append(createIcon("restart"), el("span", "sr-only", "Restart"));
   restartBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(restartBtn, ev);
     cb.onRestart();
   });
 
-  playbackGroup.append(playBtn, stepBtn, el("span", "controls-divider"), speedGroup, el("span", "controls-divider"), restartBtn);
+  playbackGroup.append(playBtn, stepBtn, speedGroup, restartBtn);
 
-  // Scenario + Camera + View controls
-  const viewGroup = el("div", "controls-group");
+  // Thin inline timeline with phase ticks & hover/click popover
+  const timelineWrap = el("div", "timeline-inline-wrap");
+  const timelineTrigger = el("button", "timeline-inline-trigger");
+  timelineTrigger.type = "button";
+  timelineTrigger.title = "Show all phases";
+  timelineTrigger.setAttribute("aria-haspopup", "dialog");
+  timelineTrigger.setAttribute("aria-expanded", "false");
+  const timelineMeta = el("div", "timeline-inline-meta");
+  const timelinePhaseName = el("span", "timeline-inline-phase-name", "Starting");
+  const timelinePhaseStep = el("span", "timeline-inline-step ui-mono", "0%");
+  timelineMeta.append(timelinePhaseName, timelinePhaseStep);
+  const timelineBar = el("div", "timeline-bar");
+  const timelineFill = el("div", "timeline-bar-fill");
+  const timelineTicks = el("div", "timeline-ticks");
+  timelineBar.append(timelineFill, timelineTicks);
+  timelineTrigger.append(timelineMeta, timelineBar);
 
-  const scenarioLabel = el("label", "hud-metric-label", "Scenario");
-  const scenarioSelect = el("select", "ui-select");
+  const timelinePhasesPopover = el("div", "timeline-phases-popover ui-hidden");
+  timelinePhasesPopover.setAttribute("role", "dialog");
+  timelinePhasesPopover.setAttribute("aria-label", "Operation phases");
+  const timelinePhasesTitle = el("div", "timeline-phases-popover-title", "Phases");
+  const timelinePhases = el("div", "timeline-phases");
+  timelinePhasesPopover.append(timelinePhasesTitle, timelinePhases);
+  timelineWrap.append(timelineTrigger, timelinePhasesPopover);
+
+  let phasesPopoverPinned = false;
+  function syncPhasesPopover(): void {
+    timelinePhasesPopover.classList.toggle("ui-hidden", !phasesPopoverOpen);
+    timelineTrigger.setAttribute("aria-expanded", String(phasesPopoverOpen));
+  }
+  timelineTrigger.addEventListener("click", (ev) => {
+    blurOnMouseClick(timelineTrigger, ev);
+    phasesPopoverPinned = !phasesPopoverPinned;
+    phasesPopoverOpen = phasesPopoverPinned;
+    syncPhasesPopover();
+  });
+  timelineWrap.addEventListener("mouseenter", () => {
+    if (!phasesPopoverPinned) {
+      phasesPopoverOpen = true;
+      syncPhasesPopover();
+    }
+  });
+  timelineWrap.addEventListener("mouseleave", () => {
+    if (!phasesPopoverPinned) {
+      phasesPopoverOpen = false;
+      syncPhasesPopover();
+    }
+  });
+
+  // Scenario + Camera + View cluster
+  const viewGroup = el("div", "controls-group controls-group-view");
+
+  const scenarioSelect = el("select", "ui-select controls-bar-select");
   scenarioSelect.id = "ui-scenario-select";
-  scenarioLabel.htmlFor = scenarioSelect.id;
+  scenarioSelect.setAttribute("aria-label", "Scenario");
   scenarioSelect.title = "Switch scenario (keys 1-9)";
   scenarioSelect.addEventListener("change", () => {
     const nextId = scenarioSelect.value;
@@ -763,13 +1086,16 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   });
 
   const cameraButtons = new Map<CameraPreset, HTMLButtonElement>();
-  const cameraGroup = el("div", "controls-group");
+  const cameraGroup = el("div", "camera-segmented");
+  cameraGroup.setAttribute("role", "group");
+  cameraGroup.setAttribute("aria-label", "Camera presets");
   for (const preset of CAMERA_PRESETS) {
     const btn = el("button", preset.id === "storage" ? "ui-btn ui-btn-compact ui-hidden" : "ui-btn ui-btn-compact");
     btn.type = "button";
     btn.title = `Camera preset: ${preset.label}`;
+    btn.setAttribute("aria-label", `Camera preset: ${preset.label}`);
     btn.setAttribute("data-camera-preset", preset.id);
-    btn.append(createIcon("camera"), el("span", undefined, preset.label));
+    btn.append(createIcon(preset.icon), el("span", "sr-only", preset.label));
     btn.addEventListener("click", (ev) => {
       blurOnMouseClick(btn, ev);
       activeCameraPreset = preset.id;
@@ -797,43 +1123,338 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     handleToggleNetworkOverlay();
   });
 
-  const captionsBtn = el("button", "ui-btn ui-btn-compact");
+  const captionsBtn = el("button", "ui-btn ui-btn-compact captions-btn-labelled");
   captionsBtn.type = "button";
-  captionsBtn.title = "Toggle captions (C)";
+  captionsBtn.title = "Cycle captions: Off / Compact / Full (C)";
+  captionsBtn.setAttribute("data-control", "captions");
   captionsBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(captionsBtn, ev);
-    cb.onToggleCaptions();
+    handleCycleCaptionMode();
   });
 
-  const fullscreenBtn = el("button", "ui-btn ui-btn-compact");
+  // View settings gear + popover + in-run ? help popover
+  const viewSettingsWrap = el("div", "view-settings-wrap");
+  const viewSettingsBtn = el("button", "ui-btn ui-btn-compact ui-btn-icon");
+  viewSettingsBtn.type = "button";
+  viewSettingsBtn.title = "View settings (V)";
+  viewSettingsBtn.setAttribute("aria-label", "View settings");
+  viewSettingsBtn.setAttribute("data-control", "view-settings");
+  viewSettingsBtn.setAttribute("aria-haspopup", "dialog");
+  viewSettingsBtn.setAttribute("aria-expanded", "false");
+  viewSettingsBtn.append(createIcon("settings"));
+
+  const viewSettingsPopover = el("div", "view-settings-popover ui-hidden");
+  viewSettingsPopover.setAttribute("role", "dialog");
+  viewSettingsPopover.setAttribute("aria-label", "View settings");
+
+  const vsHead = el("div", "view-settings-head");
+  vsHead.appendChild(el("h2", "view-settings-title", "View settings"));
+  const vsCloseBtn = el("button", "ui-btn ui-btn-compact ui-btn-icon", "×");
+  vsCloseBtn.type = "button";
+  vsCloseBtn.setAttribute("aria-label", "Close view settings");
+  vsCloseBtn.addEventListener("click", () => {
+    viewSettingsOpen = false;
+    syncViewSettingsPopover();
+  });
+  vsHead.appendChild(vsCloseBtn);
+  viewSettingsPopover.appendChild(vsHead);
+
+  const captionSettingBtns = new Map<CaptionMode, HTMLButtonElement>();
+  const terminalSettingBtns = new Map<boolean, HTMLButtonElement>();
+  const textSizeSettingBtns = new Map<TextSize, HTMLButtonElement>();
+  const roomSettingBtns = new Map<RoomStyle, HTMLButtonElement>();
+
+  function buildSettingGroup<T extends string | boolean>(
+    label: string,
+    hotkey: string,
+    optionsList: readonly { value: T; label: string }[],
+    map: Map<T, HTMLButtonElement>,
+    onPick: (value: T) => void,
+  ): HTMLElement {
+    const group = el("div", "view-settings-group");
+    const labelRow = el("div", "view-settings-label-row");
+    labelRow.append(el("span", "view-settings-label", label), el("kbd", "ui-kbd", hotkey));
+    const seg = el("div", "view-settings-segmented");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", label);
+    for (const opt of optionsList) {
+      const btn = el("button", "view-settings-opt", opt.label);
+      btn.type = "button";
+      btn.setAttribute("data-setting-value", String(opt.value));
+      btn.addEventListener("click", (ev) => {
+        blurOnMouseClick(btn, ev);
+        onPick(opt.value);
+      });
+      map.set(opt.value, btn);
+      seg.appendChild(btn);
+    }
+    group.append(labelRow, seg);
+    return group;
+  }
+
+  viewSettingsPopover.append(
+    buildSettingGroup(
+      "Captions",
+      "C",
+      CAPTION_MODE_ORDER.map((m) => ({ value: m, label: CAPTION_MODE_LABELS[m] })),
+      captionSettingBtns,
+      (m) => setCaptionMode(m),
+    ),
+    buildSettingGroup(
+      "Terminal / log",
+      "L",
+      [
+        { value: false, label: "Collapsed" },
+        { value: true, label: "Open" },
+      ],
+      terminalSettingBtns,
+      (open) => setOpLogOpen(open, true),
+    ),
+    buildSettingGroup(
+      "Text size",
+      "T",
+      TEXT_SIZE_ORDER.map((s) => ({ value: s, label: TEXT_SIZE_LABELS[s] })),
+      textSizeSettingBtns,
+      (s) => setTextSize(s),
+    ),
+    buildSettingGroup(
+      "Room",
+      "D",
+      ROOM_STYLE_ORDER.map((r) => ({ value: r, label: ROOM_STYLE_LABELS[r] })),
+      roomSettingBtns,
+      (r) => setRoomStyle(r, true),
+    ),
+  );
+
+  const vsFooter = el("div", "view-settings-footer");
+  const vsShortcutsBtn = el("button", "ui-btn ui-btn-compact");
+  vsShortcutsBtn.type = "button";
+  vsShortcutsBtn.append(el("span", undefined, "Keyboard shortcuts"), el("kbd", "ui-kbd", "?"));
+  vsShortcutsBtn.addEventListener("click", (ev) => {
+    blurOnMouseClick(vsShortcutsBtn, ev);
+    viewSettingsOpen = false;
+    syncViewSettingsPopover();
+    helpPopoverOpen = true;
+    syncHelpPopover();
+  });
+  vsFooter.appendChild(vsShortcutsBtn);
+  viewSettingsPopover.appendChild(vsFooter);
+
+  // In-run ? Help Popover
+  const hudHelpPopover = el("div", "hud-help-popover ui-hidden");
+  hudHelpPopover.setAttribute("role", "dialog");
+  hudHelpPopover.setAttribute("aria-label", "Keyboard shortcuts");
+  const hudHelpHead = el("div", "view-settings-head");
+  hudHelpHead.appendChild(el("h2", "view-settings-title", "Keyboard shortcuts"));
+  const hudHelpCloseBtn = el("button", "ui-btn ui-btn-compact ui-btn-icon", "×");
+  hudHelpCloseBtn.type = "button";
+  hudHelpCloseBtn.setAttribute("aria-label", "Close keyboard shortcuts");
+  hudHelpCloseBtn.addEventListener("click", () => {
+    helpPopoverOpen = false;
+    syncHelpPopover();
+  });
+  hudHelpHead.appendChild(hudHelpCloseBtn);
+  hudHelpPopover.appendChild(hudHelpHead);
+  for (const group of SHORTCUT_GROUPS) {
+    const groupBox = el("div", "hud-help-group");
+    groupBox.appendChild(el("h3", "hud-help-group-title", group.heading));
+    const list = el("ul", "hud-help-list");
+    for (const item of group.items) {
+      const li = el("li", "hud-help-item");
+      li.append(el("kbd", "ui-kbd", item.key), el("span", undefined, item.description));
+      list.appendChild(li);
+    }
+    groupBox.appendChild(list);
+    hudHelpPopover.appendChild(groupBox);
+  }
+
+  viewSettingsBtn.addEventListener("click", (ev) => {
+    blurOnMouseClick(viewSettingsBtn, ev);
+    helpPopoverOpen = false;
+    syncHelpPopover();
+    viewSettingsOpen = !viewSettingsOpen;
+    syncViewSettingsPopover();
+  });
+
+  viewSettingsWrap.append(viewSettingsBtn, viewSettingsPopover, hudHelpPopover);
+
+  const fullscreenBtn = el("button", "ui-btn ui-btn-compact ui-btn-icon");
   fullscreenBtn.type = "button";
   fullscreenBtn.title = "Toggle fullscreen (F)";
+  fullscreenBtn.setAttribute("aria-label", "Toggle fullscreen");
   fullscreenBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(fullscreenBtn, ev);
     void toggleFullscreen();
   });
 
   viewGroup.append(
-    scenarioLabel,
     scenarioSelect,
     el("span", "controls-divider"),
     cameraGroup,
     autoFollowBtn,
-    el("span", "controls-divider"),
     networkOverlayBtn,
     captionsBtn,
+    viewSettingsWrap,
     fullscreenBtn,
   );
 
-  controlsRow.append(playbackGroup, viewGroup);
-  timelineControlsBar.append(timelineWrap, controlsRow);
-  bottomArea.append(opLogPanel, captionCard, timelineControlsBar);
+  controlsRow.append(playbackGroup, timelineWrap, viewGroup);
+  timelineControlsBar.append(controlsRow);
+  bottomArea.append(timelineBackups, opLogPanel, timelineControlsBar);
 
-  hudLayer.append(topBar, leftPanel, centerArea, rightPanel, bottomArea);
+  hudLayer.append(topBar, leftPanel, centerArea, rightPanel, captionCard, bottomArea);
 
   // ---------------------------------------------------------------------------
-  // Helper functions
+  // Helper functions (view settings, popovers, safe viewport insets)
   // ---------------------------------------------------------------------------
+
+  function syncViewSettingsControls(): void {
+    for (const [m, btn] of captionSettingBtns.entries()) {
+      btn.setAttribute("aria-pressed", String(m === captionMode));
+    }
+    for (const [open, btn] of terminalSettingBtns.entries()) {
+      btn.setAttribute("aria-pressed", String(open === opLogOpen));
+    }
+    for (const [s, btn] of textSizeSettingBtns.entries()) {
+      btn.setAttribute("aria-pressed", String(s === textSize));
+    }
+    for (const [r, btn] of roomSettingBtns.entries()) {
+      btn.setAttribute("aria-pressed", String(r === roomStyle));
+    }
+  }
+
+  function syncViewSettingsPopover(): void {
+    viewSettingsPopover.classList.toggle("ui-hidden", !viewSettingsOpen);
+    viewSettingsBtn.setAttribute("aria-expanded", String(viewSettingsOpen));
+    viewSettingsBtn.classList.toggle("ui-btn-active", viewSettingsOpen);
+    if (viewSettingsOpen) {
+      syncViewSettingsControls();
+    }
+  }
+
+  function syncHelpPopover(): void {
+    hudHelpPopover.classList.toggle("ui-hidden", !helpPopoverOpen);
+  }
+
+  function setCaptionMode(next: CaptionMode): void {
+    captionMode = next;
+    captionMoreExpanded = false;
+    captionGlossaryOpen = false;
+    syncCaptionGlossaryPopover();
+    updateViewPreferences({ captionMode: next });
+    lastPlayback = { ...lastPlayback, captionsOn: next !== "off" };
+    if (cb.onSetCaptionMode) {
+      cb.onSetCaptionMode(next);
+    } else {
+      cb.onToggleCaptions();
+    }
+    syncViewSettingsControls();
+    if (lastSnapshot) {
+      renderCaptionAndTimeline(lastSnapshot, lastPlayback);
+    }
+    renderPlaybackControls(lastPlayback);
+    notifyLayoutChange();
+  }
+
+  function handleCycleCaptionMode(): void {
+    setCaptionMode(cycleCaptionMode(captionMode));
+  }
+
+  function setTextSize(next: TextSize): void {
+    textSize = next;
+    applyTextSize(next);
+    updateViewPreferences({ textSize: next });
+    syncViewSettingsControls();
+    notifyLayoutChange();
+  }
+
+  function setRoomStyle(next: RoomStyle, persist: boolean): void {
+    roomStyle = next;
+    if (persist) {
+      updateViewPreferences({ roomStyle: next });
+    }
+    lastPlayback = { ...lastPlayback, roomStyle: next };
+    syncViewSettingsControls();
+    cb.onSetRoomStyle?.(next);
+  }
+
+  function setRoomStyleDisplay(next: RoomStyle): void {
+    roomStyle = next;
+    lastPlayback = { ...lastPlayback, roomStyle: next };
+    syncViewSettingsControls();
+  }
+
+  function updateHudCssVars(): void {
+    if (typeof topBar.getBoundingClientRect !== "function") return;
+    const topRect = topBar.getBoundingClientRect();
+    const bottomRect = bottomArea.getBoundingClientRect();
+    const barRect = timelineControlsBar.getBoundingClientRect();
+    if (topRect.height > 0) {
+      hudLayer.style.setProperty?.("--hud-top-bar-h", `${Math.ceil(topRect.height)}px`);
+    }
+    if (bottomRect.height > 0) {
+      hudLayer.style.setProperty?.("--hud-bottom-dock-h", `${Math.ceil(bottomRect.height)}px`);
+    }
+    if (barRect.height > 0) {
+      hudLayer.style.setProperty?.("--hud-bottom-bar-h", `${Math.ceil(barRect.height)}px`);
+    }
+    if (leftPanelMode !== "collapsed" && typeof leftPanel.getBoundingClientRect === "function") {
+      const lr = leftPanel.getBoundingClientRect();
+      if (lr.width > 0) {
+        hudLayer.style.setProperty?.("--hud-caption-left", `${Math.ceil(lr.right + 8)}px`);
+      }
+    } else {
+      hudLayer.style.setProperty?.("--hud-caption-left", "0.45rem");
+    }
+  }
+
+  function getSafeViewportInsets(): SafeViewportInsetsPx {
+    if (screen !== "run" || typeof window === "undefined" || typeof topBar.getBoundingClientRect !== "function") {
+      return { top: 44, right: 0, bottom: 80, left: 0 };
+    }
+    const vw = window.innerWidth || 1440;
+    const vh = window.innerHeight || 900;
+    const topRect = topBar.getBoundingClientRect();
+    const bottomRect = bottomArea.getBoundingClientRect();
+    const top = Math.max(0, Math.ceil(topRect.bottom + 6));
+
+    let bottom = bottomRect.height > 0 ? Math.max(0, Math.ceil(vh - bottomRect.top + 6)) : 0;
+    if (!captionCard.classList.contains("ui-hidden") && typeof captionCard.getBoundingClientRect === "function") {
+      const cr = captionCard.getBoundingClientRect();
+      if (cr.height > 0) {
+        bottom = Math.max(bottom, Math.ceil(vh - cr.top + 6));
+      }
+    }
+
+    let left = 0;
+    if (leftPanelMode !== "collapsed" && typeof leftPanel.getBoundingClientRect === "function") {
+      const lr = leftPanel.getBoundingClientRect();
+      if (lr.width > 0) left = Math.max(0, Math.ceil(lr.right + 8));
+    }
+
+    let right = 0;
+    if (rightPanelMode !== "collapsed" && typeof rightPanel.getBoundingClientRect === "function") {
+      const rr = rightPanel.getBoundingClientRect();
+      if (rr.width > 0) right = Math.max(0, Math.ceil(vw - rr.left + 8));
+    }
+
+    return { top, right, bottom, left };
+  }
+
+  function notifyLayoutChange(): void {
+    updateHudCssVars();
+    cb.onLayoutChange?.();
+    if (typeof requestAnimationFrame === "function") {
+      if (layoutRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(layoutRafId);
+      }
+      layoutRafId = requestAnimationFrame(() => {
+        layoutRafId = null;
+        updateHudCssVars();
+        cb.onLayoutChange?.();
+      });
+    }
+  }
 
   function setScreen(next: ScreenMode): void {
     screen = next;
@@ -861,8 +1482,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   function syncNetworkOverlayButton(): void {
     networkOverlayBtn.replaceChildren(
       createIcon("network"),
-      el("span", undefined, `Network: ${networkOverlayOn ? "On" : "Off"}`),
-      el("kbd", "ui-kbd", "N"),
+      el("span", "controls-btn-collapse-label", `Network: ${networkOverlayOn ? "On" : "Off"}`),
+      el("span", "sr-only", "N"),
     );
     networkOverlayBtn.classList.toggle("ui-btn-success-active", networkOverlayOn);
     networkOverlayBtn.setAttribute("aria-pressed", String(networkOverlayOn));
@@ -888,8 +1509,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     const isFs = typeof document !== "undefined" && Boolean(document.fullscreenElement);
     fullscreenBtn.replaceChildren(
       createIcon(isFs ? "exit-fullscreen" : "fullscreen"),
-      el("span", undefined, isFs ? "Exit FS" : "Fullscreen"),
-      el("kbd", "ui-kbd", "F"),
+      el("span", "sr-only", isFs ? "Exit fullscreen" : "Fullscreen"),
     );
     fullscreenBtn.classList.toggle("ui-btn-active", isFs);
     fullscreenBtn.setAttribute("aria-pressed", String(isFs));
@@ -4144,46 +4764,172 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     decisionDialog.replaceChildren(header, body);
   }
 
-  function renderCaptionAndTimeline(snapshot: ClusterSnapshot, playback: PlaybackState): void {
-    captionCard.classList.toggle("ui-hidden", !playback.captionsOn);
+  function computeLeftPanelStatus(snapshot: ClusterSnapshot): "ok" | "warning" | "error" {
+    if (
+      snapshot.components.some((c) => c.degraded || !c.available) ||
+      snapshot.datastore?.quorum === "lost" ||
+      snapshot.storage?.health === "HEALTH_ERR" ||
+      snapshot.selfHealing?.state === "meltdown" ||
+      snapshot.hostStates?.some((h) => h.power === "faulted" || h.power === "off" || h.healthLed === "red") ||
+      snapshot.certificates?.some((c) => c.expiresAtSimSeconds - snapshot.simSeconds <= 0) ||
+      snapshot.network?.devices.some((d) => d.status === "down") ||
+      snapshot.network?.bonds?.some((b) => b.status === "down") ||
+      snapshot.network?.vips?.some((v) => !v.holderNodeId)
+    ) {
+      return "error";
+    }
+    if (
+      snapshot.components.some((c) => c.progressing) ||
+      snapshot.datastore?.quorum === "no-tolerance" ||
+      snapshot.storage?.health === "HEALTH_WARN" ||
+      snapshot.selfHealing?.state === "blocked" ||
+      snapshot.selfHealing?.state === "scanning" ||
+      snapshot.selfHealing?.state === "repairing" ||
+      snapshot.hostStates?.some((h) => h.healthLed === "amber" || Boolean(h.activity)) ||
+      snapshot.certificates?.some((c) => c.transitional || c.expiresAtSimSeconds - snapshot.simSeconds < 30 * 86400) ||
+      snapshot.network?.devices.some((d) => d.status === "upgrading" || d.status === "rebooting") ||
+      snapshot.network?.bonds?.some((b) => b.status === "degraded") ||
+      snapshot.workloads.some((w) => w.vm && (!w.vm.liveMigratable || w.vm.status === "Migrating"))
+    ) {
+      return "warning";
+    }
+    return "ok";
+  }
 
-    if (playback.captionsOn) {
+  function computeRightPanelStatus(snapshot: ClusterSnapshot): "ok" | "warning" | "error" {
+    if (
+      snapshot.stalled ||
+      snapshot.alerts.some((a) => a.severity === "critical") ||
+      snapshot.groups.some((g) => g.degradedCount > 0 || g.phase === "failed") ||
+      snapshot.nodes.some((n) => n.lifecycle === "failed" || Boolean(n.unreachable) || n.healthLed === "red") ||
+      snapshot.pods.some((p) => p.phase === "pending" || p.phase === "crashed" || Boolean(p.unreachable)) ||
+      snapshot.workloads.some((w) => Boolean(w.storageBlocked)) ||
+      snapshot.trustLinks?.some((l) => l.status === "broken") ||
+      snapshot.migrations?.some((m) => m.phase === "Failed")
+    ) {
+      return "error";
+    }
+    if (
+      snapshot.alerts.some((a) => a.severity === "warning") ||
+      snapshot.groups.some((g) => g.paused || g.updatingCount > 0) ||
+      snapshot.nodes.some((n) => n.lifecycle !== "ready" || !n.schedulable || n.healthLed === "amber") ||
+      snapshot.pods.some((p) => p.phase === "terminating" || p.phase === "evacuating" || p.phase === "starting" || Boolean(p.suspect)) ||
+      snapshot.trustLinks?.some((l) => l.status === "transition") ||
+      snapshot.migrations?.some((m) => m.phase !== "Succeeded" && m.phase !== "Failed")
+    ) {
+      return "warning";
+    }
+    return "ok";
+  }
+
+  function updateSidePanelStatusDots(snapshot: ClusterSnapshot): void {
+    const leftStatus = computeLeftPanelStatus(snapshot);
+    leftStatusDot.setAttribute("data-status", leftStatus);
+    leftStatusDot.title =
+      leftStatus === "error" ? "Critical issue" : leftStatus === "warning" ? "In progress or warning" : "Healthy";
+    const rightStatus = computeRightPanelStatus(snapshot);
+    rightStatusDot.setAttribute("data-status", rightStatus);
+    rightStatusDot.title =
+      rightStatus === "error" ? "Critical issue" : rightStatus === "warning" ? "In progress or warning" : "Healthy";
+  }
+
+  function renderCaptionAndTimeline(snapshot: ClusterSnapshot, _playback: PlaybackState): void {
+    const isVisible = captionMode !== "off";
+    const wasHidden = captionCard.classList.contains("ui-hidden");
+    captionCard.classList.toggle("ui-hidden", !isVisible);
+    captionCard.classList.toggle("caption-card-compact", captionMode === "compact");
+    captionCard.classList.toggle("caption-card-full", captionMode === "full");
+    captionCard.setAttribute("data-caption-mode", captionMode);
+
+    if (isVisible) {
+      const sig = `${snapshot.caption.title}|${snapshot.caption.body}`;
+      const termWord = snapshot.caption.term?.word ?? "";
+      if (sig !== lastCaptionSig) {
+        lastCaptionSig = sig;
+        captionMoreExpanded = false;
+        captionCard.classList.remove("caption-card-expanded");
+        captionMoreBtn.textContent = "More";
+        captionMoreBtn.setAttribute("aria-expanded", "false");
+        if (termWord !== lastCaptionTermWord) {
+          captionGlossaryOpen = false;
+          syncCaptionGlossaryPopover();
+        }
+        // Subtle cross-fade on new captions
+        captionCard.classList.remove("caption-card-fade");
+        captionCard.classList.add("caption-card-fade");
+      }
+      lastCaptionTermWord = termWord;
+
       captionTitle.textContent = snapshot.caption.title;
       captionBody.textContent = snapshot.caption.body;
       captionStallNote.classList.toggle("ui-hidden", !snapshot.stalled || Boolean(snapshot.pendingDecision));
 
+      // Show "More" toggle in Compact mode when body is long enough to clamp to 2 lines
+      const needsMore = captionMode === "compact" && snapshot.caption.body.length > 95;
+      captionMoreBtn.classList.toggle("ui-hidden", !needsMore);
+      if (!needsMore && captionMoreExpanded) {
+        captionMoreExpanded = false;
+        captionCard.classList.remove("caption-card-expanded");
+      }
+
       if (snapshot.caption.term) {
+        captionGlossaryLabel.textContent = `Glossary · ${snapshot.caption.term.word}`;
         captionTermWord.textContent = `Glossary · ${snapshot.caption.term.word}`;
         captionTermMeaning.textContent = snapshot.caption.term.meaning;
-        captionTermBox.classList.remove("ui-hidden");
+        captionGlossaryChip.classList.remove("ui-hidden");
       } else {
-        captionTermBox.classList.add("ui-hidden");
+        captionGlossaryChip.classList.add("ui-hidden");
+        captionGlossaryOpen = false;
+        syncCaptionGlossaryPopover();
       }
+    } else {
+      captionGlossaryOpen = false;
+      syncCaptionGlossaryPopover();
+    }
+
+    if (wasHidden !== !isVisible) {
+      notifyLayoutChange();
     }
 
     const pct = Math.round(clamp01(snapshot.overallProgress) * 100);
     timelineFill.style.width = `${pct}%`;
 
     const activeIndex = snapshot.phases.findIndex((p) => p.id === snapshot.currentPhaseId);
+    const activePhase = activeIndex >= 0 ? snapshot.phases[activeIndex] : snapshot.phases[0];
+    const phaseCount = Math.max(1, snapshot.phases.length);
+    const stepNum = snapshot.finished ? phaseCount : Math.max(1, activeIndex + 1);
+    timelinePhaseName.textContent = activePhase?.label ?? snapshot.currentPhaseId;
+    timelinePhaseStep.textContent = `${stepNum}/${phaseCount} · ${pct}%`;
+
     const phasesKey = JSON.stringify([snapshot.phases, snapshot.currentPhaseId, snapshot.finished]);
     if (phasesKey !== lastPhasesKey) {
       lastPhasesKey = phasesKey;
-      const count = Math.max(1, snapshot.phases.length);
-      timelinePhases.style.gridTemplateColumns = `repeat(${count}, minmax(0, 1fr))`;
 
-      const fragments = document.createDocumentFragment();
+      const tickFragments = document.createDocumentFragment();
+      const popFragments = document.createDocumentFragment();
       snapshot.phases.forEach((phase, idx) => {
         const isDone = snapshot.finished || (activeIndex >= 0 && idx < activeIndex);
         const isActive = !snapshot.finished && idx === activeIndex;
+
+        const tick = el(
+          "span",
+          `timeline-tick${isDone ? " timeline-tick-done" : ""}${isActive ? " timeline-tick-active" : ""}`,
+        );
+        const posPct = phaseCount > 1 ? (idx / (phaseCount - 1)) * 100 : 0;
+        tick.style.left = `${posPct}%`;
+        tick.title = phase.label;
+        tickFragments.appendChild(tick);
+
         const item = el(
           "div",
           `timeline-phase${isDone ? " timeline-phase-done" : ""}${isActive ? " timeline-phase-active" : ""}`,
         );
         item.title = phase.label;
         item.append(el("span", "timeline-phase-dot"), el("span", "timeline-phase-label", phase.label));
-        fragments.appendChild(item);
+        popFragments.appendChild(item);
       });
-      timelinePhases.replaceChildren(fragments);
+      timelineTicks.replaceChildren(tickFragments);
+      timelinePhases.replaceChildren(popFragments);
     }
   }
 
@@ -4191,7 +4937,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     playBtn.replaceChildren(
       createIcon(playback.playing ? "pause" : "play"),
       el("span", undefined, playback.playing ? "Pause" : "Play"),
-      el("kbd", "ui-kbd", "Space"),
+      el("span", "sr-only", "Space"),
     );
     playBtn.classList.toggle("ui-btn-primary", !playback.playing);
     playBtn.classList.toggle("ui-btn-active", playback.playing);
@@ -4204,8 +4950,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
 
     autoFollowBtn.replaceChildren(
       createIcon("follow"),
-      el("span", undefined, `Follow: ${playback.autoFollow ? "On" : "Off"}`),
-      el("kbd", "ui-kbd", "A"),
+      el("span", "controls-btn-collapse-label", `Follow: ${playback.autoFollow ? "On" : "Off"}`),
+      el("span", "sr-only", "A"),
     );
     autoFollowBtn.classList.toggle("ui-btn-success-active", playback.autoFollow);
     autoFollowBtn.setAttribute("aria-pressed", String(playback.autoFollow));
@@ -4213,13 +4959,20 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       clearFollowNotice();
     }
 
+    const captionsLabel = `Captions: ${CAPTION_MODE_LABELS[captionMode]}`;
+    const captionsActive = captionMode !== "off";
     captionsBtn.replaceChildren(
       createIcon("captions"),
-      el("span", undefined, playback.captionsOn ? "Captions" : "Captions Off"),
-      el("kbd", "ui-kbd", "C"),
+      el("span", undefined, captionsLabel),
     );
-    captionsBtn.classList.toggle("ui-btn-active", playback.captionsOn);
-    captionsBtn.setAttribute("aria-pressed", String(playback.captionsOn));
+    captionsBtn.setAttribute("data-caption-mode", captionMode);
+    captionsBtn.classList.toggle("ui-btn-active", captionsActive);
+    captionsBtn.setAttribute("aria-pressed", String(captionsActive));
+
+    if (playback.roomStyle && playback.roomStyle !== roomStyle) {
+      roomStyle = playback.roomStyle;
+      syncViewSettingsControls();
+    }
   }
 
   function renderEventLog(): void {
@@ -4241,26 +4994,47 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   function renderOperationLog(snapshot: ClusterSnapshot): void {
     const rawLog = snapshot.operationLog;
     if (!rawLog) {
+      const wasVisible = opLogVisible;
+      opLogVisible = false;
       opLogPanel.classList.add("ui-hidden");
       opLogPanel.classList.remove("op-log-terminal");
       opLogHostTabs.classList.add("ui-hidden");
       opLogActiveHostBadge.classList.add("ui-hidden");
+      opLogStripHostBadge.classList.add("ui-hidden");
       opLogIsTerminal = false;
       selectedOpLogHost = "all";
       lastOpLogCount = -1;
       lastOpLogKey = "";
+      if (opLogAutoOpened) {
+        opLogOpen = false;
+        opLogAutoOpened = false;
+        syncOpLogMode();
+      }
+      if (wasVisible) notifyLayoutChange();
       return;
     }
 
+    const becameVisible = !opLogVisible;
+    opLogVisible = true;
     opLogPanel.classList.remove("ui-hidden");
     const isTerminal = hasCommandLogLines(rawLog) || rawLog.some((l) => l.kind === "output");
     opLogPanel.classList.toggle("op-log-terminal", isTerminal);
-    if (isTerminal !== opLogIsTerminal) {
-      opLogIsTerminal = isTerminal;
-      if (!opLogUserToggled) {
-        opLogMode = isTerminal || currentMode === "challenge" ? "expanded" : "compact";
+    opLogIsTerminal = isTerminal;
+
+    // Auto-open ONLY for a pending command decision in challenge mode; collapse again after answered if auto-opened.
+    // Walkthrough NEVER auto-opens the terminal / operation log.
+    const hasPendingCommandDecision =
+      currentMode === "challenge" && snapshot.pendingDecision?.style === "command";
+    if (hasPendingCommandDecision) {
+      if (!opLogOpen) {
+        opLogOpen = true;
+        opLogAutoOpened = true;
         syncOpLogMode();
       }
+    } else if (opLogAutoOpened) {
+      opLogOpen = false;
+      opLogAutoOpened = false;
+      syncOpLogMode();
     }
 
     const opName = snapshot.vocabulary.operation;
@@ -4272,6 +5046,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
         ? `${opName} Log`
         : "Operation Log";
     opLogTitleText.textContent = titleLabel;
+    opLogStripTitle.textContent = titleLabel;
 
     const knownNodeIds = snapshot.nodes.map((n) => n.name);
     const rows = summarizeOperationLog(rawLog, knownNodeIds);
@@ -4291,28 +5066,41 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       opLogActiveHostBadge.style.color = activeSession.accentColor;
       opLogActiveHostBadge.replaceChildren(createIcon("server"), el("span", undefined, activeSession.label));
       opLogActiveHostBadge.title = `Active terminal host: ${activeSession.label}`;
+
+      opLogStripHostBadge.classList.remove("ui-hidden");
+      opLogStripHostBadge.style.borderColor = activeSession.accentColor;
+      opLogStripHostBadge.style.color = activeSession.accentColor;
+      opLogStripHostBadge.textContent = activeSession.label;
     } else {
       opLogActiveHostBadge.classList.add("ui-hidden");
+      opLogStripHostBadge.classList.add("ui-hidden");
     }
 
     opLogHostTabs.classList.toggle("ui-hidden", !isMultiHost);
 
     const warningCount = rows.filter((r) => r.level === "warning").length;
     const errorCount = rows.filter((r) => r.level === "error").length;
-    opLogCountBadge.textContent = `${rows.length} line${rows.length === 1 ? "" : "s"}`;
+    const lineCountLabel = `${rows.length} line${rows.length === 1 ? "" : "s"}`;
+    opLogCountBadge.textContent = lineCountLabel;
+    opLogStripCount.textContent = lineCountLabel;
+
     opLogWarningBadge.classList.toggle("ui-hidden", warningCount === 0);
+    opLogStripWarn.classList.toggle("ui-hidden", warningCount === 0);
     if (warningCount > 0) {
       opLogWarningBadge.replaceChildren(
         createIcon("warning"),
         el("span", undefined, `${warningCount} warning${warningCount === 1 ? "" : "s"}`),
       );
+      opLogStripWarn.replaceChildren(createIcon("warning"), el("span", undefined, String(warningCount)));
     }
     opLogErrorBadge.classList.toggle("ui-hidden", errorCount === 0);
+    opLogStripErr.classList.toggle("ui-hidden", errorCount === 0);
     if (errorCount > 0) {
       opLogErrorBadge.replaceChildren(
         createIcon("error"),
         el("span", undefined, `${errorCount} error${errorCount === 1 ? "" : "s"}`),
       );
+      opLogStripErr.replaceChildren(createIcon("error"), el("span", undefined, String(errorCount)));
     }
 
     const head = rows[0];
@@ -4324,6 +5112,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       titleLabel,
       isTerminal,
       selectedOpLogHost,
+      opLogSearchQuery,
       sessionsSig,
       rows.length,
       warningCount,
@@ -4337,10 +5126,30 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       tail?.text ?? "",
     ].join("|");
     if (nextKey === lastOpLogKey && lastOpLogCount === rows.length) {
+      if (becameVisible) notifyLayoutChange();
       return;
     }
     lastOpLogKey = nextKey;
     lastOpLogCount = rows.length;
+
+    // Update collapsed 1-line strip newest line preview (preserving command prompt)
+    opLogStripPreview.classList.toggle("op-log-strip-preview-warning", tail?.level === "warning");
+    opLogStripPreview.classList.toggle("op-log-strip-preview-error", tail?.level === "error");
+    if (!tail) {
+      opLogStripPreview.replaceChildren(el("span", "op-log-empty", "Waiting for task output…"));
+    } else if (tail.kind === "command") {
+      opLogStripPreview.replaceChildren(
+        el("span", "op-log-prompt", tail.shellPrompt ?? "$"),
+        el("span", "op-log-command-text", tail.text),
+      );
+    } else {
+      const firstLine = tail.text.split("\n")[0] ?? tail.text;
+      opLogStripPreview.replaceChildren(el("span", "op-log-text", firstLine));
+    }
+
+    if (becameVisible) {
+      notifyLayoutChange();
+    }
 
     if (isMultiHost) {
       const tabFrags = document.createDocumentFragment();
@@ -4410,10 +5219,17 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       opLogHostTabs.replaceChildren();
     }
 
-    const visibleRows =
+    const hostFilteredRows =
       isMultiHost && selectedOpLogHost !== "all"
         ? rows.filter((r) => r.hostId === selectedOpLogHost)
         : rows;
+    const visibleRows = opLogSearchQuery
+      ? hostFilteredRows.filter(
+          (r) =>
+            r.text.toLowerCase().includes(opLogSearchQuery) ||
+            (r.shellPrompt && r.shellPrompt.toLowerCase().includes(opLogSearchQuery)),
+        )
+      : hostFilteredRows;
 
     const fragments = document.createDocumentFragment();
     if (visibleRows.length === 0) {
@@ -4716,7 +5532,19 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
         void toggleFullscreen();
         break;
       case "exit-to-title":
-        cb.onExitToTitle();
+        if (viewSettingsOpen || helpPopoverOpen || captionGlossaryOpen || phasesPopoverOpen) {
+          viewSettingsOpen = false;
+          helpPopoverOpen = false;
+          captionGlossaryOpen = false;
+          phasesPopoverOpen = false;
+          phasesPopoverPinned = false;
+          syncViewSettingsPopover();
+          syncHelpPopover();
+          syncCaptionGlossaryPopover();
+          syncPhasesPopover();
+        } else {
+          cb.onExitToTitle();
+        }
         break;
       case "play-pause":
         cb.onPlayPause();
@@ -4737,7 +5565,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
         handleToggleNetworkOverlay();
         break;
       case "toggle-captions":
-        cb.onToggleCaptions();
+        handleCycleCaptionMode();
         break;
       case "toggle-left-panel":
         toggleLeftPanelExpand();
@@ -4747,6 +5575,24 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
         break;
       case "toggle-operation-log":
         toggleOpLogExpand();
+        break;
+      case "cycle-text-size":
+        setTextSize(cycleTextSize(textSize));
+        break;
+      case "cycle-room-style":
+        setRoomStyle(cycleRoomStyle(roomStyle), true);
+        break;
+      case "toggle-view-settings":
+        helpPopoverOpen = false;
+        syncHelpPopover();
+        viewSettingsOpen = !viewSettingsOpen;
+        syncViewSettingsPopover();
+        break;
+      case "toggle-help":
+        viewSettingsOpen = false;
+        syncViewSettingsPopover();
+        helpPopoverOpen = !helpPopoverOpen;
+        syncHelpPopover();
         break;
       case "select-scenario":
         currentScenarioId = action.scenarioId;
@@ -4785,9 +5631,41 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     syncFullscreenButton();
   };
 
+  const onDocumentClick = (ev: MouseEvent): void => {
+    if (screen !== "run") return;
+    const target = ev.target as Node | null;
+    if (viewSettingsOpen && target && !viewSettingsWrap.contains(target)) {
+      viewSettingsOpen = false;
+      syncViewSettingsPopover();
+    }
+    if (helpPopoverOpen && target && !viewSettingsWrap.contains(target)) {
+      helpPopoverOpen = false;
+      syncHelpPopover();
+    }
+    if (captionGlossaryOpen && target && !captionTitleActions.contains(target)) {
+      captionGlossaryOpen = false;
+      syncCaptionGlossaryPopover();
+    }
+    if (phasesPopoverPinned && target && !timelineWrap.contains(target)) {
+      phasesPopoverPinned = false;
+      phasesPopoverOpen = false;
+      syncPhasesPopover();
+    }
+  };
+
+  const onWindowResize = (): void => {
+    if (screen === "run") {
+      notifyLayoutChange();
+    }
+  };
+
   if (typeof document !== "undefined") {
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("click", onDocumentClick);
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("resize", onWindowResize);
   }
 
   syncLeftPanelMode();
@@ -4796,6 +5674,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   syncCameraPresetButtons();
   syncNetworkOverlayButton();
   syncFullscreenButton();
+  syncViewSettingsControls();
   renderPlaybackControls(lastPlayback);
 
   // ---------------------------------------------------------------------------
@@ -4806,6 +5685,16 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     showTitle(nextLessons: LessonDefinition[]): void {
       clearFollowNotice();
       clearRestoreNotice();
+      clearRoomNotice();
+      viewSettingsOpen = false;
+      helpPopoverOpen = false;
+      captionGlossaryOpen = false;
+      phasesPopoverOpen = false;
+      phasesPopoverPinned = false;
+      syncViewSettingsPopover();
+      syncHelpPopover();
+      syncCaptionGlossaryPopover();
+      syncPhasesPopover();
       lessons = nextLessons;
       const returnTarget =
         hasRunToReturnTo && currentLesson
@@ -4829,17 +5718,36 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       if (isFreshRun) {
         activeCameraPreset = "room";
         syncCameraPresetButtons();
-        leftPanelMode = mode === "walkthrough" ? "compact" : "expanded";
-        rightPanelMode = mode === "walkthrough" ? "compact" : "expanded";
-        opLogMode = mode === "walkthrough" ? "compact" : "expanded";
-        opLogUserToggled = false;
+        if (!leftPanelUserSet) {
+          leftPanelMode = getDefaultSidePanelMode();
+        }
+        if (!rightPanelUserSet) {
+          rightPanelMode = getDefaultSidePanelMode();
+        }
         networkOverlayExplicit = false;
         networkOverlayOn = false;
         syncLeftPanelMode();
         syncRightPanelMode();
-        syncOpLogMode();
         syncNetworkOverlayButton();
       }
+      opLogAutoOpened = false;
+      opLogOpen = loadViewPreferences().terminalOpen;
+      opLogVisible = false;
+      opLogSearchQuery = "";
+      opLogSearchInput.value = "";
+      syncOpLogMode();
+      viewSettingsOpen = false;
+      helpPopoverOpen = false;
+      captionGlossaryOpen = false;
+      captionMoreExpanded = false;
+      phasesPopoverOpen = false;
+      phasesPopoverPinned = false;
+      lastCaptionSig = "";
+      lastCaptionTermWord = "";
+      syncViewSettingsPopover();
+      syncHelpPopover();
+      syncCaptionGlossaryPopover();
+      syncPhasesPopover();
       cameraButtons.get("storage")?.classList.add("ui-hidden");
       opLogIsTerminal = false;
       selectedOpLogHost = "all";
@@ -4914,6 +5822,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       renderEventLog();
       renderScenarioSelect();
       setScreen("run");
+      notifyLayoutChange();
     },
 
     update(snapshot: ClusterSnapshot, playback: PlaybackState): void {
@@ -4957,6 +5866,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       renderAlerts(snapshot);
       renderMigrations(snapshot);
       renderWorkloads(snapshot);
+      updateSidePanelStatusDots(snapshot);
       renderDecision(snapshot);
       renderOperationLog(snapshot);
       renderBackups(snapshot);
@@ -5006,7 +5916,11 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
 
     showFollowNotice,
     clearFollowNotice,
+    showRoomNotice,
+    clearRoomNotice,
     setNetworkOverlay,
+    setRoomStyleDisplay,
+    getSafeViewportInsets,
 
     showDebrief(report: ScoreReport): void {
       setScreen("debrief");
@@ -5016,9 +5930,23 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     dispose(): void {
       clearFollowNotice();
       clearRestoreNotice();
+      clearRoomNotice();
+      if (opLogCopyTimer !== null) {
+        clearTimeout(opLogCopyTimer);
+        opLogCopyTimer = null;
+      }
+      if (layoutRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(layoutRafId);
+        layoutRafId = null;
+      }
+      onOpLogResizeEnd();
       if (typeof document !== "undefined") {
         document.removeEventListener("keydown", onKeyDown);
         document.removeEventListener("fullscreenchange", onFullscreenChange);
+        document.removeEventListener("click", onDocumentClick);
+      }
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("resize", onWindowResize);
       }
       catalog.dispose();
       shell.remove();
