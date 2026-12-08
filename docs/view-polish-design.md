@@ -52,7 +52,8 @@ and challenge, at **1440x900, 1366x768 and 1920x1080**:
 
 A small **View settings** popover (gear icon in the bottom bar; also listed in the `?` help) with:
 
-- **Captions:** Compact (default) · Full · Off — `C` cycles Compact → Full → Off.
+- **Captions:** Off (default) · Compact · Full — `C` cycles Off → Compact → Full → Off. (Owner
+  decision 2026-12-08: captions start **off**; the player turns them on.)
 - **Terminal / log:** Collapsed (default) · Open — `L` toggles (today's key).
 - **Text size:** Small · Medium (default) · Large · Extra large. Sets the root font size (about
   13 / 15 / 18 / 22 px) that every HUD and catalog size is expressed in (`rem`). This replaces the old
@@ -68,7 +69,7 @@ stays a boolean (Off = false); Compact vs Full is UI state.
 
 ## Captions
 
-- **Compact (default):** a floating card over the **bottom-left of the 3D view** (not full width),
+- **Compact** (what `C` turns on first): a floating card over the **bottom-left of the 3D view** (not full width),
   max width about 44 rem, translucent dark glass so the room shows through. Title (bold) + body clamped
   to **2 lines** with a "More" control that shows the full text until the next caption. The glossary
   term becomes a small chip in the card that opens its definition in a popover (no side box). At
@@ -77,8 +78,10 @@ stays a boolean (Off = false); Compact vs Full is UI state.
 - **Full:** today's content as a floating card (max width about 60 rem, body up to ~5 lines, then it
   scrolls). Still an overlay; it doesn't push the scene.
 - **Off:** no card. Show nothing else.
-- New captions cross-fade; the card's height changes smoothly. Walkthrough and challenge both default
-  to Compact.
+- New captions cross-fade; the card's height changes smoothly. Walkthrough and challenge both start
+  with captions **Off** (until the player turns them on; the choice is remembered). The captions
+  button in the bottom bar stays visible and labelled so people can find it, and the lesson page's
+  walkthrough line says how to turn captions on (e.g. "Step through it — press C for captions").
 
 ## Terminal / operation log
 
@@ -171,7 +174,7 @@ setting. No changes to captions' wording, lesson content, scoring or the contrac
   text sizes Small and Extra large; 2160x1350 (the 67 % zoom case) compared with 1440x900.
 - Every lesson: start walkthrough and challenge, step through to the end at 300x once, no console
   errors; frame rate logged in the room view for Daylight and Simple.
-- Unit tests: defaults on first start (Compact captions, collapsed terminal, Medium text, Daylight),
+- Unit tests: defaults on first start (captions Off, collapsed terminal, Medium text, Daylight),
   persistence round-trip and bad-data fallback, `C` cycling, `L` toggling and auto-open/auto-collapse
   for command decisions, text-size and room keys, the no-viewport-units CSS guard, and the scene's
   `setRoomStyle` switching without leaking GPU resources (dispose what it replaces).
