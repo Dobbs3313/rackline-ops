@@ -15,6 +15,7 @@ import {
   PENDING_PAD_WIDTH,
   POD_SHELF_DEPTH,
   POD_SHELF_THICKNESS,
+  POD_SHELF_Z,
   POD_SIZE,
   PLINTH_HEIGHT,
   HEADER_HEIGHT,
@@ -34,6 +35,9 @@ import {
   computeVmPlacements,
   easeInOutCubic,
   evaluateFlightArc,
+  formatActiveFocusLabel,
+  hasCommandOperationLog,
+  isNodeActiveFocus,
   isNodeCordoned,
   isNodeFailedState,
   isNodeNewVersion,
@@ -122,6 +126,7 @@ interface ServerVisual {
   progressFillMesh: THREE.Mesh;
   progressFillMat: THREE.MeshBasicMaterial;
   writingTagMesh: THREE.Mesh;
+  writingTagMat: THREE.MeshBasicMaterial;
   outlineGroup: THREE.Group;
   outlineMats: THREE.MeshBasicMaterial[];
   followGlowGroup: THREE.Group;
@@ -266,6 +271,13 @@ export function createScene(
 
   const writingOsTagTex = createStatusTagTexture(
     "WRITING OS",
+    "#1a1406",
+    STATUS_COLORS.working,
+    "#fde68a",
+    anisotropy,
+  );
+  const updatingTagTex = createStatusTagTexture(
+    "UPDATING",
     "#1a1406",
     STATUS_COLORS.working,
     "#fde68a",
@@ -480,6 +492,7 @@ export function createScene(
 
   let activePreset: CameraPreset = "room";
   let hasFramedInitial = false;
+  let framedWithCommandLog = false;
   let autoFollow = false;
   let playbackSpeed = 1;
   let followedNodeId: Id | null = null;
@@ -633,7 +646,10 @@ export function createScene(
           )
             ? STATUS_COLORS.newVersion
             : STATUS_COLORS.oldVersion;
-          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
+          const activitySuffix = bareMetalNode.activity
+            ? ` · ${bareMetalNode.activity}`
+            : "";
+          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle}${activitySuffix} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
           showTooltip(text, badgeColor, localX, localY);
           return;
         }
@@ -1066,6 +1082,9 @@ export function createScene(
       const vFlash = anim.getVersionFlashStrength(serverId);
       const rFlash = anim.getReadyFlashStrength(serverId);
       const drainPulse = anim.getDrainBlockStrength(serverId);
+      const focusFlash = anim.getFocusFlashStrength(serverId);
+      const activeFocus = isNodeActiveFocus(node);
+      const hasCmdLog = hasCommandOperationLog(snapshot);
 
       // Subtle nameplate pop when version changes
       const plateScale = 1 + vFlash * 0.14;
@@ -1073,8 +1092,7 @@ export function createScene(
 
       const isOff = node.power === "off" || node.lifecycle === "rebooting";
       const isPost = node.power === "post" || node.lifecycle === "post";
-      const isFailed =
-        node.power === "faulted" || node.lifecycle === "failed";
+      const isFailed = isNodeFailedState(node);
       const isUpdating = node.lifecycle === "updating";
       const cordoned = isNodeCordoned(node);
 
@@ -1122,21 +1140,34 @@ export function createScene(
         sv.healthLedMat.color.set(STATUS_COLORS.off);
       }
 
-      // Blue Identify (UID) LED: bright when actively updating/cordoned/faulted, dim standby when idle
+      // Blue Identify (UID) LED: bright when actively focused/updating/cordoned/faulted, dim standby when idle
       const activelyEngaged =
-        cordoned || isFailed || isUpdating || isPost || node.lifecycle === "not-ready";
+        activeFocus || cordoned || isFailed || isUpdating || isPost || node.lifecycle === "not-ready";
       if (isOff) {
         sv.identifyLedMat.color.set("#141923");
+      } else if (activeFocus) {
+        const uidPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 7.5);
+        sv.identifyLedMat.color
+          .set("#38bdf8")
+          .lerp(new THREE.Color("#e0f2fe"), uidPulse * 0.55);
       } else if (activelyEngaged) {
         sv.identifyLedMat.color.set("#38bdf8");
       } else {
         sv.identifyLedMat.color.set("#1e4e8c");
       }
 
-      // OS Write progress bar
+      // Update progress bar (generic "UPDATING" tag when node carries activity or command log; "WRITING OS" otherwise)
       sv.progressGroup.visible = isUpdating;
       sv.writingTagMesh.visible = isUpdating;
       if (isUpdating) {
+        const targetUpdatingTex =
+          activeFocus || Boolean(node.activity?.trim()) || hasCmdLog
+            ? updatingTagTex
+            : writingOsTagTex;
+        if (sv.writingTagMat.map !== targetUpdatingTex) {
+          sv.writingTagMat.map = targetUpdatingTex;
+          sv.writingTagMat.needsUpdate = true;
+        }
         const progress = clamp(anim.getNodeProgress(serverId, node.progress), 0.02, 1);
         sv.progressFillMesh.scale.x = progress;
         sv.progressFillMesh.position.x = -0.27 + 0.27 * progress;
@@ -1205,40 +1236,67 @@ export function createScene(
       if (moveHl) {
         sv.chassisMat.emissive.set(moveHl.colorHex);
         sv.chassisMat.emissiveIntensity = 0.25 * moveHl.strength;
+      } else if (activeFocus && !isFailed && !isOff) {
+        const focusPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.5);
+        sv.chassisMat.emissive.set("#0ea5e9");
+        sv.chassisMat.emissiveIntensity = 0.22 + 0.14 * focusPulse + 0.24 * focusFlash;
       } else {
         sv.chassisMat.emissive.setHex(0x000000);
         sv.chassisMat.emissiveIntensity = 0;
       }
 
-      // Zoomed-out marker when Follow is off: thick glowing frame + floating step label
-      const showFollowGlow = !autoFollow && isNodeUpdatingOrFaulted(node);
+      // Active-focus beacon (always visible when bare-metal node has active activity)
+      // OR zoomed-out marker when Follow is off on updating/faulted nodes
+      const showFollowGlow = activeFocus || (!autoFollow && isNodeUpdatingOrFaulted(node));
       sv.followGlowGroup.visible = showFollowGlow;
       if (showFollowGlow) {
         const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 7.5);
         const col = isFailed
           ? new THREE.Color(STATUS_COLORS.failed).lerp(new THREE.Color("#fecaca"), pulse * 0.45)
-          : new THREE.Color("#38bdf8").lerp(new THREE.Color(STATUS_COLORS.working), pulse * 0.45);
+          : activeFocus
+            ? new THREE.Color("#06b6d4")
+                .lerp(new THREE.Color("#67e8f9"), pulse * 0.6)
+                .lerp(new THREE.Color("#e0f2fe"), focusFlash * 0.5)
+            : new THREE.Color("#38bdf8").lerp(new THREE.Color(STATUS_COLORS.working), pulse * 0.45);
         for (const m of sv.followGlowMats) {
           m.color.copy(col);
         }
       }
 
-      const showFollowTag = !autoFollow && followOffMarkerNodeId === serverId;
+      const showFollowTag = activeFocus || (!autoFollow && followOffMarkerNodeId === serverId);
       sv.followMarkerMesh.visible = showFollowTag;
       if (showFollowTag) {
-        const stepLabel = formatFollowStepLabel(node);
-        const tone: "working" | "failed" | "info" = isFailed
+        const stepLabel = activeFocus
+          ? formatActiveFocusLabel(node)
+          : formatFollowStepLabel(node);
+        const tone: "working" | "failed" | "info" | "focus" = isFailed
           ? "failed"
-          : node.lifecycle === "not-ready" || node.lifecycle === "starting"
-            ? "info"
-            : "working";
+          : activeFocus
+            ? "focus"
+            : node.lifecycle === "not-ready" || node.lifecycle === "starting"
+              ? "info"
+              : "working";
         const key = `${stepLabel}|${tone}`;
         if (sv.lastFollowMarkerKey !== key) {
           sv.lastFollowMarkerKey = key;
           drawFollowMarkerTag(sv.followMarkerTexture, stepLabel, tone);
         }
-        const bob = Math.sin(anim.getRealTime() * 5.2) * 0.032;
-        sv.followMarkerMesh.position.y = sv.placement.chassisHeight * 0.5 + 0.30 + bob;
+        const bob = Math.sin(anim.getRealTime() * 5.2) * (activeFocus ? 0.02 : 0.032);
+        if (activeFocus) {
+          sv.followMarkerMesh.scale.set(1.06, 0.76, 1);
+          sv.followMarkerMesh.position.set(
+            0,
+            sv.placement.chassisHeight * 0.5 + (cordoned ? 0.275 : 0.175) + bob,
+            POD_SHELF_Z + POD_SHELF_DEPTH * 0.5 + 0.03,
+          );
+        } else {
+          sv.followMarkerMesh.scale.set(1, 1, 1);
+          sv.followMarkerMesh.position.set(
+            0,
+            sv.placement.chassisHeight * 0.5 + 0.30 + bob,
+            sv.placement.frontZ + 0.14,
+          );
+        }
       }
 
       // Status micro-tag (POST blinking, REBOOTING, STARTING)
@@ -1274,6 +1332,8 @@ export function createScene(
           .lerp(new THREE.Color(STATUS_COLORS.newVersion), rackWave);
       } else if (cordoned) {
         sv.shelfEdgeMat.color.set(STATUS_COLORS.cordoned);
+      } else if (activeFocus) {
+        sv.shelfEdgeMat.color.set("#38bdf8");
       } else if (isNew) {
         sv.shelfEdgeMat.color.set("#287a58");
       } else {
@@ -1678,7 +1738,10 @@ export function createScene(
           currentSnapshot.nodes,
           lastViewportAspect,
           currentVmLayout ?? undefined,
-          { hasOperationLog: Boolean(currentSnapshot.operationLog) },
+          {
+            hasOperationLog: Boolean(currentSnapshot.operationLog),
+            hasCommandLog: hasCommandOperationLog(currentSnapshot),
+          },
         );
         startCameraTween(framing, 0.85, true);
       }
@@ -1771,15 +1834,41 @@ export function createScene(
           targetPodScales,
         );
 
+        const hasCmdLog = hasCommandOperationLog(snapshot);
         if (!hasFramedInitial) {
           hasFramedInitial = true;
+          framedWithCommandLog = hasCmdLog;
           const framing = computePresetCameraFraming(
             activePreset,
             currentLayout,
             snapshot.nodes,
             lastViewportAspect,
             currentVmLayout ?? undefined,
-            { hasOperationLog: Boolean(snapshot.operationLog) },
+            {
+              hasOperationLog: Boolean(snapshot.operationLog),
+              hasCommandLog: hasCmdLog,
+            },
+          );
+          camera.position.copy(framing.position);
+          controls.target.copy(framing.target);
+          controls.update();
+        } else if (
+          !framedWithCommandLog &&
+          hasCmdLog &&
+          !autoFollow &&
+          snapshot.simSeconds <= 1
+        ) {
+          framedWithCommandLog = true;
+          const framing = computePresetCameraFraming(
+            activePreset,
+            currentLayout,
+            snapshot.nodes,
+            lastViewportAspect,
+            currentVmLayout ?? undefined,
+            {
+              hasOperationLog: Boolean(snapshot.operationLog),
+              hasCommandLog: true,
+            },
           );
           camera.position.copy(framing.position);
           controls.target.copy(framing.target);
@@ -1812,7 +1901,10 @@ export function createScene(
         currentSnapshot.nodes,
         lastViewportAspect,
         currentVmLayout ?? undefined,
-        { hasOperationLog: Boolean(currentSnapshot.operationLog) },
+        {
+          hasOperationLog: Boolean(currentSnapshot.operationLog),
+          hasCommandLog: hasCommandOperationLog(currentSnapshot),
+        },
       );
       const durations = computeVisualDurations(playbackSpeed);
       startCameraTween(framing, durations.cameraPresetSeconds, false);
@@ -1901,6 +1993,7 @@ export function createScene(
       faultBadgeTex.dispose();
       podTex.dispose();
       writingOsTagTex.dispose();
+      updatingTagTex.dispose();
       postTagTex.dispose();
       rebootTagTex.dispose();
       notReadyTagTex.dispose();
@@ -2657,6 +2750,7 @@ function createServerVisual(
     progressFillMesh,
     progressFillMat,
     writingTagMesh,
+    writingTagMat,
     outlineGroup,
     outlineMats,
     followGlowGroup,

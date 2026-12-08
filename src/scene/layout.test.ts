@@ -19,7 +19,10 @@ import {
   computeVmPlacements,
   computeVmPodPosition,
   evaluateFlightArc,
+  formatActiveFocusLabel,
   getDefaultSafeInsets,
+  hasCommandOperationLog,
+  isNodeActiveFocus,
   isNodeCordoned,
   isNodeNewVersion,
   pickAutoFollowNodeId,
@@ -587,5 +590,145 @@ describe("scene/layout", () => {
 
     expect(targets.get("app-0")!.y).toBeCloseTo(vm.topY + 0.06, 1);
     expect(targets.get("app-1")!.x).toBeCloseTo(computePendingPodPosition(layout.pendingOrigin, 0).x, 4);
+  });
+
+  it("detects bare-metal active focus via NodeState.activity without affecting Lesson 1 or VM Lesson 2 nodes", () => {
+    const bareIdle = makeNode({ id: "cp-0", role: "control-plane", schedulable: false });
+    const bareSteady = makeNode({ id: "cp-1", role: "control-plane", schedulable: false, activity: "running" });
+    const bareAdminShell = makeNode({
+      id: "cp-0",
+      role: "control-plane",
+      lifecycle: "ready",
+      schedulable: false,
+      activity: "admin shell: kubeadm upgrade apply v1.37.3",
+    });
+    const vmActive = makeNode({
+      id: "cell-0",
+      hostServerId: "esxi-a1",
+      lifecycle: "draining",
+      activity: "executing drain",
+    });
+
+    expect(isNodeActiveFocus(bareIdle)).toBe(false);
+    expect(isNodeActiveFocus(bareSteady)).toBe(false);
+    expect(isNodeActiveFocus(bareAdminShell)).toBe(true);
+    expect(isNodeActiveFocus(vmActive)).toBe(false);
+
+    expect(formatActiveFocusLabel(bareAdminShell)).toBe("cp-0 · kubeadm upgrade apply v1.37.3");
+    const longActivity = makeNode({
+      id: "worker-0",
+      activity: "admin shell: kubectl drain worker-0 --ignore-daemonsets --delete-emptydir-data",
+    });
+    const formattedLong = formatActiveFocusLabel(longActivity, 32);
+    expect(formattedLong.startsWith("worker-0 · kubectl drain")).toBe(true);
+    expect(formattedLong.endsWith("…")).toBe(true);
+    expect(formattedLong.length).toBeLessThanOrEqual("worker-0 · ".length + 32);
+  });
+
+  it("prioritizes bare-metal active-focus nodes in pickAutoFollowNodeId even while ready", () => {
+    const nodes = [
+      makeNode({ id: "cp-0", role: "control-plane", lifecycle: "ready", schedulable: false, activity: "admin shell: kubeadm upgrade plan" }),
+      makeNode({ id: "worker-0", lifecycle: "updating", schedulable: false }),
+    ];
+
+    expect(pickAutoFollowNodeId(nodes, ["worker-0"], "worker-0")).toBe("cp-0");
+
+    // Moving admin shell to cp-1 switches auto-follow immediately
+    nodes[0] = makeNode({ id: "cp-0", role: "control-plane", lifecycle: "ready", schedulable: false });
+    nodes.push(makeNode({ id: "cp-1", role: "control-plane", lifecycle: "ready", schedulable: false, activity: "admin shell: kubeadm upgrade node" }));
+    expect(pickAutoFollowNodeId(nodes, ["worker-0", "cp-1"], "cp-0")).toBe("cp-1");
+  });
+
+  it("normalizes optional leading v in version badges and avoids false cordon on schedulable updating workers", () => {
+    const oldKube = makeNode({ id: "cp-0", version: "v1.36.7" });
+    const newKube = makeNode({ id: "cp-1", version: "v1.37.3" });
+    expect(isNodeNewVersion(oldKube, "1.36.7", "1.37.3")).toBe(false);
+    expect(isNodeNewVersion(newKube, "1.36.7", "1.37.3")).toBe(true);
+    expect(isNodeNewVersion(makeNode({ id: "w-0", version: "1.36.7" }), "1.36.7", "1.37.3")).toBe(false);
+    expect(isNodeNewVersion(makeNode({ id: "w-1", version: "1.37.3" }), "1.36.7", "1.37.3")).toBe(true);
+
+    const preDrainWorker = makeNode({ id: "worker-0", role: "worker", lifecycle: "updating", schedulable: true });
+    const postDrainWorker = makeNode({ id: "worker-1", role: "worker", lifecycle: "updating", schedulable: false });
+    expect(isNodeCordoned(preDrainWorker)).toBe(false);
+    expect(isNodeCordoned(postDrainWorker)).toBe(true);
+  });
+
+  it("frames bare-metal command-terminal clusters cleanly above bottom HUD at 1080p and 900p with DaemonSet pods on control plane", () => {
+    const snap = makeTestSnapshot();
+    snap.datacenter.servers = [
+      { id: "cp-0", rackId: "rack-a", slotU: 28, formFactor: "1U", model: "1U" },
+      { id: "cp-1", rackId: "rack-a", slotU: 24, formFactor: "1U", model: "1U" },
+      { id: "cp-2", rackId: "rack-a", slotU: 20, formFactor: "1U", model: "1U" },
+      { id: "worker-0", rackId: "rack-b", slotU: 28, formFactor: "2U", model: "2U" },
+      { id: "worker-1", rackId: "rack-b", slotU: 22, formFactor: "2U", model: "2U" },
+      { id: "worker-2", rackId: "rack-b", slotU: 16, formFactor: "2U", model: "2U" },
+      { id: "worker-3", rackId: "rack-c", slotU: 28, formFactor: "2U", model: "2U" },
+      { id: "worker-4", rackId: "rack-c", slotU: 22, formFactor: "2U", model: "2U" },
+      { id: "worker-5", rackId: "rack-c", slotU: 16, formFactor: "2U", model: "2U" },
+    ];
+    snap.nodes = [
+      makeNode({ id: "cp-0", role: "control-plane", schedulable: false, activity: "admin shell: kubeadm upgrade apply" }),
+      makeNode({ id: "cp-1", role: "control-plane", schedulable: false }),
+      makeNode({ id: "cp-2", role: "control-plane", schedulable: false }),
+      makeNode({ id: "worker-0", role: "worker" }),
+      makeNode({ id: "worker-1", role: "worker" }),
+      makeNode({ id: "worker-2", role: "worker" }),
+      makeNode({ id: "worker-3", role: "worker" }),
+      makeNode({ id: "worker-4", role: "worker" }),
+      makeNode({ id: "worker-5", role: "worker" }),
+    ];
+    snap.operationLog = [
+      { at: 1, kind: "command", shellPrompt: "admin@cp-0:~$", text: "sudo kubeadm upgrade apply v1.37.3" },
+    ];
+    expect(hasCommandOperationLog(snap)).toBe(true);
+    expect(hasCommandOperationLog({ operationLog: [{ at: 1, text: "BOSH deploy" }] })).toBe(false);
+
+    // Existing Lesson 1 & Lesson 2 safe insets stay unchanged
+    expect(getDefaultSafeInsets(false).bottom).toBeCloseTo(0.285, 4);
+    expect(getDefaultSafeInsets(true, false).bottom).toBeCloseTo(0.365, 4);
+    expect(getDefaultSafeInsets(true, true).bottom).toBeGreaterThanOrEqual(0.39);
+
+    const layout = computeDatacenterLayout(snap.datacenter.racks, snap.datacenter.servers);
+
+    // Control-plane DaemonSet pods sit on cp-0..cp-2 shelves without clipping the server below
+    const cp0 = layout.serverById.get("cp-0")!;
+    const cp1 = layout.serverById.get("cp-1")!;
+    const cp0Pod = computePodShelfPosition(cp0, 0);
+    expect(cp0Pod.y + POD_SIZE * 0.5).toBeLessThan(cp0.bottomY);
+    expect(cp0.shelfCenterY - 0.02).toBeGreaterThan(cp1.topY);
+
+    // Room view & auto-follow clear the expanded ~40% bottom terminal stack at both 1080p and 900p
+    const cmdInsets = getDefaultSafeInsets(true, true);
+    for (const aspect of [1920 / 1080, 1600 / 900]) {
+      const roomCam = computePresetCameraFraming("room", layout, snap.nodes, aspect, undefined, {
+        hasOperationLog: true,
+        hasCommandLog: true,
+      });
+      const signRight = projectWorldToScreenFrac(
+        new THREE.Vector3(layout.pendingOrigin.x + 0.78, layout.pendingOrigin.y + 0.8, layout.pendingOrigin.z),
+        roomCam,
+        aspect,
+      );
+      const lowestWorker = layout.serverById.get("worker-2")!;
+      const lowestBot = projectWorldToScreenFrac(
+        new THREE.Vector3(lowestWorker.centerX, lowestWorker.shelfCenterY, lowestWorker.shelfCenterZ),
+        roomCam,
+        aspect,
+      );
+      expect(signRight.x).toBeLessThan(1 - cmdInsets.right + 0.01);
+      expect(lowestBot.y).toBeLessThan(1 - cmdInsets.bottom + 0.02);
+
+      // Auto-following the lowest worker frames its chassis well above the expanded terminal panel
+      const followCam = computeNodeFollowFraming("worker-2", layout, aspect, undefined, {
+        hasOperationLog: true,
+        hasCommandLog: true,
+      })!;
+      const followedCenter = projectWorldToScreenFrac(
+        new THREE.Vector3(lowestWorker.centerX, lowestWorker.centerY, lowestWorker.frontZ),
+        followCam,
+        aspect,
+      );
+      expect(followedCenter.y).toBeLessThan(1 - cmdInsets.bottom);
+    }
   });
 });

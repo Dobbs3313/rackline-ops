@@ -100,10 +100,10 @@ describe("CloudFoundrySimulation & BoshDeployEngine", () => {
     expect(snap.nodes.every((n) => Boolean(n.hostServerId) && Boolean(n.zone))).toBe(true);
 
     const k8s = LESSONS.find((l) => l.id === "kubernetes-kubeadm-upgrade");
-    expect(k8s?.available).toBe(false);
-    expect(k8s?.cluster.fromVersion).toBe("TBD");
-    expect(k8s?.cluster.toVersion).toBe("TBD");
-    expect(k8s?.cluster.machines).toEqual([]);
+    expect(k8s?.available).toBe(true);
+    expect(k8s?.cluster.fromVersion).toBe("1.36.7");
+    expect(k8s?.cluster.toVersion).toBe("1.37.3");
+    expect(k8s?.cluster.machines).toHaveLength(9);
   });
 
   it("computes BOSH max_in_flight per AZ with a minimum of 1", () => {

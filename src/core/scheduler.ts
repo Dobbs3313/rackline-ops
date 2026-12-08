@@ -212,6 +212,13 @@ export function placeInitialPods(
   recomputeWorkloadAvailability(cluster);
 }
 
+export interface EvictDrainOptions {
+  /** Workload IDs to ignore during drain (e.g. DaemonSet pods with --ignore-daemonsets). */
+  skipWorkloadIds?: ReadonlySet<Id>;
+  /** Bypass disruption rules (e.g. --disable-eviction deletes pods without eviction checks). */
+  disableEviction?: boolean;
+}
+
 /**
  * Attempts to evict pods on a draining node while honoring disruption rules.
  * Pods already terminating continue winding down via `stepPods`.
@@ -222,9 +229,12 @@ export function evictDrainablePods(
   cluster: CoreCluster,
   timing: PodTimingConfig,
   events: SimEvent[],
+  options?: EvictDrainOptions,
 ): DrainAttemptResult {
   const workloadById = new Map(cluster.workloads.map((w) => [w.id, w]));
-  const podsOnNode = cluster.pods.filter((p) => p.nodeId === nodeId);
+  const podsOnNode = cluster.pods.filter(
+    (p) => p.nodeId === nodeId && !options?.skipWorkloadIds?.has(p.workloadId),
+  );
 
   if (podsOnNode.length === 0) {
     return { complete: true, evictedPodIds: [], blocked: [], terminatingCount: 0 };
@@ -243,7 +253,9 @@ export function evictDrainablePods(
     const workload = workloadById.get(pod.workloadId);
     if (!workload) continue;
 
-    const check = canEvictPod(pod, workload, cluster.pods);
+    const check = options?.disableEviction
+      ? { allowed: true }
+      : canEvictPod(pod, workload, cluster.pods);
     if (check.allowed) {
       pod.phase = "terminating";
       pod.remainingSeconds = timing.terminatingSeconds;

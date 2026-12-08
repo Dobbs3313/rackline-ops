@@ -72,6 +72,24 @@ export interface ControlPlaneSummary {
   durationText: string;
 }
 
+export interface NodeComponentViewModel {
+  id: Id;
+  name: string;
+  version: string;
+  isTargetVersion: boolean;
+  available: boolean;
+  progressing: boolean;
+  degraded: boolean;
+  statusIcon: StatusIconKind;
+  statusColor: string;
+  message?: string;
+}
+
+export interface PartitionedComponents {
+  clusterComponents: ComponentState[];
+  componentsByNodeId: Map<Id, ComponentState[]>;
+}
+
 export interface NodeRowViewModel {
   node: NodeState;
   assessmentKey: "completed" | "progressing" | "degraded" | "outdated";
@@ -91,6 +109,7 @@ export interface NodeRowViewModel {
   ledColor: string;
   podCount: number;
   cpuText: string;
+  components: NodeComponentViewModel[];
 }
 
 export interface GroupViewModel {
@@ -157,6 +176,8 @@ export interface OperationLogRowViewModel {
   text: string;
   level: "info" | "warning" | "error";
   icon: StatusIconKind;
+  kind?: "command" | "output";
+  shellPrompt?: string;
 }
 
 export interface DebriefAvailabilityRow {
@@ -200,7 +221,10 @@ export type KeyAction =
   | { type: "toggle-operation-log" }
   | { type: "exit-to-title" }
   | { type: "select-scenario"; scenarioId: Id }
-  | { type: "select-title-scenario"; scenarioId: Id };
+  | { type: "select-title-scenario"; scenarioId: Id }
+  | { type: "decision-move"; delta: -1 | 1 }
+  | { type: "decision-confirm" }
+  | { type: "decision-pick"; index: number };
 
 export interface FollowState {
   autoFollow: boolean;
@@ -242,6 +266,8 @@ export interface KeyContext {
   hasDecisionFocus: boolean;
   isTypingTarget: boolean;
   scenarios: readonly ScenarioDefinition[];
+  /** Number of options when an interactive command-style decision dialog is open and visible. */
+  commandDecisionOptionCount?: number;
 }
 
 export function clamp01(value: number): number {
@@ -313,15 +339,81 @@ export function getHealthLedColor(led: NodeState["healthLed"]): string {
   }
 }
 
+export function normalizeVersion(version: string): string {
+  return version.trim().replace(/^v(?=\d)/i, "");
+}
+
+export function extractTargetVersion(message: string | undefined): string | undefined {
+  if (!message) return undefined;
+  const match = /\bTarget:\s*([^\s·,;()]+)/i.exec(message);
+  return match?.[1]?.trim();
+}
+
+export function isComponentAtTargetVersion(
+  comp: ComponentState,
+  snapshotToVersion: string,
+): boolean {
+  const explicitTarget = extractTargetVersion(comp.message);
+  const target = explicitTarget ?? snapshotToVersion;
+  return normalizeVersion(comp.version) === normalizeVersion(target);
+}
+
+export function partitionComponents(
+  components: readonly ComponentState[],
+  nodes: readonly NodeState[],
+): PartitionedComponents {
+  const nodeIdById = new Map<string, Id>();
+  const nodeIdByName = new Map<string, Id>();
+  for (const node of nodes) {
+    nodeIdById.set(node.id, node.id);
+    nodeIdByName.set(node.name, node.id);
+  }
+
+  const clusterComponents: ComponentState[] = [];
+  const componentsByNodeId = new Map<Id, ComponentState[]>();
+
+  for (const comp of components) {
+    const rawGroup = comp.group?.trim();
+    if (rawGroup) {
+      let matchedNodeId: Id | undefined;
+      const isExplicitNodeGroup = /^node:/i.test(rawGroup);
+      if (isExplicitNodeGroup) {
+        const key = rawGroup.slice(5).trim();
+        matchedNodeId = nodeIdById.get(key) ?? nodeIdByName.get(key);
+      } else {
+        matchedNodeId = nodeIdById.get(rawGroup) ?? nodeIdByName.get(rawGroup);
+      }
+
+      if (matchedNodeId !== undefined) {
+        const list = componentsByNodeId.get(matchedNodeId);
+        if (list) {
+          list.push(comp);
+        } else {
+          componentsByNodeId.set(matchedNodeId, [comp]);
+        }
+        continue;
+      }
+      if (isExplicitNodeGroup) {
+        continue;
+      }
+    }
+    clusterComponents.push(comp);
+  }
+
+  return { clusterComponents, componentsByNodeId };
+}
+
 export function groupComponents(
   components: readonly ComponentState[],
   toVersion: string,
+  nodes?: readonly NodeState[],
 ): ComponentGroupSummary[] {
+  const { clusterComponents } = partitionComponents(components, nodes ?? []);
   const groupsMap = new Map<string, ComponentViewModel[]>();
 
-  for (const comp of components) {
+  for (const comp of clusterComponents) {
     const groupName = comp.group?.trim() || "Core";
-    const isVersionTarget = comp.version === toVersion;
+    const isVersionTarget = isComponentAtTargetVersion(comp, toVersion);
     const isUpdated = isVersionTarget && comp.available && !comp.progressing && !comp.degraded;
 
     const vm: ComponentViewModel = {
@@ -372,20 +464,21 @@ export function groupComponents(
 }
 
 export function summarizeControlPlane(snapshot: ClusterSnapshot): ControlPlaneSummary {
-  const total = snapshot.components.length;
+  const { clusterComponents } = partitionComponents(snapshot.components, snapshot.nodes);
+  const total = clusterComponents.length;
   let updatedCount = 0;
   let updatingCount = 0;
   let degradedCount = 0;
   const updatingNames: string[] = [];
 
-  for (const comp of snapshot.components) {
+  for (const comp of clusterComponents) {
     const degraded = comp.degraded || !comp.available;
     if (degraded) degradedCount++;
     if (comp.progressing) {
       updatingCount++;
       updatingNames.push(comp.name);
     } else if (
-      (comp.version === snapshot.toVersion || snapshot.finished) &&
+      (isComponentAtTargetVersion(comp, snapshot.toVersion) || snapshot.finished) &&
       comp.available &&
       !comp.degraded
     ) {
@@ -400,6 +493,8 @@ export function summarizeControlPlane(snapshot: ClusterSnapshot): ControlPlaneSu
   const cpNodeProgressing = snapshot.nodes.some(
     (n) => n.role === "control-plane" && n.lifecycle !== "ready",
   );
+  const reportedComplete =
+    normalizeVersion(snapshot.clusterVersion) === normalizeVersion(snapshot.toVersion);
 
   let assessmentLabel = "Waiting";
   let assessmentIcon: StatusIconKind = "info";
@@ -409,11 +504,7 @@ export function summarizeControlPlane(snapshot: ClusterSnapshot): ControlPlaneSu
     assessmentLabel = "Degraded";
     assessmentIcon = "error";
     assessmentColor = STATUS_COLORS.failed;
-  } else if (
-    snapshot.clusterVersion === snapshot.toVersion &&
-    (total === 0 || updatedCount === total) &&
-    !cpNodeProgressing
-  ) {
+  } else if (reportedComplete && (total === 0 || updatedCount === total) && !cpNodeProgressing) {
     assessmentLabel = "Completed";
     assessmentIcon = "check";
     assessmentColor = STATUS_COLORS.newVersion;
@@ -423,7 +514,8 @@ export function summarizeControlPlane(snapshot: ClusterSnapshot): ControlPlaneSu
     assessmentColor = STATUS_COLORS.working;
   }
 
-  const completionPct = total > 0 ? Math.round((updatedCount / total) * 100) : snapshot.clusterVersion === snapshot.toVersion ? 100 : 0;
+  const completionPct =
+    total > 0 ? Math.round((updatedCount / total) * 100) : reportedComplete ? 100 : 0;
 
   return {
     assessmentLabel,
@@ -431,7 +523,7 @@ export function summarizeControlPlane(snapshot: ClusterSnapshot): ControlPlaneSu
     assessmentColor,
     targetVersion: snapshot.toVersion,
     reportedVersion: snapshot.clusterVersion,
-    reportedComplete: snapshot.clusterVersion === snapshot.toVersion,
+    reportedComplete,
     updatingNames,
     total,
     updatedCount,
@@ -443,7 +535,12 @@ export function summarizeControlPlane(snapshot: ClusterSnapshot): ControlPlaneSu
   };
 }
 
-function describeNodeLifecycle(lifecycle: NodeLifecycle, isTargetVersion: boolean, vocab: PlatformVocabulary): string {
+function describeNodeLifecycle(
+  lifecycle: NodeLifecycle,
+  isTargetVersion: boolean,
+  vocab: PlatformVocabulary,
+  hasActivity: boolean,
+): string {
   switch (lifecycle) {
     case "ready":
       return isTargetVersion ? "Updated" : "Ready";
@@ -452,7 +549,7 @@ function describeNodeLifecycle(lifecycle: NodeLifecycle, isTargetVersion: boolea
     case "draining":
       return formatDrainLabel(vocab.drain);
     case "updating":
-      return "Writing OS";
+      return hasActivity ? "Updating" : "Writing OS";
     case "rebooting":
       return "Rebooting";
     case "post":
@@ -493,15 +590,50 @@ function getNodeLifecycleIcon(lifecycle: NodeLifecycle, isTargetVersion: boolean
   }
 }
 
+function summarizeNodeComponent(
+  comp: ComponentState,
+  toVersion: string,
+): NodeComponentViewModel {
+  const isTargetVersion = isComponentAtTargetVersion(comp, toVersion);
+  const isFaulted = comp.degraded || !comp.available;
+
+  let statusIcon: StatusIconKind = "info";
+  let statusColor: string = STATUS_COLORS.oldVersion;
+  if (isFaulted) {
+    statusIcon = "error";
+    statusColor = STATUS_COLORS.failed;
+  } else if (comp.progressing) {
+    statusIcon = "working";
+    statusColor = STATUS_COLORS.working;
+  } else if (isTargetVersion) {
+    statusIcon = "check";
+    statusColor = STATUS_COLORS.newVersion;
+  }
+
+  return {
+    id: comp.id,
+    name: comp.name,
+    version: comp.version,
+    isTargetVersion,
+    available: comp.available,
+    progressing: comp.progressing,
+    degraded: comp.degraded,
+    statusIcon,
+    statusColor,
+    message: comp.message,
+  };
+}
+
 function summarizeNodeRow(
   node: NodeState,
   snapshot: ClusterSnapshot,
   podCount: number,
   hostNameById: ReadonlyMap<Id, string>,
+  nodeComponents: readonly ComponentState[],
 ): NodeRowViewModel {
   const isTargetVersion = node.targetVersion
-    ? node.version === node.targetVersion
-    : node.version === snapshot.toVersion;
+    ? normalizeVersion(node.version) === normalizeVersion(node.targetVersion)
+    : normalizeVersion(node.version) === normalizeVersion(snapshot.toVersion);
   const isFailed =
     node.lifecycle === "failed" ||
     node.power === "faulted" ||
@@ -556,7 +688,7 @@ function summarizeNodeRow(
       : undefined;
 
   const versionText =
-    node.targetVersion && node.targetVersion !== node.version
+    node.targetVersion && normalizeVersion(node.targetVersion) !== normalizeVersion(node.version)
       ? `${node.version} → ${node.targetVersion}`
       : node.version;
 
@@ -564,13 +696,22 @@ function summarizeNodeRow(
     ? hostNameById.get(node.hostServerId) ?? node.hostServerId
     : undefined;
 
+  const components = nodeComponents.map((comp) =>
+    summarizeNodeComponent(comp, node.targetVersion ?? snapshot.toVersion),
+  );
+
   return {
     node,
     assessmentKey,
     assessmentLabel,
     assessmentIcon,
     assessmentColor,
-    phaseLabel: describeNodeLifecycle(node.lifecycle, isTargetVersion, snapshot.vocabulary),
+    phaseLabel: describeNodeLifecycle(
+      node.lifecycle,
+      isTargetVersion,
+      snapshot.vocabulary,
+      Boolean(node.activity?.trim()),
+    ),
     phaseIcon: isFailed ? "error" : getNodeLifecycleIcon(node.lifecycle, isTargetVersion),
     phaseColor,
     activity: node.activity,
@@ -583,10 +724,12 @@ function summarizeNodeRow(
     ledColor: getHealthLedColor(node.healthLed),
     podCount,
     cpuText: `${node.allocatedCpu}/${node.capacityCpu}`,
+    components,
   };
 }
 
 export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
+  const { componentsByNodeId } = partitionComponents(snapshot.components, snapshot.nodes);
   const nodeById = new Map<Id, NodeState>();
   for (const node of snapshot.nodes) {
     nodeById.set(node.id, node);
@@ -626,7 +769,13 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
     const completionPct = totalNodes > 0 ? Math.round((group.updatedCount / totalNodes) * 100) : 0;
     const completionText = `${completionPct}% (${group.updatedCount}/${totalNodes})`;
     const nodeRows = groupNodes.map((n) =>
-      summarizeNodeRow(n, snapshot, podCountByNode.get(n.id) ?? 0, hostNameById),
+      summarizeNodeRow(
+        n,
+        snapshot,
+        podCountByNode.get(n.id) ?? 0,
+        hostNameById,
+        componentsByNodeId.get(n.id) ?? [],
+      ),
     );
 
     const hasFault = group.degradedCount > 0 || nodeRows.some((r) => r.assessmentKey === "degraded");
@@ -881,18 +1030,29 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
   });
 }
 
+export function hasCommandLogLines(logLines: readonly LogLine[] | undefined): boolean {
+  return Boolean(logLines?.some((line) => line.kind === "command"));
+}
+
 export function summarizeOperationLog(logLines: readonly LogLine[] | undefined): OperationLogRowViewModel[] {
   if (!logLines || logLines.length === 0) return [];
   return logLines.map((line) => {
     const level = line.level ?? "info";
     const icon: StatusIconKind =
       level === "error" ? "error" : level === "warning" ? "warning" : "info";
-    return {
+    const row: OperationLogRowViewModel = {
       atText: formatClock(line.at),
       text: line.text,
       level,
       icon,
     };
+    if (line.kind !== undefined) {
+      row.kind = line.kind;
+    }
+    if (line.shellPrompt !== undefined && line.shellPrompt.length > 0) {
+      row.shellPrompt = line.shellPrompt;
+    }
+    return row;
   });
 }
 
@@ -1010,6 +1170,27 @@ export function resolveKeyAction(ctx: KeyContext): KeyAction | null {
   // Screen === "run"
   if (ctx.key === "Escape") {
     return { type: "exit-to-title" };
+  }
+
+  const commandOptions = Math.max(0, Math.trunc(ctx.commandDecisionOptionCount ?? 0));
+  if (commandOptions > 0) {
+    if (ctx.key === "ArrowUp") {
+      return { type: "decision-move", delta: -1 };
+    }
+    if (ctx.key === "ArrowDown") {
+      return { type: "decision-move", delta: 1 };
+    }
+    if (ctx.key === "Enter" && !ctx.hasDecisionFocus) {
+      return { type: "decision-confirm" };
+    }
+    if (ctx.key >= "1" && ctx.key <= "9") {
+      const idx = Number(ctx.key) - 1;
+      if (idx >= 0 && idx < Math.min(5, commandOptions)) {
+        return { type: "decision-pick", index: idx };
+      }
+      // Suppress global scenario hotkeys while a command picker is open.
+      return null;
+    }
   }
 
   if (ctx.hasDecisionFocus && (ctx.key === " " || ctx.code === "Space" || ctx.key === "Enter")) {

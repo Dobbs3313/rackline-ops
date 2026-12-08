@@ -15,6 +15,7 @@ import {
   computeVisualDurations,
   computeVmPodPosition,
   evaluateFlightArc,
+  isNodeActiveFocus,
   isNodeFailedState,
   isNodeUpdatingOrFaulted,
   type ActiveMoveEndpoint,
@@ -109,12 +110,14 @@ export class SceneAnimationState {
   private lastPodPhase = new Map<Id, PodPhase>();
   private lastNodeVersion = new Map<Id, string>();
   private lastNodeLifecycle = new Map<Id, NodeLifecycle>();
+  private lastNodeActivity = new Map<Id, string>();
   private evacuationOrigins: EvacuationOrigin[] = [];
 
   private arrivalBounceUntil = new Map<Id, number>();
   private versionFlashUntil = new Map<Id, number>();
   private readyFlashUntil = new Map<Id, number>();
   private cordonFlashUntil = new Map<Id, number>();
+  private focusFlashUntil = new Map<Id, number>();
   private drainBlockByNode = new Map<Id, DrainBlockHighlight>();
   private moveHighlightByNode = new Map<Id, NodeMoveHighlight>();
   private trackedNodeMoves: TrackedNodeMove[] = [];
@@ -147,11 +150,13 @@ export class SceneAnimationState {
     this.lastPodPhase.clear();
     this.lastNodeVersion.clear();
     this.lastNodeLifecycle.clear();
+    this.lastNodeActivity.clear();
     this.evacuationOrigins = [];
     this.arrivalBounceUntil.clear();
     this.versionFlashUntil.clear();
     this.readyFlashUntil.clear();
     this.cordonFlashUntil.clear();
+    this.focusFlashUntil.clear();
     this.drainBlockByNode.clear();
     this.moveHighlightByNode.clear();
     this.trackedNodeMoves = [];
@@ -608,6 +613,23 @@ export class SceneAnimationState {
         this.recreateElapsed.set(node.id, 0);
       }
       this.lastNodeLifecycle.set(node.id, node.lifecycle);
+
+      const currentActivity = node.activity?.trim() ?? "";
+      const prevActivity = this.lastNodeActivity.get(node.id);
+      if (isNodeActiveFocus(node) && prevActivity !== currentActivity) {
+        this.pushRecentActiveNode(node.id);
+        if (!isFirstSnapshot && !isRewind && !prevActivity) {
+          this.focusFlashUntil.set(
+            node.id,
+            this.realTime + durations.versionFlashSeconds,
+          );
+        }
+      }
+      if (currentActivity) {
+        this.lastNodeActivity.set(node.id, currentActivity);
+      } else {
+        this.lastNodeActivity.delete(node.id);
+      }
     }
 
     // Reconcile pods & active flights
@@ -1095,6 +1117,17 @@ export class SceneAnimationState {
     const rem = until - this.realTime;
     if (rem <= 0) {
       this.readyFlashUntil.delete(nodeId);
+      return 0;
+    }
+    return clamp(rem / 0.6, 0, 1);
+  }
+
+  getFocusFlashStrength(nodeId: Id): number {
+    const until = this.focusFlashUntil.get(nodeId);
+    if (until === undefined) return 0;
+    const rem = until - this.realTime;
+    if (rem <= 0) {
+      this.focusFlashUntil.delete(nodeId);
       return 0;
     }
     return clamp(rem / 0.6, 0, 1);

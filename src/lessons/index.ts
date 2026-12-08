@@ -1,44 +1,22 @@
 import type { Id, LessonDefinition, Mode, PlatformModule, Simulation } from "../core/contracts";
 import { cloudfoundryPlatform } from "../platforms/cloudfoundry";
+import { kubernetesPlatform } from "../platforms/kubernetes";
 import { openshiftPlatform } from "../platforms/openshift";
 import { OpenShiftSimulation } from "../platforms/openshift/simulation";
 import { CLOUDFOUNDRY_UPGRADE_LESSON } from "./cloudfoundry-upgrade";
+import { KUBERNETES_UPGRADE_LESSON } from "./kubernetes-upgrade";
 import { OPENSHIFT_LESSON_TIMING_SETTINGS, OPENSHIFT_UPGRADE_LESSON } from "./openshift-upgrade";
-
-const KUBERNETES_COMING_SOON_LESSON: LessonDefinition = {
-  id: "kubernetes-kubeadm-upgrade",
-  title: "Kubernetes (kubeadm) Upgrade",
-  platformId: "kubernetes",
-  summary:
-    "Coming soon: upstream kubeadm control-plane and worker node upgrade (kubeadm upgrade apply/node, etcd, kubelet, cordon & drain).",
-  available: false,
-  scenarios: [
-    {
-      id: "k8s-happy-path",
-      hotkey: "1",
-      title: "kubeadm rolling upgrade",
-      summary: "Upgrade primary control plane, secondary control planes, then worker nodes.",
-    },
-  ],
-  cluster: {
-    fromVersion: "TBD",
-    toVersion: "TBD",
-    racks: [{ id: "rack-a", label: "Rack A", floorIndex: 0, heightU: 42 }],
-    machines: [],
-    groups: [],
-    workloads: [],
-  },
-};
 
 export const LESSONS: LessonDefinition[] = [
   OPENSHIFT_UPGRADE_LESSON,
   CLOUDFOUNDRY_UPGRADE_LESSON,
-  KUBERNETES_COMING_SOON_LESSON,
+  KUBERNETES_UPGRADE_LESSON,
 ];
 
 const PLATFORM_REGISTRY: Record<Id, PlatformModule> = {
   [openshiftPlatform.id]: openshiftPlatform,
   [cloudfoundryPlatform.id]: cloudfoundryPlatform,
+  [kubernetesPlatform.id]: kubernetesPlatform,
 };
 
 export function createSimulation(

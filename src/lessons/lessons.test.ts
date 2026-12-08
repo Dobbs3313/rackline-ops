@@ -13,7 +13,7 @@ const SIM_SOURCES = import.meta.glob(
 ) as Record<string, string>;
 
 describe("lessons registry and module isolation", () => {
-  it("lists Lesson 1 as available and future platforms as coming soon", () => {
+  it("lists Lessons 1, 2, and 3 as available with verified topologies and versions", () => {
     expect(LESSONS.length).toBeGreaterThanOrEqual(3);
 
     const openshift = LESSONS.find((l) => l.id === "openshift-upgrade");
@@ -32,21 +32,23 @@ describe("lessons registry and module isolation", () => {
     expect(cf?.platformId).toBe("cloudfoundry");
     expect(cf?.cluster.hosts).toHaveLength(9);
 
-    const comingSoon = LESSONS.filter((l) => !l.available);
-    const k8s = comingSoon.find((l) => l.platformId === "kubernetes");
+    const k8s = LESSONS.find((l) => l.id === "kubernetes-kubeadm-upgrade");
     expect(k8s).toBeDefined();
-    expect(k8s?.cluster.fromVersion).toBe("TBD");
-    expect(k8s?.cluster.toVersion).toBe("TBD");
-    expect(k8s?.cluster.machines).toEqual([]);
+    expect(k8s?.available).toBe(true);
+    expect(k8s?.platformId).toBe("kubernetes");
+    expect(k8s?.scenarios.map((s) => s.hotkey)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    expect(k8s?.cluster.fromVersion).toBe("1.36.7");
+    expect(k8s?.cluster.toVersion).toBe("1.37.3");
+    expect(k8s?.cluster.machines).toHaveLength(9);
   });
 
-  it("throws clean errors for unknown or unavailable lessons and scenarios", () => {
+  it("throws clean errors for unknown lessons and scenarios", () => {
     expect(() => createSimulation("missing-lesson", "happy-path", "walkthrough", 1)).toThrow();
     expect(() =>
-      createSimulation("kubernetes-kubeadm-upgrade", "k8s-happy-path", "walkthrough", 1),
-    ).toThrow(/coming soon/i);
-    expect(() =>
       createSimulation("openshift-upgrade", "missing-scenario", "walkthrough", 1),
+    ).toThrow();
+    expect(() =>
+      createSimulation("kubernetes-kubeadm-upgrade", "missing-scenario", "walkthrough", 1),
     ).toThrow();
   });
 

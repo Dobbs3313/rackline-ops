@@ -115,6 +115,53 @@ export function isVmNode(node: NodeState): boolean {
   return Boolean(node.hostServerId);
 }
 
+const STEADY_ACTIVITIES: ReadonlySet<string> = new Set([
+  "running",
+  "ready",
+  "idle",
+  "healthy",
+]);
+
+/**
+ * True when a bare-metal node carries a non-steady `NodeState.activity` string
+ * (such as an active admin shell session on that host). VM nodes (`hostServerId`)
+ * render their own VM activity pill and never trigger bare-metal admin focus.
+ */
+export function isNodeActiveFocus(node: NodeState): boolean {
+  if (isVmNode(node)) {
+    return false;
+  }
+  const act = node.activity?.trim();
+  if (!act) {
+    return false;
+  }
+  return !STEADY_ACTIVITIES.has(act.toLowerCase());
+}
+
+/**
+ * Format a concise, projector-readable activity label for a bare-metal node banner.
+ * Strips an optional leading "admin shell:" / "shell:" prefix because the badge renders
+ * a terminal prompt glyph alongside the text.
+ */
+export function formatActiveFocusLabel(node: NodeState, maxDetailChars = 34): string {
+  const raw = node.activity?.trim() ?? "";
+  if (!raw) {
+    return node.name;
+  }
+  const stripped = raw.replace(/^(?:admin\s+)?shell\s*:\s*/i, "").trim() || raw;
+  const detail =
+    stripped.length > maxDetailChars
+      ? `${stripped.slice(0, Math.max(8, maxDetailChars - 1)).trimEnd()}…`
+      : stripped;
+  return `${node.name} · ${detail}`;
+}
+
+export function hasCommandOperationLog(
+  snapshot: Pick<ClusterSnapshot, "operationLog"> | null | undefined,
+): boolean {
+  return Boolean(snapshot?.operationLog?.some((line) => line.kind === "command"));
+}
+
 export function isNodeFailedState(node: NodeState): boolean {
   return (
     node.lifecycle === "failed" ||
@@ -127,6 +174,8 @@ export function isNodeFailedState(node: NodeState): boolean {
  * Determine whether a node should show the cordoned amber hazard outline and
  * SchedulingDisabled tag. Control-plane and infra nodes have `schedulable === false`
  * even when idle/ready, so they only show as cordoned during an active update.
+ * Workers that are still `schedulable === true` (e.g. running pre-drain in-place
+ * steps) are not flagged as cordoned until marked unschedulable or cordoned/draining.
  * VM nodes use their activity tag and working outline rather than a Kubernetes
  * SchedulingDisabled cordon banner unless explicitly in lifecycle "cordoned".
  */
@@ -137,13 +186,20 @@ export function isNodeCordoned(node: NodeState): boolean {
   if (isVmNode(node)) {
     return node.lifecycle === "cordoned";
   }
-  if (ACTIVE_CORDONED_LIFECYCLES.has(node.lifecycle)) {
+  if (node.lifecycle === "cordoned" || node.lifecycle === "draining") {
     return true;
+  }
+  if (ACTIVE_CORDONED_LIFECYCLES.has(node.lifecycle)) {
+    return !node.schedulable;
   }
   if (node.role === "worker" && !node.schedulable) {
     return true;
   }
   return false;
+}
+
+function normalizeVersionString(version: string): string {
+  return version.trim().replace(/^v/i, "");
 }
 
 export function isNodeNewVersion(
@@ -154,13 +210,16 @@ export function isNodeNewVersion(
   if (!node.version) {
     return false;
   }
+  const normNode = normalizeVersionString(node.version);
   if (node.targetVersion) {
-    return node.version === node.targetVersion;
+    return normNode === normalizeVersionString(node.targetVersion);
   }
-  if (toVersion && node.version === toVersion && fromVersion !== toVersion) {
+  const normFrom = normalizeVersionString(fromVersion);
+  const normTo = normalizeVersionString(toVersion);
+  if (normTo && normNode === normTo && normFrom !== normTo) {
     return true;
   }
-  if (fromVersion && node.version !== fromVersion) {
+  if (normFrom && normNode !== normFrom) {
     return true;
   }
   return false;
@@ -197,6 +256,27 @@ export function pickAutoFollowNodeId(
   const byId = new Map<Id, NodeState>();
   for (const node of nodes) {
     byId.set(node.id, node);
+  }
+
+  // Bare-metal nodes with active focus (non-steady NodeState.activity, e.g. admin shell)
+  // take immediate priority so auto-follow tracks whichever server the admin is on.
+  const activeFocusNodes = nodes.filter((n) => isNodeActiveFocus(n));
+  if (activeFocusNodes.length > 0) {
+    for (let i = recentActiveOrder.length - 1; i >= 0; i--) {
+      const id = recentActiveOrder[i];
+      if (!id) continue;
+      const node = byId.get(id);
+      if (node && isNodeActiveFocus(node)) {
+        return id;
+      }
+    }
+    if (currentFollowId) {
+      const current = byId.get(currentFollowId);
+      if (current && isNodeActiveFocus(current)) {
+        return currentFollowId;
+      }
+    }
+    return activeFocusNodes[0]!.id;
   }
 
   if (currentFollowId) {
@@ -958,6 +1038,7 @@ export interface SafeViewportInsets {
 
 export interface CameraFramingOptions {
   hasOperationLog?: boolean;
+  hasCommandLog?: boolean;
   insets?: SafeViewportInsets;
 }
 
@@ -967,7 +1048,13 @@ export interface ActiveMoveEndpoint {
   toPending: boolean;
 }
 
-export function getDefaultSafeInsets(hasOperationLog = false): SafeViewportInsets {
+export function getDefaultSafeInsets(
+  hasOperationLog = false,
+  hasCommandLog = false,
+): SafeViewportInsets {
+  if (hasCommandLog) {
+    return { left: 0.205, right: 0.218, top: 0.065, bottom: 0.40 };
+  }
   return hasOperationLog
     ? { left: 0.205, right: 0.218, top: 0.065, bottom: 0.365 }
     : { left: 0.205, right: 0.218, top: 0.065, bottom: 0.285 };
@@ -1163,7 +1250,10 @@ export function computePresetCameraFraming(
       ? computeVmPlacements(layout, nodes)
       : undefined);
   const hasVms = Boolean(resolvedVmLayout && resolvedVmLayout.vms.length > 0);
-  const insets = options?.insets ?? getDefaultSafeInsets(options?.hasOperationLog ?? hasVms);
+  const hasCommandLog = Boolean(options?.hasCommandLog);
+  const insets =
+    options?.insets ??
+    getDefaultSafeInsets(options?.hasOperationLog ?? hasVms, hasCommandLog);
 
   if (preset === "room" || layout.racks.length === 0) {
     const box = buildRoomBoundingBox(layout, resolvedVmLayout);
@@ -1259,7 +1349,12 @@ export function computePresetCameraFraming(
       return frameBoxInSafeViewport(
         box,
         aspect,
-        { left: 0.205, right: 0.045, top: 0.065, bottom: 0.28 },
+        {
+          left: 0.205,
+          right: 0.045,
+          top: 0.065,
+          bottom: hasCommandLog ? Math.max(0.28, insets.bottom) : 0.28,
+        },
         -3,
         7,
         1.04,
@@ -1269,6 +1364,9 @@ export function computePresetCameraFraming(
   }
 
   if (!hasVms) {
+    if (hasCommandLog) {
+      return frameBoxInSafeViewport(box, aspect, insets, 6, 7, 1.06);
+    }
     return frameBox(box, aspect, 1.08, 6, 7, -0.18);
   }
   return frameBoxInSafeViewport(box, aspect, insets, 6, 7, 1.06);
@@ -1307,11 +1405,17 @@ export function computeNodeFollowFraming(
     box.expandByPoint(new THREE.Vector3(rack.centerX - minHalfW, box.min.y, box.min.z));
     box.expandByPoint(new THREE.Vector3(rack.centerX + minHalfW, box.max.y, box.max.z));
 
-    const insets = options?.insets ?? getDefaultSafeInsets(options?.hasOperationLog ?? true);
+    const insets =
+      options?.insets ??
+      getDefaultSafeInsets(
+        options?.hasOperationLog ?? true,
+        Boolean(options?.hasCommandLog),
+      );
     return frameBoxInSafeViewport(box, aspect, insets, 5, 6, 1.08);
   }
 
-  // Bare-metal Lesson 1 auto-follow stays as it is
+  // Bare-metal auto-follow (Lesson 1 keeps exact framing; command-terminal snapshots
+  // frame inside the safe viewport above the expanded terminal panel)
   const sp = layout.serverById.get(nodeId);
   if (!sp) return null;
 
@@ -1328,6 +1432,11 @@ export function computeNodeFollowFraming(
       POD_SHELF_Z + 0.55,
     ),
   );
+
+  if (options?.hasCommandLog) {
+    const insets = options.insets ?? getDefaultSafeInsets(true, true);
+    return frameBoxInSafeViewport(box, aspect, insets, 6, 6, 1.12);
+  }
 
   return frameBox(box, aspect, 1.22, 6, 6, -0.14);
 }
@@ -1348,12 +1457,20 @@ export function computeAutoFollowFraming(
   options?: CameraFramingOptions,
 ): CameraFraming | null {
   const vm = vmLayout?.vmById.get(nodeId);
+  const resolvedHasCmdLog = options?.hasCommandLog ?? hasCommandOperationLog(snapshot);
+  const resolvedHasOpLog = options?.hasOperationLog ?? Boolean(snapshot.operationLog);
+  const resolvedOptions: CameraFramingOptions = {
+    ...options,
+    hasOperationLog: resolvedHasOpLog,
+    hasCommandLog: resolvedHasCmdLog,
+  };
   if (!vm || !groupCarriesInstances || activeMoves.length === 0) {
-    return computeNodeFollowFraming(nodeId, layout, aspect, vmLayout, options);
+    return computeNodeFollowFraming(nodeId, layout, aspect, vmLayout, resolvedOptions);
   }
 
-  const hasOpLog = options?.hasOperationLog ?? Boolean(snapshot.operationLog);
-  const insets = options?.insets ?? getDefaultSafeInsets(hasOpLog);
+  const hasOpLog = resolvedHasOpLog;
+  const insets =
+    options?.insets ?? getDefaultSafeInsets(hasOpLog, resolvedHasCmdLog);
   const involvedServerIds = new Set<Id>([vm.hostServerId]);
   const involvedRackIds = new Set<Id>([vm.rackId]);
   let anyPending = false;

@@ -19,6 +19,8 @@ import {
   clamp01,
   formatClock,
   groupComponents,
+  hasCommandLogLines,
+  normalizeVersion,
   pluralize,
   resolveKeyAction,
   summarizeAlerts,
@@ -26,6 +28,7 @@ import {
   summarizeGroups,
   summarizeOperationLog,
   summarizeWorkloads,
+  type NodeComponentViewModel,
   type ScreenMode,
 } from "./viewModel";
 
@@ -136,9 +139,14 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   let leftPanelMode: PanelMode = "compact";
   let rightPanelMode: PanelMode = "compact";
   let opLogMode: PanelMode = "compact";
+  let opLogUserToggled = false;
+  let opLogIsTerminal = false;
   let workloadsCollapsed = false;
   let eventLogCollapsed = true;
   let decisionMinimized = false;
+  let commandDecisionId: Id = "";
+  let commandSelectedIndex = 0;
+  let commandOptionButtons: HTMLButtonElement[] = [];
   const collapsedComponentGroups = new Set<string>();
   const toggledLargeGroups = new Set<Id>();
   const decisionPrompts = new Map<Id, string>();
@@ -285,7 +293,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   leftToggleAllBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(leftToggleAllBtn, ev);
     if (!lastSnapshot) return;
-    const groups = groupComponents(lastSnapshot.components, lastSnapshot.toVersion);
+    const groups = groupComponents(lastSnapshot.components, lastSnapshot.toVersion, lastSnapshot.nodes);
     const anyExpanded = groups.some((g) => !collapsedComponentGroups.has(g.name));
     if (anyExpanded) {
       for (const g of groups) collapsedComponentGroups.add(g.name);
@@ -438,8 +446,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   const opLogTitleIcon = createIcon("terminal");
   const opLogTitleText = el("span", "op-log-title", "Operation Log");
   const opLogCountBadge = el("span", "ui-badge ui-mono", "0 lines");
+  const opLogWarningBadge = makeBadge("warning", "0 warnings", STATUS_COLORS.cordoned, "ui-hidden");
   const opLogErrorBadge = makeBadge("error", "0 errors", STATUS_COLORS.failed, "ui-hidden");
-  opLogTitleGroup.append(opLogTitleIcon, opLogTitleText, opLogCountBadge, opLogErrorBadge);
+  opLogTitleGroup.append(opLogTitleIcon, opLogTitleText, opLogCountBadge, opLogWarningBadge, opLogErrorBadge);
 
   const opLogActions = el("div", "hud-panel-actions");
   const opLogExpandBtn = el("button", "ui-btn ui-btn-compact");
@@ -471,6 +480,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   }
 
   function toggleOpLogExpand(): void {
+    opLogUserToggled = true;
     opLogMode = opLogMode === "expanded" ? "compact" : "expanded";
     syncOpLogMode();
     const box = opLogList as unknown as { scrollTop?: number; scrollHeight?: number };
@@ -486,6 +496,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
   opLogCollapseBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(opLogCollapseBtn, ev);
+    opLogUserToggled = true;
     opLogMode = opLogMode === "collapsed" ? "compact" : "collapsed";
     syncOpLogMode();
   });
@@ -900,7 +911,8 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     topOperationBadge.classList.toggle("ui-hidden", !opLabel);
 
     versionValue.textContent = `${snapshot.fromVersion} → ${snapshot.toVersion}`;
-    const reportedComplete = snapshot.clusterVersion === snapshot.toVersion;
+    const reportedComplete =
+      normalizeVersion(snapshot.clusterVersion) === normalizeVersion(snapshot.toVersion);
     reportedBadge.replaceChildren(
       createIcon(reportedComplete ? "check" : "info"),
       el("span", undefined, `Reported ${snapshot.clusterVersion}`),
@@ -934,7 +946,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     leftVocabBadge.textContent = compVocabPlural;
 
     const summary = summarizeControlPlane(snapshot);
-    const groups = groupComponents(snapshot.components, snapshot.toVersion);
+    const groups = groupComponents(snapshot.components, snapshot.toVersion, snapshot.nodes);
     const key = JSON.stringify([
       summary.assessmentLabel,
       summary.reportedVersion,
@@ -1134,6 +1146,16 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
           n.progressPct ?? -1,
           n.podCount,
           n.cpuText,
+          ...n.components.map((c) => [
+            c.id,
+            c.name,
+            c.version,
+            c.isTargetVersion,
+            c.available,
+            c.progressing,
+            c.degraded,
+            c.message ?? "",
+          ]),
         ]),
       ]),
     ]);
@@ -1143,6 +1165,22 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
     const hostLabel = snapshot.vocabulary.host ?? "host";
     const fragments = document.createDocumentFragment();
+
+    const buildNodeComponentPill = (comp: NodeComponentViewModel): HTMLElement => {
+      const pill = el("span", "node-comp-pill ui-mono");
+      pill.style.borderColor = comp.statusColor;
+      const iconSpan = el("span", "node-comp-icon");
+      iconSpan.style.color = comp.statusColor;
+      iconSpan.appendChild(createIcon(comp.statusIcon));
+      const nameSpan = el("span", "node-comp-name", comp.name);
+      const verSpan = el("span", "node-comp-ver", comp.version);
+      verSpan.style.color = comp.statusColor;
+      pill.append(iconSpan, nameSpan, verSpan);
+      pill.title = comp.message
+        ? `${comp.name} ${comp.version} — ${comp.message}`
+        : `${comp.name} ${comp.version}`;
+      return pill;
+    };
 
     const buildGroupCard = (group: (typeof groups)[number], collapsibleTable: boolean): HTMLElement => {
       const card = el("div", "pool-card");
@@ -1230,6 +1268,30 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
       card.appendChild(header);
 
+      const nodesWithComponents = group.nodes.filter((n) => n.components.length > 0);
+      if (nodesWithComponents.length > 0) {
+        const compactSummary = el("div", "node-comp-compact-summary");
+        for (const rowVm of nodesWithComponents) {
+          const item = el("div", "node-comp-compact-item");
+          const itemHead = el("div", "node-comp-compact-head");
+          const leftInfo = el("span", "node-name-cell");
+          const dot = el("span", "node-led-dot");
+          dot.style.backgroundColor = rowVm.ledColor;
+          leftInfo.append(dot, el("span", "ui-mono", rowVm.node.name));
+          const verEl = el("span", "node-comp-node-ver ui-mono", rowVm.versionText);
+          verEl.style.color = rowVm.isTargetVersion ? STATUS_COLORS.newVersion : STATUS_COLORS.oldVersion;
+          itemHead.append(leftInfo, verEl);
+
+          const pillsWrap = el("div", "node-comp-pills");
+          for (const comp of rowVm.components) {
+            pillsWrap.appendChild(buildNodeComponentPill(comp));
+          }
+          item.append(itemHead, pillsWrap);
+          compactSummary.appendChild(item);
+        }
+        card.appendChild(compactSummary);
+      }
+
       if (!isTableExpanded) {
         card.classList.add("pool-card-minimized");
         return card;
@@ -1252,7 +1314,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         const dot = el("span", "node-led-dot");
         dot.style.backgroundColor = rowVm.ledColor;
         dot.title = `Power: ${rowVm.node.power}, Health LED: ${rowVm.node.healthLed}`;
-        nameWrap.append(dot, el("span", "ui-mono", rowVm.node.name));
+        const nameText = el("span", "ui-mono", rowVm.node.name);
+        nameText.title = rowVm.node.name;
+        nameWrap.append(dot, nameText);
         if (rowVm.cordoned) {
           const cordonWrap = el("span");
           cordonWrap.title = "Unschedulable";
@@ -1305,6 +1369,19 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
         tr.append(nameTd, assessTd, phaseTd, verTd);
         tbody.appendChild(tr);
+
+        if (rowVm.components.length > 0) {
+          const compTr = el("tr", "node-comp-row");
+          const compTd = el("td", "node-comp-cell");
+          compTd.setAttribute("colspan", "4");
+          const pillsWrap = el("div", "node-comp-pills");
+          for (const comp of rowVm.components) {
+            pillsWrap.appendChild(buildNodeComponentPill(comp));
+          }
+          compTd.appendChild(pillsWrap);
+          compTr.appendChild(compTd);
+          tbody.appendChild(compTr);
+        }
       }
 
       table.append(thead, tbody);
@@ -1526,29 +1603,74 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     workloadsGrid.replaceChildren(fragments);
   }
 
+  function syncCommandOptionSelection(scrollIntoView = false): void {
+    commandOptionButtons.forEach((btn, idx) => {
+      const selected = idx === commandSelectedIndex;
+      btn.classList.toggle("decision-option-selected", selected);
+      btn.setAttribute("aria-selected", String(selected));
+      if (selected && scrollIntoView && typeof btn.scrollIntoView === "function") {
+        btn.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+
   function renderDecision(snapshot: ClusterSnapshot): void {
     const decision = snapshot.pendingDecision;
     if (!decision) {
       lastDecisionKey = "";
       decisionMinimized = false;
+      commandDecisionId = "";
+      commandSelectedIndex = 0;
+      commandOptionButtons = [];
       decisionDialog.classList.add("ui-hidden");
-      decisionDialog.classList.remove("decision-dialog-minimized");
+      decisionDialog.classList.remove("decision-dialog-minimized", "decision-dialog-command");
       return;
     }
 
+    const isCommandStyle = decision.style === "command";
     decisionPrompts.set(decision.id, decision.prompt);
-    const key = JSON.stringify([decision.id, decision.prompt, decision.options, decisionMinimized]);
+
+    if (isCommandStyle) {
+      if (decision.id !== commandDecisionId) {
+        commandDecisionId = decision.id;
+        commandSelectedIndex = 0;
+      } else if (commandSelectedIndex >= decision.options.length) {
+        commandSelectedIndex = Math.max(0, decision.options.length - 1);
+      }
+    } else {
+      commandDecisionId = "";
+      commandSelectedIndex = 0;
+      commandOptionButtons = [];
+    }
+
+    const key = JSON.stringify([
+      decision.id,
+      decision.prompt,
+      decision.style ?? "choice",
+      decision.shellPrompt ?? "",
+      decision.options,
+      decisionMinimized,
+    ]);
     decisionDialog.classList.remove("ui-hidden");
     decisionDialog.classList.toggle("decision-dialog-minimized", decisionMinimized);
+    decisionDialog.classList.toggle("decision-dialog-command", isCommandStyle);
 
-    if (key === lastDecisionKey) return;
+    if (key === lastDecisionKey) {
+      if (isCommandStyle) {
+        syncCommandOptionSelection();
+      }
+      return;
+    }
     lastDecisionKey = key;
 
     const header = el("div", "decision-header");
     const badge = el("span", "decision-badge");
-    badge.append(createIcon("warning"), el("span", undefined, "Admin Decision Required"));
+    badge.append(
+      createIcon(isCommandStyle ? "terminal" : "warning"),
+      el("span", undefined, isCommandStyle ? "Admin Command Required" : "Admin Decision Required"),
+    );
 
-    const toggleBtn = el("button", "ui-btn ui-btn-compact", decisionMinimized ? "Show Decision" : "Peek Cluster");
+    const toggleBtn = el("button", "ui-btn ui-btn-compact decision-peek-btn", decisionMinimized ? "Show Decision" : "Peek Cluster");
     toggleBtn.type = "button";
     toggleBtn.addEventListener("click", (ev) => {
       blurOnMouseClick(toggleBtn, ev);
@@ -1559,26 +1681,84 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
     const body = el("div", "decision-body");
     const promptEl = el("h2", "decision-prompt", decision.prompt);
-    const optionsWrap = el("div", "decision-options");
 
-    decision.options.forEach((opt, index) => {
-      const btn = el("button", "decision-option-btn");
-      btn.type = "button";
-      const num = el("span", "decision-option-num ui-mono", String(index + 1));
-      const textWrap = el("div", "decision-option-text");
-      textWrap.appendChild(el("span", "decision-option-label", opt.label));
-      if (opt.detail) {
-        textWrap.appendChild(el("span", "decision-option-detail", opt.detail));
-      }
-      btn.append(num, textWrap);
-      btn.addEventListener("click", (ev) => {
-        blurOnMouseClick(btn, ev);
-        cb.onAction({ type: "choose", decisionId: decision.id, optionId: opt.id });
+    if (isCommandStyle) {
+      const terminalFrame = el("div", "decision-terminal-frame");
+      const shellBar = el("div", "decision-shell-bar");
+      const promptText = decision.shellPrompt?.trim() || "$";
+      shellBar.append(
+        el("span", "decision-shell-prompt ui-mono", promptText),
+        el("span", "decision-shell-hint", `↑/↓ select · Enter run · 1–${Math.min(5, decision.options.length)} pick`),
+      );
+
+      const optionsWrap = el("div", "decision-options decision-command-options");
+      optionsWrap.setAttribute("role", "listbox");
+      optionsWrap.setAttribute("aria-label", "Command options");
+      const nextButtons: HTMLButtonElement[] = [];
+
+      decision.options.forEach((opt, index) => {
+        const btn = el("button", "decision-option-btn decision-command-btn");
+        btn.type = "button";
+        btn.setAttribute("role", "option");
+        btn.setAttribute("data-option-index", String(index));
+
+        const num = el("span", "decision-option-num ui-mono", String(index + 1));
+        const textWrap = el("div", "decision-option-text");
+        const cmdLine = el("div", "decision-command-line ui-mono");
+        cmdLine.append(
+          el("span", "decision-command-caret", "$"),
+          el("span", "decision-command-label", opt.label),
+        );
+        textWrap.appendChild(cmdLine);
+        if (opt.detail) {
+          textWrap.appendChild(el("span", "decision-option-detail", opt.detail));
+        }
+        btn.append(num, textWrap);
+        btn.addEventListener("mouseenter", () => {
+          commandSelectedIndex = index;
+          syncCommandOptionSelection();
+        });
+        btn.addEventListener("focus", () => {
+          commandSelectedIndex = index;
+          syncCommandOptionSelection();
+        });
+        btn.addEventListener("click", (ev) => {
+          blurOnMouseClick(btn, ev);
+          commandSelectedIndex = index;
+          syncCommandOptionSelection();
+          cb.onAction({ type: "choose", decisionId: decision.id, optionId: opt.id });
+        });
+        nextButtons.push(btn);
+        optionsWrap.appendChild(btn);
       });
-      optionsWrap.appendChild(btn);
-    });
 
-    body.append(promptEl, optionsWrap);
+      commandOptionButtons = nextButtons;
+      syncCommandOptionSelection();
+      terminalFrame.append(shellBar, optionsWrap);
+      body.append(promptEl, terminalFrame);
+    } else {
+      const optionsWrap = el("div", "decision-options");
+
+      decision.options.forEach((opt, index) => {
+        const btn = el("button", "decision-option-btn");
+        btn.type = "button";
+        const num = el("span", "decision-option-num ui-mono", String(index + 1));
+        const textWrap = el("div", "decision-option-text");
+        textWrap.appendChild(el("span", "decision-option-label", opt.label));
+        if (opt.detail) {
+          textWrap.appendChild(el("span", "decision-option-detail", opt.detail));
+        }
+        btn.append(num, textWrap);
+        btn.addEventListener("click", (ev) => {
+          blurOnMouseClick(btn, ev);
+          cb.onAction({ type: "choose", decisionId: decision.id, optionId: opt.id });
+        });
+        optionsWrap.appendChild(btn);
+      });
+
+      body.append(promptEl, optionsWrap);
+    }
+
     decisionDialog.replaceChildren(header, body);
   }
 
@@ -1680,19 +1860,45 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     const rawLog = snapshot.operationLog;
     if (!rawLog) {
       opLogPanel.classList.add("ui-hidden");
+      opLogPanel.classList.remove("op-log-terminal");
+      opLogIsTerminal = false;
       lastOpLogCount = -1;
       lastOpLogKey = "";
       return;
     }
 
     opLogPanel.classList.remove("ui-hidden");
+    const isTerminal = hasCommandLogLines(rawLog);
+    opLogPanel.classList.toggle("op-log-terminal", isTerminal);
+    if (isTerminal !== opLogIsTerminal) {
+      opLogIsTerminal = isTerminal;
+      if (!opLogUserToggled) {
+        opLogMode = isTerminal || currentMode === "challenge" ? "expanded" : "compact";
+        syncOpLogMode();
+      }
+    }
+
     const opName = snapshot.vocabulary.operation;
-    const titleLabel = opName ? `${opName} Log` : "Operation Log";
+    const titleLabel = isTerminal
+      ? opName
+        ? `${opName} Terminal`
+        : "Admin Terminal"
+      : opName
+        ? `${opName} Log`
+        : "Operation Log";
     opLogTitleText.textContent = titleLabel;
 
     const rows = summarizeOperationLog(rawLog);
+    const warningCount = rows.filter((r) => r.level === "warning").length;
     const errorCount = rows.filter((r) => r.level === "error").length;
     opLogCountBadge.textContent = `${rows.length} line${rows.length === 1 ? "" : "s"}`;
+    opLogWarningBadge.classList.toggle("ui-hidden", warningCount === 0);
+    if (warningCount > 0) {
+      opLogWarningBadge.replaceChildren(
+        createIcon("warning"),
+        el("span", undefined, `${warningCount} warning${warningCount === 1 ? "" : "s"}`),
+      );
+    }
     opLogErrorBadge.classList.toggle("ui-hidden", errorCount === 0);
     if (errorCount > 0) {
       opLogErrorBadge.replaceChildren(
@@ -1701,8 +1907,22 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       );
     }
 
+    const head = rows[0];
     const tail = rows[rows.length - 1];
-    const nextKey = `${titleLabel}|${rows.length}|${errorCount}|${tail?.atText ?? ""}|${tail?.text ?? ""}`;
+    const nextKey = [
+      titleLabel,
+      isTerminal,
+      rows.length,
+      warningCount,
+      errorCount,
+      head?.atText ?? "",
+      head?.text ?? "",
+      tail?.atText ?? "",
+      tail?.kind ?? "",
+      tail?.shellPrompt ?? "",
+      tail?.level ?? "",
+      tail?.text ?? "",
+    ].join("|");
     if (nextKey === lastOpLogKey && lastOpLogCount === rows.length) {
       return;
     }
@@ -1715,17 +1935,33 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     } else {
       // Oldest at top, newest at bottom so fresh streaming lines stay visible at the bottom.
       for (const rowVm of rows) {
-        const rowEl = el(
-          "div",
-          `op-log-line${rowVm.level === "error" ? " op-log-line-error" : rowVm.level === "warning" ? " op-log-line-warning" : ""}`,
-        );
-        if (rowVm.level === "error" || rowVm.level === "warning") {
-          const iconWrap = el("span", "op-log-level-icon");
-          iconWrap.appendChild(createIcon(rowVm.icon));
-          rowEl.appendChild(iconWrap);
+        const levelClass =
+          rowVm.level === "error"
+            ? " op-log-line-error"
+            : rowVm.level === "warning"
+              ? " op-log-line-warning"
+              : "";
+        const kindClass =
+          rowVm.kind === "command"
+            ? " op-log-line-command"
+            : rowVm.kind === "output"
+              ? " op-log-line-output"
+              : "";
+        const rowEl = el("div", `op-log-line${kindClass}${levelClass}`);
+
+        if (rowVm.kind === "command") {
+          rowEl.appendChild(el("span", "op-log-clock", rowVm.atText));
+          rowEl.appendChild(el("span", "op-log-prompt", rowVm.shellPrompt ?? "$"));
+          rowEl.appendChild(el("span", "op-log-command-text", rowVm.text));
+        } else {
+          if (rowVm.level === "error" || rowVm.level === "warning") {
+            const iconWrap = el("span", "op-log-level-icon");
+            iconWrap.appendChild(createIcon(rowVm.icon));
+            rowEl.appendChild(iconWrap);
+          }
+          rowEl.appendChild(el("span", "op-log-clock", rowVm.atText));
+          rowEl.appendChild(el("span", "op-log-text", rowVm.text));
         }
-        rowEl.appendChild(el("span", "op-log-clock", rowVm.atText));
-        rowEl.appendChild(el("span", "op-log-text", rowVm.text));
         fragments.appendChild(rowEl);
       }
     }
@@ -1877,7 +2113,17 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     const tagName = target?.tagName?.toUpperCase() ?? "";
     const isTypingTarget =
       tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT" || Boolean(target?.isContentEditable);
-    const hasDecisionFocus = Boolean(target && decisionDialog.contains(target) && tagName === "BUTTON");
+
+    const activeCommandDecision =
+      screen === "run" &&
+      !decisionMinimized &&
+      lastSnapshot?.pendingDecision?.style === "command"
+        ? lastSnapshot.pendingDecision
+        : null;
+
+    const isDecisionButton = Boolean(target && decisionDialog.contains(target) && tagName === "BUTTON");
+    const isPeekButton = Boolean(isDecisionButton && target?.classList.contains("decision-peek-btn"));
+    const hasDecisionFocus = activeCommandDecision ? isPeekButton : isDecisionButton;
 
     const activeLesson = lessons.find((l) => l.id === titleSelectedLessonId && l.available);
     const scenarios = screen === "title" ? activeLesson?.scenarios ?? [] : currentLesson?.scenarios ?? [];
@@ -1893,6 +2139,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       hasDecisionFocus,
       isTypingTarget,
       scenarios,
+      commandDecisionOptionCount: activeCommandDecision ? activeCommandDecision.options.length : 0,
     });
 
     if (!action) return;
@@ -1941,6 +2188,31 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         renderScenarioSelect();
         cb.onSelectScenario(action.scenarioId);
         break;
+      case "decision-move":
+        if (activeCommandDecision && activeCommandDecision.options.length > 0) {
+          const len = activeCommandDecision.options.length;
+          commandSelectedIndex = ((commandSelectedIndex + action.delta) % len + len) % len;
+          syncCommandOptionSelection(true);
+        }
+        break;
+      case "decision-confirm":
+        if (activeCommandDecision) {
+          const chosen = activeCommandDecision.options[commandSelectedIndex];
+          if (chosen) {
+            cb.onAction({ type: "choose", decisionId: activeCommandDecision.id, optionId: chosen.id });
+          }
+        }
+        break;
+      case "decision-pick":
+        if (activeCommandDecision) {
+          const chosen = activeCommandDecision.options[action.index];
+          if (chosen) {
+            commandSelectedIndex = action.index;
+            syncCommandOptionSelection();
+            cb.onAction({ type: "choose", decisionId: activeCommandDecision.id, optionId: chosen.id });
+          }
+        }
+        break;
     }
   };
 
@@ -1985,7 +2257,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     },
 
     startRun(lesson: LessonDefinition, mode: Mode, scenarioId: Id): void {
-      const isFreshRun = screen === "title" || currentMode !== mode;
+      const isFreshRun = screen === "title" || currentMode !== mode || currentLesson?.id !== lesson.id;
       currentLesson = lesson;
       currentMode = mode;
       currentScenarioId = scenarioId;
@@ -1996,10 +2268,15 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         leftPanelMode = mode === "walkthrough" ? "compact" : "expanded";
         rightPanelMode = mode === "walkthrough" ? "compact" : "expanded";
         opLogMode = mode === "walkthrough" ? "compact" : "expanded";
+        opLogUserToggled = false;
         syncLeftPanelMode();
         syncRightPanelMode();
         syncOpLogMode();
       }
+      opLogIsTerminal = false;
+      commandDecisionId = "";
+      commandSelectedIndex = 0;
+      commandOptionButtons = [];
       eventLog.length = 0;
       lastEventLogVersion = -1;
       decisionPrompts.clear();
@@ -2014,6 +2291,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       lastDecisionKey = "";
       lastScenarioSelectKey = "";
       opLogPanel.classList.add("ui-hidden");
+      opLogPanel.classList.remove("op-log-terminal");
       renderEventLog();
       renderScenarioSelect();
       setScreen("run");
