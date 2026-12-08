@@ -74,6 +74,9 @@ export interface NodeState {
   healthLed: HealthLed;
   capacityCpu: number;
   allocatedCpu: number;
+  /** Memory, for lessons where it limits placement (guest VMs need room on a migration target). */
+  capacityMemoryGiB?: number;
+  allocatedMemoryGiB?: number;
   /** Set when this node is a VM: the physical server (hypervisor host) it runs on. */
   hostServerId?: Id;
   zone?: string; // availability zone
@@ -99,6 +102,12 @@ export interface PodState {
   phase: PodPhase;
   /** Why a pending instance can't run, e.g. "insufficient resources: memory". */
   reason?: string;
+  /**
+   * Set while this pod's guest VM is live-migrating (OpenShift Virtualization / KubeVirt). The pod
+   * stays "running" on nodeId — the VM keeps serving — until the migration succeeds, then nodeId
+   * becomes the target. Id of the matching MigrationState in ClusterSnapshot.migrations.
+   */
+  migrationId?: Id;
 }
 
 /** Kubernetes PodDisruptionBudget-style rule; other platforms map onto it. */
@@ -118,6 +127,52 @@ export interface WorkloadState {
   sloTarget?: number; // 0..1 availability target, used by challenge scoring
   /** When the workload was created; workloads newer than a restored backup disappear. */
   createdAtSimSeconds?: number;
+  memoryPerReplicaGiB?: number;
+  /** Set when this workload is one guest virtual machine (replicas = 1, its pod is the virt-launcher pod). */
+  vm?: VirtualMachineInfo;
+}
+
+/**
+ * A guest VM that runs inside a pod on a Kubernetes node (OpenShift Virtualization / KubeVirt).
+ * Not the same thing as NodeState.hostServerId, which marks a *node* that is itself a VM (BOSH).
+ */
+export interface VirtualMachineInfo {
+  /** What happens when its node is drained. */
+  evictionStrategy: "LiveMigrate" | "LiveMigrateIfPossible" | "External" | "None";
+  /** The VMI's LiveMigratable condition. */
+  liveMigratable: boolean;
+  /** When not migratable: the condition reason and message, verbatim (e.g. "DisksNotLiveMigratable"). */
+  notMigratableReason?: string;
+  notMigratableMessage?: string;
+  /** VM printableStatus as `oc get vm` shows it, e.g. "Running", "Migrating", "Stopped", "Starting". */
+  status: string;
+  runStrategy?: "Always" | "RerunOnFailure" | "Manual" | "Halted";
+  /** True while it still runs in a virt-launcher pod from before the OpenShift Virtualization update. */
+  launcherOutdated?: boolean;
+  /** Guest OS label for display, e.g. "RHEL 9", "Windows Server 2022". */
+  guestOs?: string;
+  /** Disk access mode, shown in the VM panel: RWX disks can live-migrate, RWO disks can't. */
+  storageAccessMode?: "ReadWriteMany" | "ReadWriteOnce";
+  /** Completed live migrations in the last 24 h (KubeVirtVMIExcessiveMigrations fires at 12). */
+  migrationsLast24h?: number;
+}
+
+/** OpenShift Virtualization VirtualMachineInstanceMigration (oc get vmim). */
+export interface MigrationState {
+  id: Id;
+  name: string; // e.g. "kubevirt-evacuation-7x2kq", "kubevirt-workload-update-…", "kubevirt-migrate-vm-…"
+  workloadId: Id; // the VM workload
+  podId: Id; // its virt-launcher pod on the source node
+  sourceNodeId: Id;
+  targetNodeId?: Id; // set once the target pod is scheduled
+  /** Exact VMIM phase: Pending, Scheduling, Scheduled, PreparingTarget, TargetReady, Running, Succeeded, Failed. */
+  phase: string;
+  /** 0..1 share of guest memory copied, while phase is "Running". */
+  progress: number;
+  trigger: "evacuation" | "workload-update" | "manual";
+  startedAtSimSeconds: number;
+  finishedAtSimSeconds?: number;
+  failureReason?: string; // verbatim, e.g. "Live migration stuck for 150 seconds and has been aborted"
 }
 
 /** A control-plane component: OpenShift ClusterOperator, Cloud Foundry BOSH job, ... */
@@ -225,6 +280,8 @@ export interface ClusterSnapshot {
   certificates?: CertificateState[];
   /** TLS trust relationships to draw between nodes (certificate rotation lessons). */
   trustLinks?: TrustLink[];
+  /** Live migrations: in-flight ones plus recently finished ones (OpenShift Virtualization lessons). */
+  migrations?: MigrationState[];
 }
 
 export interface CertificateState {
@@ -374,6 +431,7 @@ export interface MachineSpec {
   formFactor: FormFactor;
   model: string;
   capacityCpu: number;
+  capacityMemoryGiB?: number;
   hostServerId?: Id; // the HostSpec this VM runs on
   zone?: string;
 }
@@ -398,6 +456,9 @@ export interface WorkloadSpec {
   disruption?: DisruptionRule;
   colorIndex: number;
   sloTarget?: number;
+  memoryPerReplicaGiB?: number;
+  /** A guest VM (OpenShift Virtualization): replicas must be 1. */
+  vm?: VirtualMachineInfo;
 }
 
 export interface ClusterSpec {
