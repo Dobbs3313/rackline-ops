@@ -10,6 +10,28 @@ export const CERT_ROTATION_LESSON: LessonDefinition = {
     "(Jammy 1.9073): Certificates page & om CLI inspection, Standard CA Procedure (3 Apply Changes in place), " +
     "leaf-only and Gorouter rotations, SafetyViolations, Services TLS CA exclusion, and expired-CA recovery.",
   available: true,
+  catalog: {
+    platform: "Cloud Foundry",
+    activity: "certificates",
+    level: "Advanced",
+    minutes: 3,
+    objectives: [
+      "Identify which certificates exist, how long each lives, and which rotation procedure applies to each",
+      "Find expiring certificates using the Certificates page (Rotation Status), the API, and om expiring-certificates",
+      "Run the Standard CA Procedure in order across three Apply Changes: trust both CAs, switch signer and reissue leaves, then drop the old CA",
+      "Rotate leaf-only certificates and configurable Gorouter certificates, including updating the load balancer",
+      "Understand SafetyViolations, why /services/tls_ca is excluded (Maestro procedure), and why letting CAs expire breaks rotation",
+      "Know that rotations update VMs in place on current stemcells and must be completed before starting an upgrade",
+    ],
+    skills: [
+      "Root CA rotation",
+      "Leaf certificates",
+      "om CLI",
+      "Maestro",
+      "SafetyViolations",
+      "Gorouter TLS",
+    ],
+  },
   scenarios: [
     {
       id: "whats-expiring",

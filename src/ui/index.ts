@@ -12,6 +12,7 @@ import {
   type UICallbacks,
   type UIController,
 } from "../core/contracts";
+import { createCatalogController } from "./catalog";
 import { createIcon, type UiIconName } from "./icons";
 import "./styles.css";
 import {
@@ -148,9 +149,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   // State
   let screen: ScreenMode = "title";
   let lessons: LessonDefinition[] = [];
-  let titleSelectedLessonId: Id = "";
-  let titleSelectedMode: Mode = "walkthrough";
-  let titleSelectedScenarioId: Id = "";
+  let hasRunToReturnTo = false;
 
   let currentLesson: LessonDefinition | null = null;
   let currentMode: Mode = "walkthrough";
@@ -207,6 +206,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   // ---------------------------------------------------------------------------
   const titleScreen = el("section", "title-screen ui-hidden");
   titleScreen.setAttribute("aria-label", "Lesson Selection");
+  const catalog = createCatalogController(titleScreen, {
+    sourceUrl: SOURCE_URL,
+    onStartLesson: (lessonId, mode, scenarioId) => cb.onStartLesson(lessonId, mode, scenarioId),
+    onToggleFullscreen: () => {
+      void toggleFullscreen();
+    },
+  });
 
   const hudLayer = el("div", "hud-layer ui-hidden");
   hudLayer.setAttribute("aria-label", "Simulation Controls and Status");
@@ -774,6 +780,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     );
     fullscreenBtn.classList.toggle("ui-btn-active", isFs);
     fullscreenBtn.setAttribute("aria-pressed", String(isFs));
+    catalog.syncFullscreen(isFs);
   }
 
   async function toggleFullscreen(): Promise<void> {
@@ -794,214 +801,6 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     } finally {
       syncFullscreenButton();
     }
-  }
-
-  function renderTitleScreen(): void {
-    const container = el("div", "title-container");
-
-    const header = el("header", "title-header");
-    const headerLeft = el("div");
-    headerLeft.append(
-      el("div", "title-eyebrow", "Interactive Data Center Learning Game · Working Title"),
-      el("h1", "title-heading", "Rackline Ops: Platform Operations Simulator"),
-      el(
-        "p",
-        "title-subtitle",
-        "Watch or operate realistic platform upgrades and failure drills across bare-metal servers and virtual machines.",
-      ),
-    );
-    const fsBtnTitle = el("button", "ui-btn");
-    fsBtnTitle.type = "button";
-    fsBtnTitle.append(createIcon("fullscreen"), el("span", undefined, "Fullscreen"), el("kbd", "ui-kbd", "F"));
-    fsBtnTitle.addEventListener("click", (ev) => {
-      blurOnMouseClick(fsBtnTitle, ev);
-      void toggleFullscreen();
-    });
-    const sourceLink = el("a", "ui-btn title-source-link");
-    sourceLink.href = SOURCE_URL;
-    sourceLink.target = "_blank";
-    sourceLink.rel = "noopener noreferrer";
-    sourceLink.title = "Open source under the MIT License (opens GitHub in a new tab)";
-    sourceLink.append(
-      createIcon("link"),
-      el("span", undefined, "Source on GitHub"),
-      el("span", "title-source-license", "MIT"),
-    );
-    const headerActions = el("div", "title-header-actions");
-    headerActions.append(sourceLink, fsBtnTitle);
-    header.append(headerLeft, headerActions);
-    container.appendChild(header);
-
-    // Lessons section
-    const lessonsSection = el("section");
-    lessonsSection.appendChild(el("h2", "title-section-label", "1. Choose a Lesson"));
-    const lessonsGrid = el("div", "title-lessons-grid");
-
-    for (const lesson of lessons) {
-      const selected = lesson.id === titleSelectedLessonId && lesson.available;
-      const card = el(
-        "button",
-        `lesson-card${selected ? " lesson-card-selected" : ""}${lesson.available ? "" : " lesson-card-disabled"}`,
-      );
-      card.type = "button";
-      card.disabled = !lesson.available;
-      if (!lesson.available) {
-        card.setAttribute("aria-disabled", "true");
-      }
-
-      const topRow = el("div", "lesson-card-top");
-      topRow.appendChild(el("span", "ui-badge", lesson.platformId.toUpperCase()));
-      if (lesson.available) {
-        topRow.appendChild(
-          makeBadge(selected ? "check" : "layers", selected ? "Selected" : "Available", selected ? STATUS_COLORS.newVersion : undefined),
-        );
-      } else {
-        topRow.appendChild(makeBadge("lock", "Coming soon", STATUS_COLORS.cordoned));
-      }
-
-      const title = el("h3", "lesson-card-title", lesson.title);
-      const summary = el("p", "lesson-card-summary", lesson.summary);
-      summary.title = lesson.summary;
-      card.append(topRow, title, summary);
-      if (lesson.available) {
-        const meta = el("div", "lesson-card-meta");
-        const hostCount = lesson.cluster.hosts?.length ?? 0;
-        const hasHostVms = hostCount > 0 || lesson.cluster.machines.some((m) => Boolean(m.hostServerId));
-        const machineWord = hasHostVms ? "VMs" : "servers";
-        const hostText = hostCount > 0 ? `${hostCount} hosts · ` : "";
-        const guestVmCount = lesson.cluster.workloads.filter((w) => Boolean(w.vm)).length;
-        meta.append(
-          el("span", "ui-mono", `${lesson.cluster.fromVersion} → ${lesson.cluster.toVersion}`),
-          el("span", undefined, `· ${hostText}${lesson.cluster.machines.length} ${machineWord}`),
-        );
-        if (guestVmCount > 0) {
-          meta.appendChild(el("span", undefined, `· ${guestVmCount} VMs`));
-        }
-        meta.appendChild(el("span", undefined, `· ${lesson.scenarios.length} scenarios`));
-        card.appendChild(meta);
-      }
-      if (lesson.available) {
-        card.addEventListener("click", () => {
-          titleSelectedLessonId = lesson.id;
-          if (!lesson.scenarios.some((s) => s.id === titleSelectedScenarioId)) {
-            titleSelectedScenarioId = lesson.scenarios[0]?.id ?? "";
-          }
-          renderTitleScreen();
-        });
-      }
-      lessonsGrid.appendChild(card);
-    }
-    lessonsSection.appendChild(lessonsGrid);
-    container.appendChild(lessonsSection);
-
-    const activeLesson = lessons.find((l) => l.id === titleSelectedLessonId && l.available) ?? null;
-
-    // Mode & Scenario Configuration
-    const configGrid = el("div", "title-config-grid");
-
-    const modePanel = el("section", "title-panel");
-    modePanel.appendChild(el("h2", "title-section-label", "2. Choose Mode"));
-    const modeList = el("div", "mode-list");
-
-    const modes: { id: Mode; title: string; tag: string; desc: string }[] = [
-      {
-        id: "walkthrough",
-        title: "Walkthrough",
-        tag: "Presenter",
-        desc: "Guided mode with step controls, large projector captions, and live glossary callouts.",
-      },
-      {
-        id: "challenge",
-        title: "Challenge",
-        tag: "Scored",
-        desc: "Operate the upgrade yourself. Protect workload SLOs, resolve stalls, and review your debrief.",
-      },
-    ];
-
-    for (const m of modes) {
-      const selected = titleSelectedMode === m.id;
-      const btn = el("button", `mode-card${selected ? " mode-card-selected" : ""}`);
-      btn.type = "button";
-      const head = el("div", "mode-card-title");
-      head.append(
-        el("span", undefined, m.title),
-        makeBadge(selected ? "check" : "info", m.tag, selected ? STATUS_COLORS.newVersion : undefined),
-      );
-      btn.append(head, el("div", "mode-card-desc", m.desc));
-      btn.addEventListener("click", () => {
-        titleSelectedMode = m.id;
-        renderTitleScreen();
-      });
-      modeList.appendChild(btn);
-    }
-    modePanel.appendChild(modeList);
-
-    const scenarioPanel = el("section", "title-panel");
-    scenarioPanel.appendChild(el("h2", "title-section-label", "3. Choose Scenario"));
-    const scenarioList = el("div", "scenario-list");
-
-    if (activeLesson) {
-      for (const sc of activeLesson.scenarios) {
-        const selected = sc.id === titleSelectedScenarioId;
-        const btn = el("button", `scenario-card${selected ? " scenario-card-selected" : ""}`);
-        btn.type = "button";
-        const head = el("div", "scenario-card-head");
-        head.append(el("kbd", "ui-kbd", sc.hotkey), el("span", undefined, sc.title));
-        const scSummary = el("div", "scenario-card-summary", sc.summary);
-        scSummary.title = sc.summary;
-        btn.append(head, scSummary);
-        btn.addEventListener("click", () => {
-          titleSelectedScenarioId = sc.id;
-          renderTitleScreen();
-        });
-        scenarioList.appendChild(btn);
-      }
-    } else {
-      scenarioList.appendChild(el("p", "lesson-card-summary", "No playable lesson is currently available."));
-    }
-    scenarioPanel.appendChild(scenarioList);
-
-    configGrid.append(modePanel, scenarioPanel);
-    container.appendChild(configGrid);
-
-    // Footer + Start CTA
-    const footer = el("div", "title-footer");
-    const shortcuts = el("div", "title-shortcuts");
-    const shortcutItems: [string, string][] = [
-      ["Space", "Play / Pause"],
-      ["→", "Next step"],
-      ["[ / ]", "Panels"],
-      ["L", "Op Log"],
-      ["1-9", "Scenario"],
-      ["R", "Restart"],
-      ["A", "Follow"],
-      ["C", "Captions"],
-      ["F", "Fullscreen"],
-      ["Esc", "Title"],
-    ];
-    for (const [keyText, desc] of shortcutItems) {
-      const span = el("span");
-      span.append(el("kbd", "ui-kbd", keyText), document.createTextNode(` ${desc}`));
-      shortcuts.appendChild(span);
-    }
-
-    const startBtn = el("button", "ui-btn ui-btn-primary title-start-btn");
-    startBtn.type = "button";
-    const canStart = Boolean(activeLesson && titleSelectedScenarioId);
-    startBtn.disabled = !canStart;
-    startBtn.append(
-      createIcon("play"),
-      el("span", undefined, titleSelectedMode === "walkthrough" ? "Start Walkthrough" : "Start Challenge"),
-    );
-    startBtn.addEventListener("click", () => {
-      if (!activeLesson || !titleSelectedScenarioId) return;
-      cb.onStartLesson(activeLesson.id, titleSelectedMode, titleSelectedScenarioId);
-    });
-
-    footer.append(shortcuts, startBtn);
-    container.appendChild(footer);
-
-    titleScreen.replaceChildren(container);
   }
 
   function renderScenarioSelect(): void {
@@ -3799,6 +3598,11 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   // ---------------------------------------------------------------------------
 
   const onKeyDown = (e: KeyboardEvent): void => {
+    if (screen === "title") {
+      catalog.handleKeyDown(e);
+      return;
+    }
+
     const target = e.target as HTMLElement | null;
     const tagName = target?.tagName?.toUpperCase() ?? "";
     const isTypingTarget =
@@ -3815,8 +3619,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     const isPeekButton = Boolean(isDecisionButton && target?.classList.contains("decision-peek-btn"));
     const hasDecisionFocus = activeCommandDecision ? isPeekButton : isDecisionButton;
 
-    const activeLesson = lessons.find((l) => l.id === titleSelectedLessonId && l.available);
-    const scenarios = screen === "title" ? activeLesson?.scenarios ?? [] : currentLesson?.scenarios ?? [];
+    const scenarios = currentLesson?.scenarios ?? [];
 
     const action = resolveKeyAction({
       key: e.key,
@@ -3838,10 +3641,6 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     switch (action.type) {
       case "toggle-fullscreen":
         void toggleFullscreen();
-        break;
-      case "select-title-scenario":
-        titleSelectedScenarioId = action.scenarioId;
-        renderTitleScreen();
         break;
       case "exit-to-title":
         cb.onExitToTitle();
@@ -3931,20 +3730,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       clearFollowNotice();
       clearRestoreNotice();
       lessons = nextLessons;
-      if (!lessons.some((l) => l.id === titleSelectedLessonId && l.available)) {
-        const firstAvailable = lessons.find((l) => l.available);
-        titleSelectedLessonId = firstAvailable?.id ?? "";
-      }
-      const selected = lessons.find((l) => l.id === titleSelectedLessonId && l.available);
-      if (selected) {
-        if (!selected.scenarios.some((s) => s.id === titleSelectedScenarioId)) {
-          titleSelectedScenarioId = selected.scenarios[0]?.id ?? "";
-        }
-      } else {
-        titleSelectedScenarioId = "";
-      }
+      const returnTarget =
+        hasRunToReturnTo && currentLesson
+          ? { lessonId: currentLesson.id, scenarioId: currentScenarioId }
+          : null;
+      hasRunToReturnTo = false;
       setScreen("title");
-      renderTitleScreen();
+      catalog.show(lessons, returnTarget);
     },
 
     startRun(lesson: LessonDefinition, mode: Mode, scenarioId: Id): void {
@@ -3952,6 +3744,8 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       currentLesson = lesson;
       currentMode = mode;
       currentScenarioId = scenarioId;
+      hasRunToReturnTo = true;
+      catalog.rememberRun(lesson.id, scenarioId);
       if (!lessons.some((l) => l.id === lesson.id)) {
         lessons = [lesson, ...lessons];
       }
@@ -4110,6 +3904,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         document.removeEventListener("keydown", onKeyDown);
         document.removeEventListener("fullscreenchange", onFullscreenChange);
       }
+      catalog.dispose();
       shell.remove();
     },
   };
