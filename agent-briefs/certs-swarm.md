@@ -27,6 +27,13 @@ in PROGRESS-certs.md.
 
 Lessons 1–4 must keep working exactly as they do now.
 
+**Output rule (learned in the lesson 3 and 4 reviews):** every line shown as real Ops Manager,
+`om`, `credhub`, `bosh` or API output, and every quoted error, alert or banner, must be copied from
+`docs/cert-rotation-facts.md`. If the facts file doesn't have a line you need, don't paraphrase
+one. Show no output, or a clearly marked `#` comment, and list it under open questions.
+Explanations ("Correct: …", summaries, warnings) belong in captions or `#` comment lines, never
+dressed up as command output.
+
 ## Suggested split (coordinator decides the final shape)
 
 1. **sim** — owns the new certificate-rotation module (e.g. `src/platforms/cloudfoundry/certs/`),
