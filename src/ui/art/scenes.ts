@@ -38,6 +38,7 @@ export const ACTIVITY_ALT_DESCRIPTIONS: Record<LessonActivity, string> = {
   certificates: "linked by a certificate chain of trust with a central padlock and rotating keys",
   virtualization: "with virtual machine tiles live-migrating across a luminous beam",
   networking: "connected to top-of-rack switches and cables with active link failover",
+  "self-healing": "with a failed VM being recreated while app instances move to healthy hosts",
   storage: "with drive bays full of disks, one failed, its copies rebuilding across racks",
   operations: "running calmly in steady data-center operation",
 };
@@ -478,6 +479,7 @@ export function composeSceneSvg(input: SceneRenderInput, className?: string): st
     case "storage":
       res = renderStorage(input.palette, ids, input.variant);
       break;
+    case "self-healing": // TODO(lesson 9 artist): its own motif; generic rack scene until then
     case "operations":
       res = renderOperations(input.palette, ids, input.variant);
       break;

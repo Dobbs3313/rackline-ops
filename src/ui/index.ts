@@ -148,6 +148,8 @@ function formatSimEventSummary(event: SimEvent, vocab?: PlatformVocabulary): str
       return `Link ${event.linkId} ${event.status}`;
     case "network-device":
       return `${event.deviceId}: ${event.status}`;
+    case "pod-crashed":
+      return `Instance ${event.podId} crashed (${event.crashCount})`;
     case "disk-status":
       return `Disk ${event.diskId}: ${event.health}`;
     case "osd-status":

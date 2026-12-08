@@ -1860,6 +1860,8 @@ function formatPodPhaseLabel(phase: PodPhase): string {
       return "Starting";
     case "evacuating":
       return "Evacuating";
+    case "crashed":
+      return "Crashed";
   }
 }
 

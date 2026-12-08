@@ -467,6 +467,7 @@ export function scaleWorkload(
   } else if (existing.length > clamped) {
     let toRemove = existing.length - clamped;
     const phasePriority: Record<InternalPod["phase"], number> = {
+      crashed: 0,
       pending: 0,
       starting: 1,
       terminating: 2,

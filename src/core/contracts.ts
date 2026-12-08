@@ -155,7 +155,7 @@ export interface NodeState {
  * "evacuating": an old copy that keeps serving while its replacement starts elsewhere
  * (Diego evacuation). Platforms without that concept never use it.
  */
-export type PodPhase = "running" | "terminating" | "pending" | "starting" | "evacuating";
+export type PodPhase = "running" | "terminating" | "pending" | "starting" | "evacuating" | "crashed";
 
 export interface PodState {
   id: Id;
@@ -175,6 +175,15 @@ export interface PodState {
    * can't see it and nothing can reach it (it no longer counts as available). Network lessons.
    */
   unreachable?: boolean;
+  /** Times this instance has crashed (Diego's crash count); shown with phase "crashed". */
+  crashCount?: number;
+  /** While "crashed": when the platform will restart it (crash backoff); unset if it won't. */
+  restartAtSimSeconds?: number;
+  /**
+   * Cloud Foundry: an instance on a cell that has disappeared, kept by Diego as "Suspect" until its
+   * replacement is running. It isn't serving (its cell is gone).
+   */
+  suspect?: boolean;
 }
 
 /** Kubernetes PodDisruptionBudget-style rule; other platforms map onto it. */
@@ -375,6 +384,33 @@ export interface ClusterSnapshot {
   network?: NetworkState;
   /** Software-defined storage on the servers' disks (Ceph via OpenShift Data Foundation). */
   storage?: StorageClusterState;
+  /** Runtime state of physical hypervisor hosts (lessons where VMs run on hosts and a host can fail). */
+  hostStates?: HostState[];
+  /** The platform's automatic VM repair (e.g. the BOSH Resurrector), when the lesson shows it. */
+  selfHealing?: SelfHealingState;
+}
+
+export interface HostState {
+  serverId: Id; // ServerLayout.id of the hypervisor host
+  power: PowerState;
+  healthLed: HealthLed;
+  /** Plain words, e.g. "not responding", "removed from inventory", "HA restarting VMs". */
+  activity?: string;
+}
+
+export interface SelfHealingState {
+  name: string; // e.g. "BOSH Resurrector"
+  enabled: boolean;
+  /**
+   * idle: watching; scanning / repairing: a scan-and-fix is running; meltdown: too many failures at
+   * once, so it holds off; blocked: can't act now (e.g. a deploy holds the lock); disabled: turned off.
+   */
+  state: "idle" | "scanning" | "repairing" | "meltdown" | "blocked" | "disabled";
+  /** Unhealthy vs total agents in the affected deployment, for the meltdown rule. */
+  unhealthy?: number;
+  total?: number;
+  /** Short status text, e.g. the last HM alert summary. */
+  detail?: string;
 }
 
 /** A Ceph health check as `ceph health detail` shows it. */
@@ -576,6 +612,8 @@ export type SimEvent =
   | { type: "vip-moved"; at: number; vipId: Id; fromNodeId?: Id; toNodeId?: Id }
   /** Storage lessons: a disk failed, was removed, or a new one was inserted. */
   | { type: "disk-status"; at: number; diskId: Id; health: DiskState["health"] }
+  /** An app instance crashed (it may be restarted after a backoff). */
+  | { type: "pod-crashed"; at: number; podId: Id; nodeId: Id | null; crashCount: number }
   /** Storage lessons: a Ceph OSD went up/down or in/out. */
   | { type: "osd-status"; at: number; osdId: number; up: boolean; in: boolean }
   | { type: "finished"; at: number; success: boolean };
@@ -716,6 +754,7 @@ export type LessonActivity =
   | "virtualization"
   | "networking"
   | "storage"
+  | "self-healing"
   | "operations";
 
 export interface LessonCatalogInfo {
