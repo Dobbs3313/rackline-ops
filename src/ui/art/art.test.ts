@@ -151,6 +151,19 @@ const CURRENT_LESSONS: Pick<LessonDefinition, "id" | "title" | "platformId" | "c
       skills: [],
     },
   },
+  {
+    id: "kubernetes-capacity",
+    title: "When the Cluster Is Full",
+    platformId: "kubernetes",
+    catalog: {
+      platform: "Kubernetes",
+      activity: "operations",
+      level: "Intermediate",
+      minutes: 12,
+      objectives: [],
+      skills: [],
+    },
+  },
 ];
 
 function extractDefIds(svg: string): string[] {
@@ -219,7 +232,12 @@ describe("Lesson artwork generator", () => {
     );
     expect(new Set(cfByActivity).size).toBe(ALL_ACTIVITIES.length);
 
-    // Storage and self-healing each render their own motif across every platform (never falling back to operations)
+    const k8sByActivity = ALL_ACTIVITIES.map((act) =>
+      stripIds(renderActivityArtwork("kubernetes", act)),
+    );
+    expect(new Set(k8sByActivity).size).toBe(ALL_ACTIVITIES.length);
+
+    // Storage, self-healing, and operations each render their own motif across every platform
     for (const platformId of ["openshift", "cloudfoundry", "kubernetes", "unknown"]) {
       const storageSvg = stripIds(renderActivityArtwork(platformId, "storage"));
       const selfHealSvg = stripIds(renderActivityArtwork(platformId, "self-healing"));
@@ -228,7 +246,9 @@ describe("Lesson artwork generator", () => {
       expect(selfHealSvg).not.toBe(opsSvg);
       expect(selfHealSvg).not.toBe(storageSvg);
       // No text/vendor labels or external references inside the artwork SVG
-      expect(selfHealSvg).not.toMatch(/<text\b|vmware|broadcom|tanzu|redhat|openshift|cloudfoundry|bosh|diego/i);
+      const forbidden = /<text\b|vmware|broadcom|tanzu|redhat|openshift|cloudfoundry|bosh|diego|kubernetes|kubeadm/i;
+      expect(selfHealSvg).not.toMatch(forbidden);
+      expect(opsSvg).not.toMatch(forbidden);
     }
     const storageByPlatform = ["openshift", "cloudfoundry", "kubernetes", "unknown"].map((pid) =>
       stripIds(renderActivityArtwork(pid, "storage")),
@@ -238,6 +258,10 @@ describe("Lesson artwork generator", () => {
       stripIds(renderActivityArtwork(pid, "self-healing")),
     );
     expect(new Set(selfHealByPlatform).size).toBe(4);
+    const opsByPlatform = ["openshift", "cloudfoundry", "kubernetes", "unknown"].map((pid) =>
+      stripIds(renderActivityArtwork(pid, "operations")),
+    );
+    expect(new Set(opsByPlatform).size).toBe(4);
   });
 
   it("renders every current lesson id cleanly at both card and header variants", () => {
@@ -276,6 +300,7 @@ describe("Lesson artwork generator", () => {
     const alt2 = getLessonArtworkAlt(unknownNoCatalog);
     expect(alt1).toContain("OpenShift");
     expect(alt1).toContain("Network Maintenance");
+    expect(alt1).toContain("capacity gauges");
     expect(alt2).toContain("Baremetal Lab");
     expect(alt2).toContain("Mystery Operations");
   });

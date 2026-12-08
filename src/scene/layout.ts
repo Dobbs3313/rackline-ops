@@ -346,6 +346,9 @@ export function classifyBareMetalProvisionStage(
  * SchedulingDisabled cordon banner unless explicitly in lifecycle "cordoned".
  */
 export function isNodeCordoned(node: NodeState): boolean {
+  if (node.joined === false) {
+    return false;
+  }
   if (node.lifecycle === "failed") {
     return false;
   }
@@ -405,6 +408,9 @@ const ACTIVE_FOLLOW_LIFECYCLES: ReadonlySet<NodeLifecycle> = new Set([
 ]);
 
 export function isNodeUpdatingOrFaulted(node: NodeState): boolean {
+  if (node.joined === false) {
+    return false;
+  }
   return ACTIVE_FOLLOW_LIFECYCLES.has(node.lifecycle) || Boolean(node.unreachable);
 }
 
@@ -1185,6 +1191,7 @@ export function computeAllPodPlacements(
   snapshot: ClusterSnapshot,
   layout: DatacenterLayout,
   vmLayout?: VmLayoutData,
+  pendingPositionFn?: (index: number, total: number) => THREE.Vector3,
 ): PodPlacementResult {
   const resolvedVmLayout =
     vmLayout ??
@@ -1261,7 +1268,10 @@ export function computeAllPodPlacements(
 
   for (let i = 0; i < pendingPods.length; i++) {
     const pod = pendingPods[i]!;
-    targets.set(pod.id, computePendingPodPosition(layout.pendingOrigin, i));
+    const pos = pendingPositionFn
+      ? pendingPositionFn(i, pendingPods.length)
+      : computePendingPodPosition(layout.pendingOrigin, i);
+    targets.set(pod.id, pos);
     scales.set(pod.id, 1);
   }
 

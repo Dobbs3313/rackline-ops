@@ -1,8 +1,8 @@
 import type { NodeState } from "../../core/contracts";
-import { KUBERNETES_LESSON_VERSIONS } from "../../lessons/kubernetes-upgrade/cluster";
 
 /**
- * Exact command and output formatters grounded in docs/kubernetes-upgrade-facts.md.
+ * Exact command and output formatters grounded in docs/kubernetes-upgrade-facts.md
+ * and docs/kubernetes-capacity-facts.md §11.
  * Quoted strings match the facts file verbatim; areas marked "describe it, don't quote it"
  * (such as apt missing-package output) use clear descriptive text.
  */
@@ -35,11 +35,62 @@ export function formatAptMadisonOutput(minorSeries: string, latestVersion: strin
   return lines;
 }
 
-export function formatKubectlGetNodesOutput(nodes: readonly NodeState[], wide = false): string[] {
-  const header = wide
-    ? "NAME       STATUS   ROLES           VERSION   OS-IMAGE             CONTAINER-RUNTIME"
-    : "NAME       STATUS   ROLES           VERSION";
-  const rows = nodes.map((n) => {
+/**
+ * Formats elapsed seconds matching Kubernetes `k8s.io/apimachinery/pkg/util/duration.HumanDuration`
+ * (docs/kubernetes-capacity-facts.md §11):
+ * - < 2 min: `45s`, `119s`
+ * - < 10 min: `3m20s` or `3m`
+ * - < 3 h: `47m`
+ * - < 8 h: `4h15m` or `4h`
+ * - < 48 h: `30h`
+ * - < 8 d: `3d4h` or `3d`
+ * - >= 8 d: `12d`, `145d`
+ */
+export function formatHumanDuration(ageSeconds: number): string {
+  const s = Math.max(0, Math.floor(ageSeconds));
+  if (s < 120) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 10) {
+    const remS = s % 60;
+    return remS === 0 ? `${m}m` : `${m}m${remS}s`;
+  }
+  if (m < 180) return `${m}m`;
+  const h = Math.floor(s / 3600);
+  if (h < 8) {
+    const remM = Math.floor((s % 3600) / 60);
+    return remM === 0 ? `${h}h` : `${h}h${remM}m`;
+  }
+  if (h < 48) return `${h}h`;
+  if (h < 24 * 8) {
+    const d = Math.floor(h / 24);
+    const remH = h % 24;
+    return remH === 0 ? `${d}d` : `${d}d${remH}h`;
+  }
+  const d = Math.floor(h / 24);
+  if (d < 365 * 2) return `${d}d`;
+  const y = Math.floor(d / 365);
+  const remD = d % 365;
+  if (y < 8) return remD === 0 ? `${y}y` : `${y}y${remD}d`;
+  return `${y}y`;
+}
+
+export interface FormatGetNodesOptions {
+  /** Per-node age in seconds (overrides `defaultAgeSeconds`). */
+  ageSecondsByNodeId?: ReadonlyMap<string, number>;
+  /** Fallback age in seconds when a node is not in `ageSecondsByNodeId` (default 145d). */
+  defaultAgeSeconds?: number;
+}
+
+/**
+ * Exact `kubectl get nodes` output (`NAME  STATUS  ROLES  AGE  VERSION`, verified in facts §11).
+ */
+export function formatKubectlGetNodesOutput(
+  nodes: readonly NodeState[],
+  options: FormatGetNodesOptions = {},
+): string[] {
+  const defaultAge = options.defaultAgeSeconds ?? 145 * 86400;
+  const headers = ["NAME", "STATUS", "ROLES", "AGE", "VERSION"];
+  const dataRows = nodes.map((n) => {
     const status =
       n.lifecycle === "failed" || n.lifecycle === "not-ready"
         ? "NotReady"
@@ -49,16 +100,18 @@ export function formatKubectlGetNodesOutput(nodes: readonly NodeState[], wide = 
             : "Ready"
           : "Ready,SchedulingDisabled";
     const role = n.role === "control-plane" ? "control-plane" : "<none>";
-    const nameCol = n.name.padEnd(10);
-    const statusCol = status.padEnd(8);
-    const roleCol = role.padEnd(15);
-    const verCol = `v${n.version}`.padEnd(9);
-    if (wide) {
-      return `${nameCol} ${statusCol} ${roleCol} ${verCol} ${KUBERNETES_LESSON_VERSIONS.osImage.padEnd(20)} ${KUBERNETES_LESSON_VERSIONS.containerRuntime}`;
-    }
-    return `${nameCol} ${statusCol} ${roleCol} v${n.version}`;
+    const ageSec = options.ageSecondsByNodeId?.get(n.id) ?? defaultAge;
+    return [n.name, status, role, formatHumanDuration(ageSec), `v${n.version}`];
   });
-  return [header, ...rows];
+  const allRows = [headers, ...dataRows];
+  const widths = headers.map((_, colIdx) =>
+    Math.max(...allRows.map((row) => (row[colIdx] ?? "").length)),
+  );
+  return allRows.map((row) =>
+    row
+      .map((cell, colIdx) => (colIdx === row.length - 1 ? cell : cell.padEnd(widths[colIdx]! + 3)))
+      .join(""),
+  );
 }
 
 export function formatCertsCheckExpirationOutput(): string[] {

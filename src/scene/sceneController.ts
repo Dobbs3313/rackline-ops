@@ -72,6 +72,8 @@ import {
 } from "./layout";
 import {
   createBlankingPanelTexture,
+  createCapacityBarsTexture,
+  createCapacityPendingHeaderTexture,
   createCopyCountBannerTexture,
   createCordonTagTexture,
   createCrashBadgeTexture,
@@ -81,19 +83,29 @@ import {
   createDissolveLabelTexture,
   createDownLinkMarkerTexture,
   createDrainLockBadgeTexture,
+  createEvictedHuskTexture,
+  createEvictedPileBadgeTexture,
   createFaultBadgeTexture,
   createFollowMarkerTexture,
   createFrozenPodTexture,
   createGuestVmTileTexture,
   createHazardStripeTexture,
+  createHpaGaugeTexture,
   createIoBlockedBadgeTexture,
+  createMemoryPressureBadgeTexture,
   createNetworkDeviceFrontTexture,
   createNoNetworkBadgeTexture,
   createNodePlateTexture,
   createNodeTimerStripTexture,
   createNooutBannerTexture,
+  createOomBadgeTexture,
+  createPendingReasonChipTexture,
   createPendingSignTexture,
+  createPodQosTexture,
   createPodTexture,
+  createPreemptedLabelTexture,
+  createPriorityChevronTexture,
+  createQosLegendTexture,
   createRackAzCapacityPillTexture,
   createRackHeaderTexture,
   createRackRailTexture,
@@ -113,21 +125,30 @@ import {
   createVmActivityTexture,
   createVmBlockTexture,
   createZoneModeBannerTexture,
+  drawCapacityBars,
+  drawCapacityPendingHeader,
   drawCopyCountBanner,
   drawCrashBadge,
   drawDatastoreBadge,
   drawDiskBay,
   drawDissolveLabel,
   drawDrainLockBadge,
+  drawEvictedPileBadge,
   drawFollowMarkerTag,
   drawGuestVmTile,
   drawHostPlate,
+  drawHpaGauge,
   drawIoBlockedBadge,
+  drawMemoryPressureBadge,
   drawNetworkDeviceFront,
   drawNodePlate,
   drawNodeTimerStrip,
   drawNooutBanner,
+  drawOomBadge,
+  drawPendingReasonChip,
   drawPendingSign,
+  drawPreemptedLabel,
+  drawQosLegend,
   drawRackAzCapacityPill,
   drawRackStoragePill,
   drawRewindBanner,
@@ -217,6 +238,30 @@ import {
   type RackAzCapacitySummary,
   type SelfHealHudPlacements,
 } from "./selfHeal";
+import {
+  CAPACITY_COLORS,
+  CapacityAnimationTracker,
+  classifyPriorityTier,
+  computeCapacityPendingPodPosition,
+  computeCapacityPendingTrayLayout,
+  computeEvictedHuskPlacements,
+  computeHpaGauges,
+  computeOomPodBadges,
+  computePendingPodChips,
+  computeServerCapacityBars,
+  computeSpareServerCables,
+  getNodePressureConditions,
+  hasCapacityData,
+  hasHpaData,
+  hasMemoryPressure,
+  hasPriorityData,
+  hasQosData,
+  isUnjoinedServer,
+  type ActiveEvictedPopOut,
+  type ActivePreemptedFadeOut,
+  type CapacityPendingTrayLayout,
+  type EvictedHuskPlacement,
+} from "./capacity";
 
 const FLIGHT_ARC_POOL_SIZE = 32;
 const FLIGHT_ARC_POINTS = 18;
@@ -225,6 +270,14 @@ const FLIGHT_ARC_RADIUS = 0.032;
 const MAX_MIGRATION_BEAMS = 12;
 const MIGRATION_BEADS_PER_BEAM = 4;
 const CRASH_BADGE_POOL_SIZE = 16;
+const PENDING_REASON_CHIP_POOL_SIZE = 14;
+const EVICTED_HUSK_CAPACITY = 48;
+const EVICTED_PILE_BADGE_POOL_SIZE = 12;
+const OOM_BADGE_POOL_SIZE = 16;
+const PREEMPTED_POOL_SIZE = 12;
+const HPA_GAUGE_POOL_SIZE = 6;
+const SPARE_CABLE_SEG_CAPACITY = 48;
+const SPARE_CABLE_BEAD_CAPACITY = 16;
 const MAX_VM_HA_HOPS = 12;
 const VM_HA_HOP_SEGMENTS = 14;
 const INITIAL_TRUST_LINK_CAPACITY = 96;
@@ -332,6 +385,14 @@ interface ServerVisual {
   ioBlockedMat: THREE.MeshBasicMaterial;
   ioBlockedTexture: DynamicCanvasTexture | null;
   lastIoBlockedKey: string;
+  capacityBarsMesh: THREE.Mesh;
+  capacityBarsMat: THREE.MeshBasicMaterial;
+  capacityBarsTexture: DynamicCanvasTexture | null;
+  lastCapacityBarsKey: string;
+  pressureBadgeMesh: THREE.Mesh;
+  pressureBadgeMat: THREE.MeshBasicMaterial;
+  pressureBadgeTexture: DynamicCanvasTexture | null;
+  lastPressureBadgeKey: string;
   shelfGroup: THREE.Group;
   shelfEdgeMat: THREE.MeshBasicMaterial;
   hitMesh: THREE.Mesh;
@@ -395,6 +456,19 @@ interface CrashBadgeSlot {
   mat: THREE.SpriteMaterial;
   texture: DynamicCanvasTexture | null;
   lastKey: string;
+}
+
+interface CapacityMeshSlot {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  texture: DynamicCanvasTexture | null;
+  lastKey: string;
+}
+
+interface PreemptedPodSlot {
+  group: THREE.Group;
+  cubeMat: THREE.MeshStandardMaterial;
+  wireMat: THREE.MeshBasicMaterial;
 }
 
 interface DissolvePodPoolSlot {
@@ -578,6 +652,12 @@ export function createScene(
   const frozenPodTex = createFrozenPodTexture(anisotropy);
   const suspectPodTex = createSuspectPodTexture(anisotropy);
   const crashedPodTex = createCrashedPodTexture(anisotropy);
+  const podQosGuaranteedTex = createPodQosTexture("Guaranteed", anisotropy);
+  const podQosBurstableTex = createPodQosTexture("Burstable", anisotropy);
+  const podQosBestEffortTex = createPodQosTexture("BestEffort", anisotropy);
+  const priorityChevron1Tex = createPriorityChevronTexture("high", anisotropy);
+  const priorityChevron2Tex = createPriorityChevronTexture("critical", anisotropy);
+  const evictedHuskTex = createEvictedHuskTexture(anisotropy);
 
   const writingOsTagTex = createStatusTagTexture(
     "WRITING OS",
@@ -865,6 +945,61 @@ export function createScene(
   );
   crashedCageMesh.renderOrder = 11;
   scene.add(crashedCageMesh);
+
+  // Capacity QoS-bordered pod meshes + priority chevron badges (zero-cost when count === 0)
+  const podGuaranteedMat = new THREE.MeshStandardMaterial({
+    color: "#ffffff",
+    map: podQosGuaranteedTex,
+    roughness: 0.36,
+    metalness: 0.12,
+  });
+  let podGuaranteedMesh = createPodInstancedMesh(podGeo, podGuaranteedMat, podCapacity);
+  scene.add(podGuaranteedMesh);
+
+  const podBurstableMat = new THREE.MeshStandardMaterial({
+    color: "#ffffff",
+    map: podQosBurstableTex,
+    roughness: 0.36,
+    metalness: 0.12,
+  });
+  let podBurstableMesh = createPodInstancedMesh(podGeo, podBurstableMat, podCapacity);
+  scene.add(podBurstableMesh);
+
+  const podBestEffortMat = new THREE.MeshStandardMaterial({
+    color: "#ffffff",
+    map: podQosBestEffortTex,
+    roughness: 0.36,
+    metalness: 0.12,
+  });
+  let podBestEffortMesh = createPodInstancedMesh(podGeo, podBestEffortMat, podCapacity);
+  scene.add(podBestEffortMesh);
+
+  const priorityChevronGeo = new THREE.PlaneGeometry(POD_SIZE * 0.88, POD_SIZE * 0.50);
+  const priorityChevron1Mat = new THREE.MeshBasicMaterial({
+    map: priorityChevron1Tex,
+    transparent: true,
+    toneMapped: false,
+  });
+  let priorityChevron1Mesh = createPodInstancedMesh(
+    priorityChevronGeo,
+    priorityChevron1Mat,
+    podCapacity,
+  );
+  priorityChevron1Mesh.renderOrder = 14;
+  scene.add(priorityChevron1Mesh);
+
+  const priorityChevron2Mat = new THREE.MeshBasicMaterial({
+    map: priorityChevron2Tex,
+    transparent: true,
+    toneMapped: false,
+  });
+  let priorityChevron2Mesh = createPodInstancedMesh(
+    priorityChevronGeo,
+    priorityChevron2Mat,
+    podCapacity,
+  );
+  priorityChevron2Mesh.renderOrder = 14;
+  scene.add(priorityChevron2Mesh);
 
   // Thick 3D tubular flight arc pool (instanced cylinders + nose spheres so arcs stay bold in room view)
   const arcSegmentGeo = new THREE.CylinderGeometry(1, 1, 1, 8, 1);
@@ -1376,12 +1511,214 @@ export function createScene(
     });
   }
 
+  // Capacity & scheduling visual layer (hidden and zero-cost unless capacity data is present)
+  const capacityGroup = new THREE.Group();
+  capacityGroup.visible = false;
+  scene.add(capacityGroup);
+
+  // Overhead Pending tray (replaces side Pending pedestal in capacity mode)
+  const capacityPendingTrayGroup = new THREE.Group();
+  capacityPendingTrayGroup.visible = false;
+  capacityGroup.add(capacityPendingTrayGroup);
+
+  const capTrayLedgeGeo = new THREE.BoxGeometry(1, 0.045, 1);
+  const capTrayLedgeMat = new THREE.MeshStandardMaterial({
+    color: CAPACITY_COLORS.pendingTrayBg,
+    roughness: 0.58,
+    metalness: 0.32,
+  });
+  const capTrayLedgeMesh = new THREE.Mesh(capTrayLedgeGeo, capTrayLedgeMat);
+  capTrayLedgeMesh.receiveShadow = true;
+  capacityPendingTrayGroup.add(capTrayLedgeMesh);
+
+  const capTrayRimGeo = new THREE.BoxGeometry(1, 0.022, 0.024);
+  const capTrayRimMat = new THREE.MeshBasicMaterial({
+    color: CAPACITY_COLORS.pendingTrayRimIdle,
+    toneMapped: false,
+  });
+  const capTrayRimMesh = new THREE.Mesh(capTrayRimGeo, capTrayRimMat);
+  capacityPendingTrayGroup.add(capTrayRimMesh);
+
+  const capTrayHeaderGeo = new THREE.PlaneGeometry(2.15, 0.27);
+  const capTrayHeaderMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    toneMapped: false,
+  });
+  let capTrayHeaderTex: DynamicCanvasTexture | null = null;
+  let lastCapTrayHeaderKey = "";
+  const capTrayHeaderMesh = new THREE.Mesh(capTrayHeaderGeo, capTrayHeaderMat);
+  capTrayHeaderMesh.renderOrder = 22;
+  capacityPendingTrayGroup.add(capTrayHeaderMesh);
+
+  // Subtle QoS / Priority legend beside the Pending tray header
+  const qosLegendGeo = new THREE.PlaneGeometry(2.45, 0.225);
+  const qosLegendMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    toneMapped: false,
+  });
+  let qosLegendTex: DynamicCanvasTexture | null = null;
+  let lastQosLegendKey = "";
+  const qosLegendMesh = new THREE.Mesh(qosLegendGeo, qosLegendMat);
+  qosLegendMesh.renderOrder = 22;
+  qosLegendMesh.visible = false;
+  capacityGroup.add(qosLegendMesh);
+
+  // Per-Pending-Pod short reason chip pool
+  const pendingReasonChipGeo = new THREE.PlaneGeometry(0.62, 0.142);
+  const pendingReasonChipPool: CapacityMeshSlot[] = [];
+  for (let i = 0; i < PENDING_REASON_CHIP_POOL_SIZE; i++) {
+    const mat = new THREE.MeshBasicMaterial({
+      transparent: true,
+      toneMapped: false,
+      depthTest: false,
+    });
+    const mesh = new THREE.Mesh(pendingReasonChipGeo, mat);
+    mesh.renderOrder = 26;
+    mesh.visible = false;
+    capacityGroup.add(mesh);
+    pendingReasonChipPool.push({ mesh, mat, texture: null, lastKey: "" });
+  }
+
+  // Grey Evicted husks instanced mesh + per-node pile badges
+  const evictedHuskMat = new THREE.MeshStandardMaterial({
+    color: "#ffffff",
+    map: evictedHuskTex,
+    roughness: 0.72,
+    metalness: 0.08,
+  });
+  const evictedHuskMesh = createPodInstancedMesh(
+    podGeo,
+    evictedHuskMat,
+    EVICTED_HUSK_CAPACITY,
+  );
+  evictedHuskMesh.renderOrder = 8;
+  capacityGroup.add(evictedHuskMesh);
+
+  const evictedPileBadgeGeo = new THREE.PlaneGeometry(0.56, 0.135);
+  const evictedPileBadgePool: CapacityMeshSlot[] = [];
+  for (let i = 0; i < EVICTED_PILE_BADGE_POOL_SIZE; i++) {
+    const mat = new THREE.MeshBasicMaterial({
+      transparent: true,
+      toneMapped: false,
+      depthTest: false,
+    });
+    const mesh = new THREE.Mesh(evictedPileBadgeGeo, mat);
+    mesh.renderOrder = 24;
+    mesh.visible = false;
+    capacityGroup.add(mesh);
+    evictedPileBadgePool.push({ mesh, mat, texture: null, lastKey: "" });
+  }
+
+  // OOM-killed / CrashLoopBackOff floating badges
+  const oomBadgePool: CrashBadgeSlot[] = [];
+  for (let i = 0; i < OOM_BADGE_POOL_SIZE; i++) {
+    const mat = new THREE.SpriteMaterial({
+      transparent: true,
+      opacity: 0.98,
+      depthTest: false,
+      toneMapped: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.scale.set(1.16, 1.16 * (136 / 480), 1);
+    sprite.renderOrder = 32;
+    sprite.visible = false;
+    capacityGroup.add(sprite);
+    oomBadgePool.push({ sprite, mat, texture: null, lastKey: "" });
+  }
+
+  // Preempted Pod fade-out cubes + rising "Preempted" labels
+  const preemptedPodPool: PreemptedPodSlot[] = [];
+  const preemptedLabelPool: CrashBadgeSlot[] = [];
+  for (let i = 0; i < PREEMPTED_POOL_SIZE; i++) {
+    const slotGroup = new THREE.Group();
+    slotGroup.visible = false;
+    const cubeMat = new THREE.MeshStandardMaterial({
+      color: "#ffffff",
+      map: podTex,
+      roughness: 0.4,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 1,
+    });
+    const cubeMesh = new THREE.Mesh(podGeo, cubeMat);
+    slotGroup.add(cubeMesh);
+    const wireMat = new THREE.MeshBasicMaterial({
+      color: CAPACITY_COLORS.preemptAccent,
+      transparent: true,
+      opacity: 0.92,
+      toneMapped: false,
+    });
+    const wireMesh = new THREE.Mesh(evacCageGeo, wireMat);
+    slotGroup.add(wireMesh);
+    capacityGroup.add(slotGroup);
+    preemptedPodPool.push({ group: slotGroup, cubeMat, wireMat });
+
+    const lblMat = new THREE.SpriteMaterial({
+      transparent: true,
+      opacity: 0,
+      depthTest: false,
+      toneMapped: false,
+    });
+    const lblSprite = new THREE.Sprite(lblMat);
+    lblSprite.scale.set(1.22, 1.22 * (108 / 448), 1);
+    lblSprite.renderOrder = 33;
+    lblSprite.visible = false;
+    capacityGroup.add(lblSprite);
+    preemptedLabelPool.push({ sprite: lblSprite, mat: lblMat, texture: null, lastKey: "" });
+  }
+
+  // HPA replica gauges floating over HPA workloads' Pods
+  const hpaGaugeGeo = new THREE.PlaneGeometry(1.56, 1.56 * (152 / 576));
+  const hpaGaugePool: CapacityMeshSlot[] = [];
+  for (let i = 0; i < HPA_GAUGE_POOL_SIZE; i++) {
+    const mat = new THREE.MeshBasicMaterial({
+      transparent: true,
+      toneMapped: false,
+      depthTest: false,
+    });
+    const mesh = new THREE.Mesh(hpaGaugeGeo, mat);
+    mesh.renderOrder = 28;
+    mesh.visible = false;
+    capacityGroup.add(mesh);
+    hpaGaugePool.push({ mesh, mat, texture: null, lastKey: "" });
+  }
+
+  // Direct spare-server data-cable indicators (so worker-6 cables dim/light visibly even if N overlay is off)
+  const spareCableMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.88,
+    toneMapped: false,
+  });
+  const spareCableMesh = createDynamicInstancedMesh(
+    networkCableGeo,
+    spareCableMat,
+    SPARE_CABLE_SEG_CAPACITY,
+    14,
+  );
+  const spareCableBeadMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    toneMapped: false,
+  });
+  const spareCableBeadMesh = createDynamicInstancedMesh(
+    networkBeadGeo,
+    spareCableBeadMat,
+    SPARE_CABLE_BEAD_CAPACITY,
+    17,
+  );
+  capacityGroup.add(spareCableMesh, spareCableBeadMesh);
+
   // Dynamic state
   const anim = new SceneAnimationState();
   const guestVmTracker = new GuestVmAnimationTracker();
   const networkTracker = new NetworkAnimationTracker();
   const storageTracker = new StorageAnimationTracker();
   const selfHealTracker = new SelfHealAnimationTracker();
+  const capacityTracker = new CapacityAnimationTracker();
+  let capacityPendingTrayCache: CapacityPendingTrayLayout | null = null;
+  let evictedHusksCache: EvictedHuskPlacement[] = [];
+  let activePreemptedFadeOutsCache: ActivePreemptedFadeOut[] = [];
+  let activeEvictedPopOutsCache: ActiveEvictedPopOut[] = [];
   let currentSnapshot: ClusterSnapshot | null = null;
   let currentLayout: DatacenterLayout | null = null;
   let currentVmLayout: VmLayoutData | null = null;
@@ -1501,6 +1838,9 @@ export function createScene(
       storageRecoveryGroup,
       storageHudGroup,
       selfHealHudGroup,
+      capacityGroup,
+      priorityChevron1Mesh,
+      priorityChevron2Mesh,
       trustLinkGroup,
       dissolveGroup,
     ]) {
@@ -1714,7 +2054,7 @@ export function createScene(
         : podState?.nodeId
           ? `on ${podState.nodeId}`
           : "Pending";
-      const phaseLabel = podState?.phase ?? "running";
+      const phaseLabel = podState?.statusText?.trim() || podState?.phase || "running";
       const suspectSuffix = podState?.suspect ? " · suspect (not serving)" : "";
       const crashSuffix =
         podState?.phase === "crashed"
@@ -1726,8 +2066,18 @@ export function createScene(
           : "";
       const unreachSuffix = podState?.unreachable ? " · unreachable" : "";
       const blockedSuffix = wl?.storageBlocked ? " · I/O blocked" : "";
+      const qosSuffix = wl?.resources?.qosClass ? ` · ${wl.resources.qosClass}` : "";
+      const prioSuffix =
+        wl?.resources?.priorityClassName
+          ? ` · ${wl.resources.priorityClassName}`
+          : wl?.resources && wl.resources.priority !== 0
+            ? ` · priority ${wl.resources.priority}`
+            : "";
+      const nomSuffix = podState?.nominatedNodeId
+        ? ` · nominated ${podState.nominatedNodeId}`
+        : "";
       const reasonSuffix = podState?.reason ? ` · ${podState.reason}` : "";
-      const text = `${wl?.name ?? hitPod.workloadId} (${hitPod.podId}) · ${phaseLabel}${crashSuffix}${suspectSuffix}${unreachSuffix}${blockedSuffix} · ${locLabel}${reasonSuffix}`;
+      const text = `${wl?.name ?? hitPod.workloadId} (${hitPod.podId}) · ${phaseLabel}${crashSuffix}${suspectSuffix}${unreachSuffix}${blockedSuffix}${qosSuffix}${prioSuffix}${nomSuffix} · ${locLabel}${reasonSuffix}`;
       const tooltipColor =
         podState?.phase === "crashed"
           ? STATUS_COLORS.failed
@@ -1738,6 +2088,35 @@ export function createScene(
               : hitPod.colorHex;
       showTooltip(text, tooltipColor, localX, localY);
       return;
+    }
+
+    // Check Evicted pod husks in capacity mode
+    if (evictedHusksCache.length > 0 && capacityGroup.visible) {
+      let hitHusk: EvictedHuskPlacement | null = null;
+      let bestHuskDist = Infinity;
+      for (const h of evictedHusksCache) {
+        const hitRadius = POD_SIZE * h.scale * 0.95;
+        const distSq = raycaster.ray.distanceSqToPoint(h.position);
+        if (distSq <= hitRadius * hitRadius) {
+          const camDist = camera.position.distanceToSquared(h.position);
+          if (camDist < bestHuskDist) {
+            bestHuskDist = camDist;
+            hitHusk = h;
+          }
+        }
+      }
+      if (hitHusk) {
+        const fp = hitHusk.failedPod;
+        const shortMsg =
+          fp.message.length > 90 ? `${fp.message.slice(0, 89).trimEnd()}…` : fp.message;
+        showTooltip(
+          `${fp.name} (${fp.namespace}) · ${fp.reason} from ${fp.nodeId} · ${shortMsg}`,
+          CAPACITY_COLORS.evictedEdge,
+          localX,
+          localY,
+        );
+        return;
+      }
     }
 
     // Check storage drive bays (sit on the front bezel of storage servers)
@@ -1921,6 +2300,15 @@ export function createScene(
           (n) => n.id === serverId && !n.hostServerId,
         );
         if (bareMetalNode) {
+          if (isUnjoinedServer(bareMetalNode)) {
+            showTooltip(
+              `${bareMetalNode.name} · spare server (not joined to cluster)`,
+              CAPACITY_COLORS.unjoinedBorder,
+              localX,
+              localY,
+            );
+            return;
+          }
           const badgeColor = isNodeNewVersion(
             bareMetalNode,
             currentSnapshot.fromVersion,
@@ -1955,6 +2343,9 @@ export function createScene(
               ? ` · Ready=${bareMetalNode.readyCondition}`
               : "";
           const unreachSuffix = bareMetalNode.unreachable ? " · no network" : "";
+          const pressureConds = getNodePressureConditions(bareMetalNode);
+          const pressureSuffix =
+            pressureConds.length > 0 ? ` · ${pressureConds.join(", ")}` : "";
           const taintSummary = formatNodeTaintsSummary(bareMetalNode.taints);
           const taintSuffix = taintSummary ? ` · taint: ${taintSummary}` : "";
           const bondSummary = getBondSummaryForServer(
@@ -1966,14 +2357,24 @@ export function createScene(
             ? storageTracker.getDrainBlockLock(bareMetalNode.id)
             : null;
           const lockSuffix = drainLock ? ` · drain blocked: ${drainLock.pdbLabel}` : "";
-          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle}${readySuffix}${unreachSuffix}${taintSuffix}${bondSuffix}${lockSuffix}${activitySuffix}${dsSuffix}${trustSuffix} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
+          const capBars = computeServerCapacityBars(bareMetalNode);
+          const resSuffix = capBars
+            ? ` · CPU ${capBars.cpu.requestedPct}% req / ${capBars.cpu.usedPct}% use${
+                capBars.memory
+                  ? ` · MEM ${capBars.memory.requestedPct}% req / ${capBars.memory.usedPct}% use`
+                  : ""
+              }`
+            : ` · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
+          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle}${readySuffix}${pressureSuffix}${unreachSuffix}${taintSuffix}${bondSuffix}${lockSuffix}${activitySuffix}${dsSuffix}${trustSuffix}${resSuffix}`;
           showTooltip(
             text,
             bareMetalNode.unreachable
               ? STATUS_COLORS.failed
-              : trustInfo
-                ? trustInfo.accentHex
-                : badgeColor,
+              : pressureConds.length > 0
+                ? CAPACITY_COLORS.pressureAmber
+                : trustInfo
+                  ? trustInfo.accentHex
+                  : badgeColor,
             localX,
             localY,
           );
@@ -2149,11 +2550,43 @@ export function createScene(
     activeVmHaHopsCache = [];
   }
 
+  function clearCapacityLayer(): void {
+    capacityGroup.visible = false;
+    capacityPendingTrayGroup.visible = false;
+    qosLegendMesh.visible = false;
+    for (const slot of pendingReasonChipPool) {
+      slot.mesh.visible = false;
+    }
+    evictedHuskMesh.count = 0;
+    for (const slot of evictedPileBadgePool) {
+      slot.mesh.visible = false;
+    }
+    for (const slot of oomBadgePool) {
+      slot.sprite.visible = false;
+    }
+    for (const slot of preemptedPodPool) {
+      slot.group.visible = false;
+    }
+    for (const slot of preemptedLabelPool) {
+      slot.sprite.visible = false;
+    }
+    for (const slot of hpaGaugePool) {
+      slot.mesh.visible = false;
+    }
+    spareCableMesh.count = 0;
+    spareCableBeadMesh.count = 0;
+    capacityPendingTrayCache = null;
+    evictedHusksCache = [];
+    activePreemptedFadeOutsCache = [];
+    activeEvictedPopOutsCache = [];
+  }
+
   function clearTopology(): void {
     clearVmLayer();
     clearGuestVmLayer();
     clearStorageLayer();
     clearSelfHealLayer();
+    clearCapacityLayer();
     resolvedTrustLinksCache = [];
     trustReasonLabelsCache = [];
     lastTrustLinksKey = "";
@@ -2195,6 +2628,8 @@ export function createScene(
       sv.taintBadgeTexture?.texture.dispose();
       sv.drainLockTexture?.texture.dispose();
       sv.ioBlockedTexture?.texture.dispose();
+      sv.capacityBarsTexture?.texture.dispose();
+      sv.pressureBadgeTexture?.texture.dispose();
     }
     for (const rv of rackVisuals.values()) {
       rv.headerTex?.dispose();
@@ -2613,6 +3048,8 @@ export function createScene(
           sv.taintBadgeMesh.visible = false;
           sv.drainLockMesh.visible = false;
           sv.ioBlockedMesh.visible = false;
+          sv.capacityBarsMesh.visible = false;
+          sv.pressureBadgeMesh.visible = false;
           continue;
         }
 
@@ -2671,13 +3108,27 @@ export function createScene(
         sv.taintBadgeMesh.visible = false;
         sv.drainLockMesh.visible = false;
         sv.ioBlockedMesh.visible = false;
+        sv.capacityBarsMesh.visible = false;
+        sv.pressureBadgeMesh.visible = false;
         continue;
       }
 
       // Bare-metal server node
-      // Hide empty pod shelves on control-plane servers unless pods are placed there
+      const unjoined = isUnjoinedServer(node);
+      const isTrackedSpare = capacityTracker.getTrackedSpareServers().has(serverId);
+      const joiningNotReadyAmber =
+        !unjoined &&
+        isTrackedSpare &&
+        (node.lifecycle === "not-ready" || node.readyCondition === "False");
+      const pressureConds = getNodePressureConditions(node);
+      const hasPressure = !unjoined && pressureConds.length > 0;
+      const memPressure = !unjoined && hasMemoryPressure(node);
+      const joinFlash = capacityTracker.getJoinFlashStrength(serverId);
+
+      // Hide empty pod shelves on control-plane servers and unjoined spare servers unless pods are placed there
       sv.shelfGroup.visible =
-        node.role !== "control-plane" || (podCountByNode.get(serverId) ?? 0) > 0;
+        (!unjoined && node.role !== "control-plane") ||
+        (podCountByNode.get(serverId) ?? 0) > 0;
 
       const isNew = isNodeNewVersion(
         node,
@@ -2685,7 +3136,7 @@ export function createScene(
         snapshot.toVersion,
       );
       const plateName = sv.placement.server.name ?? node.name;
-      const plateKey = `${plateName}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}|${node.power}|${node.readyCondition ?? ""}`;
+      const plateKey = `${plateName}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}|${node.power}|${node.readyCondition ?? ""}|${unjoined ? "U" : "J"}|${joiningNotReadyAmber ? "A" : "0"}`;
       if (sv.lastPlateKey !== plateKey) {
         sv.lastPlateKey = plateKey;
         drawNodePlate(
@@ -2696,6 +3147,8 @@ export function createScene(
           node.lifecycle,
           node.power,
           node.readyCondition,
+          node.joined,
+          joiningNotReadyAmber,
         );
       }
 
@@ -2723,9 +3176,13 @@ export function createScene(
       const isUpdating = node.lifecycle === "updating";
       const cordoned = isNodeCordoned(node);
 
-      // Chassis tint (dimmed on off/reboot, waking tint on BMC power-on, red tint on fault)
+      // Chassis tint (dimmed on off/reboot/unjoined, amber tint on pressure/joining, red tint on fault)
       if (isFailed) {
         sv.chassisMat.color.set("#36171c");
+      } else if (unjoined) {
+        sv.chassisMat.color.set("#111620");
+      } else if (joiningNotReadyAmber || memPressure) {
+        sv.chassisMat.color.set("#261c0f");
       } else if (provisionStage === "bmc-power-on") {
         sv.chassisMat.color.set("#152030");
       } else if (isOff) {
@@ -2734,10 +3191,13 @@ export function createScene(
         sv.chassisMat.color.set("#1c2432");
       }
 
-      // Drive activity micro-LED bar (hidden when real per-disk drive bays are mounted)
+      // Drive activity micro-LED bar (hidden when real per-disk drive bays or capacity bars are mounted)
+      const capBars = !unjoined ? computeServerCapacityBars(node) : null;
       const hasDiskBays = serversWithDisks.has(serverId);
-      sv.driveLedMesh.visible = !hasDiskBays;
-      if (provisionStage === "bmc-power-on") {
+      sv.driveLedMesh.visible = !hasDiskBays && !capBars;
+      if (unjoined) {
+        sv.driveLedMat.color.set("#18202c");
+      } else if (provisionStage === "bmc-power-on") {
         const bmcPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.5);
         sv.driveLedMat.color
           .set("#0e2f44")
@@ -2751,16 +3211,19 @@ export function createScene(
         sv.driveLedMat.color
           .set("#22d3ee")
           .lerp(new THREE.Color(STATUS_COLORS.newVersion), imgPulse);
-      } else if (isPost) {
+      } else if (isPost || joiningNotReadyAmber) {
         sv.driveLedMat.color.set(
-          postBlinkOn ? STATUS_COLORS.working : "#1f180b",
+          joiningNotReadyAmber || postBlinkOn ? STATUS_COLORS.working : "#1f180b",
         );
       } else {
         sv.driveLedMat.color.set("#22c55e");
       }
 
       // Health LED
-      if (provisionStage === "bmc-power-on") {
+      if (unjoined) {
+        // Spare unjoined server: LEDs idle
+        sv.healthLedMat.color.set("#1e2634");
+      } else if (provisionStage === "bmc-power-on") {
         const bmcPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 5.5);
         sv.healthLedMat.color
           .set("#0c4a6e")
@@ -2776,6 +3239,11 @@ export function createScene(
         sv.healthLedMat.color
           .set(STATUS_COLORS.failed)
           .lerp(new THREE.Color("#451015"), 1 - pulse);
+      } else if (joiningNotReadyAmber || hasPressure) {
+        const ambPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.5);
+        sv.healthLedMat.color
+          .set(STATUS_COLORS.working)
+          .lerp(new THREE.Color("#fef08a"), ambPulse * 0.45);
       } else if (provisionStage === "joining") {
         const joinPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6);
         sv.healthLedMat.color
@@ -2791,16 +3259,21 @@ export function createScene(
         sv.healthLedMat.color.set(STATUS_COLORS.off);
       }
 
-      // Blue Identify (UID) LED: bright when actively focused/updating/reprovisioning/cordoned/faulted
+      // Blue Identify (UID) LED: idle on unjoined spare servers; bright when actively engaged
       const activelyEngaged =
-        activeFocus ||
-        cordoned ||
-        isFailed ||
-        isUpdating ||
-        isPost ||
-        provisionStage !== "none" ||
-        node.lifecycle === "not-ready";
-      if (provisionStage === "powered-off") {
+        !unjoined &&
+        (activeFocus ||
+          cordoned ||
+          isFailed ||
+          isUpdating ||
+          isPost ||
+          hasPressure ||
+          joiningNotReadyAmber ||
+          provisionStage !== "none" ||
+          node.lifecycle === "not-ready");
+      if (unjoined) {
+        sv.identifyLedMat.color.set("#161f2e");
+      } else if (provisionStage === "powered-off") {
         // Subtle BMC standby indicator while powered down for replacement
         sv.identifyLedMat.color.set("#5c4414");
       } else if (provisionStage === "bmc-power-on" || provisionStage === "post-sweep" || provisionStage === "reimaging") {
@@ -2997,7 +3470,66 @@ export function createScene(
         sv.ioBlockedMesh.visible = false;
       }
 
-      // Perimeter outline (Failed red > Unreachable orange-red > Cordon amber > Re-provisioning cyan/blue > Version/Ready green flash > Move highlight > Rewind pulse)
+      // Capacity CPU/Memory dual bars on left server bezel (only when node.usedCpu/usedMemoryGiB present)
+      if (capBars && !showProgress && !isFailed && !isUnreachable && !hasDiskBays) {
+        if (!sv.capacityBarsTexture) {
+          sv.capacityBarsTexture = createCapacityBarsTexture(
+            sv.placement.server.formFactor,
+            anisotropy,
+          );
+          sv.capacityBarsMat.map = sv.capacityBarsTexture.texture;
+          sv.capacityBarsMat.needsUpdate = true;
+        }
+        const barKey = [
+          capBars.cpu.requestedPct,
+          capBars.cpu.usedPct,
+          capBars.cpu.isIdleButFull ? "G" : "0",
+          capBars.memory
+            ? `${capBars.memory.requestedPct}:${capBars.memory.usedPct}:${capBars.memory.isOverRequested ? "O" : "0"}`
+            : "NM",
+          capBars.hasMemoryPressure ? "MP" : "0",
+        ].join("|");
+        if (sv.lastCapacityBarsKey !== barKey) {
+          sv.lastCapacityBarsKey = barKey;
+          drawCapacityBars(sv.capacityBarsTexture, capBars);
+        }
+        sv.capacityBarsMesh.visible = true;
+      } else {
+        sv.capacityBarsMesh.visible = false;
+      }
+
+      // MemoryPressure (and other pressure conditions) badge with no-entry taint icon
+      if (hasPressure) {
+        if (!sv.pressureBadgeTexture) {
+          sv.pressureBadgeTexture = createMemoryPressureBadgeTexture(anisotropy);
+          sv.pressureBadgeMat.map = sv.pressureBadgeTexture.texture;
+          sv.pressureBadgeMat.needsUpdate = true;
+        }
+        const hasNoScheduleTaint = Boolean(
+          node.taints?.some((t) => /memory-pressure|NoSchedule/i.test(t)),
+        );
+        const pressKey = `${pressureConds.join(",")}|${hasNoScheduleTaint ? "1" : "0"}`;
+        if (sv.lastPressureBadgeKey !== pressKey) {
+          sv.lastPressureBadgeKey = pressKey;
+          drawMemoryPressureBadge(
+            sv.pressureBadgeTexture,
+            pressureConds,
+            hasNoScheduleTaint,
+          );
+        }
+        sv.pressureBadgeMesh.visible = true;
+        sv.pressureBadgeMesh.position.set(
+          cordoned ? 0.34 : 0.0,
+          sv.placement.chassisHeight * 0.5 + 0.125,
+          sv.placement.frontZ + 0.068,
+        );
+        const pScale = 1 + 0.025 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.5));
+        sv.pressureBadgeMesh.scale.set(pScale, pScale, 1);
+      } else {
+        sv.pressureBadgeMesh.visible = false;
+      }
+
+      // Perimeter outline (Failed red > Unreachable orange-red > Cordon amber > MemoryPressure/Joining amber > Re-provisioning cyan/blue > Join/Version/Ready green flash > Move highlight > Rewind pulse)
       const moveHl = anim.getNodeMoveHighlight(serverId);
       if (isFailed) {
         sv.outlineGroup.visible = true;
@@ -3039,6 +3571,18 @@ export function createScene(
           }
           m.color.copy(col);
         }
+      } else if (hasPressure || joiningNotReadyAmber) {
+        sv.outlineGroup.visible = true;
+        const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.2);
+        const col = new THREE.Color(CAPACITY_COLORS.pressureAmber).lerp(
+          new THREE.Color("#fef08a"),
+          pulse * 0.45,
+        );
+        for (const m of sv.outlineMats) {
+          m.map = null;
+          m.color.copy(col);
+          m.needsUpdate = true;
+        }
       } else if (
         provisionStage === "bmc-power-on" ||
         provisionStage === "post-sweep" ||
@@ -3060,7 +3604,7 @@ export function createScene(
           m.color.copy(col);
           m.needsUpdate = true;
         }
-      } else if (vFlash > 0 || rFlash > 0) {
+      } else if (vFlash > 0 || rFlash > 0 || joinFlash > 0) {
         sv.outlineGroup.visible = true;
         for (const m of sv.outlineMats) {
           m.map = null;
@@ -3096,6 +3640,17 @@ export function createScene(
       if (moveHl) {
         sv.chassisMat.emissive.set(moveHl.colorHex);
         sv.chassisMat.emissiveIntensity = 0.25 * moveHl.strength;
+      } else if (hasPressure && !isFailed && !isOff) {
+        const pPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.0);
+        sv.chassisMat.emissive.set(CAPACITY_COLORS.pressureAmber);
+        sv.chassisMat.emissiveIntensity = 0.28 + 0.22 * pPulse;
+      } else if (joiningNotReadyAmber && !isFailed && !isOff) {
+        const jPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 5.2);
+        sv.chassisMat.emissive.set(CAPACITY_COLORS.pressureAmber);
+        sv.chassisMat.emissiveIntensity = 0.20 + 0.18 * jPulse;
+      } else if (joinFlash > 0.04 && !unjoined && !isFailed) {
+        sv.chassisMat.emissive.set(STATUS_COLORS.newVersion);
+        sv.chassisMat.emissiveIntensity = 0.34 * joinFlash;
       } else if (restoreWave > 0.08 && !isFailed) {
         sv.chassisMat.emissive.set("#7c3aed");
         sv.chassisMat.emissiveIntensity = 0.34 * restoreWave;
@@ -3178,7 +3733,7 @@ export function createScene(
       }
 
       // Status micro-tag (re-provisioning stages without bezel progress bar, or standard Lesson 1-3 POST/REBOOTING/STARTING)
-      if (showProgress || isUnreachable) {
+      if (showProgress || isUnreachable || unjoined || joiningNotReadyAmber) {
         sv.statusTagMesh.visible = false;
       } else if (provisionStage === "powered-off") {
         sv.statusTagMesh.visible = true;
@@ -3326,7 +3881,7 @@ export function createScene(
         sv.shelfEdgeMat.color
           .set("#334155")
           .lerp(new THREE.Color(STATUS_COLORS.newVersion), rackWave);
-      } else if (cordoned) {
+      } else if (cordoned || hasPressure || joiningNotReadyAmber) {
         sv.shelfEdgeMat.color.set(STATUS_COLORS.cordoned);
       } else if (activeFocus) {
         sv.shelfEdgeMat.color.set("#38bdf8");
@@ -3726,6 +4281,13 @@ export function createScene(
   }
 
   function updatePendingVisuals(snapshot: ClusterSnapshot): void {
+    const useCapacityTray = hasCapacityData(snapshot) && currentLayout !== null;
+    pendingGroup.visible = !useCapacityTray;
+
+    if (useCapacityTray) {
+      return;
+    }
+
     const pendingPods = snapshot.pods.filter(
       (p) => p.nodeId === null || p.phase === "pending",
     );
@@ -3761,6 +4323,11 @@ export function createScene(
       suspectCageMesh,
       crashedPodMesh,
       crashedCageMesh,
+      podGuaranteedMesh,
+      podBurstableMesh,
+      podBestEffortMesh,
+      priorityChevron1Mesh,
+      priorityChevron2Mesh,
     );
     podInstancedMesh.dispose();
     unreachablePodMesh.dispose();
@@ -3772,6 +4339,11 @@ export function createScene(
     suspectCageMesh.dispose();
     crashedPodMesh.dispose();
     crashedCageMesh.dispose();
+    podGuaranteedMesh.dispose();
+    podBurstableMesh.dispose();
+    podBestEffortMesh.dispose();
+    priorityChevron1Mesh.dispose();
+    priorityChevron2Mesh.dispose();
     podCapacity = nextCapacity;
     podInstancedMesh = createPodInstancedMesh(podGeo, podMat, podCapacity);
     unreachablePodMesh = createPodInstancedMesh(podGeo, unreachablePodMat, podCapacity);
@@ -3808,6 +4380,21 @@ export function createScene(
       podCapacity,
     );
     crashedCageMesh.renderOrder = 11;
+    podGuaranteedMesh = createPodInstancedMesh(podGeo, podGuaranteedMat, podCapacity);
+    podBurstableMesh = createPodInstancedMesh(podGeo, podBurstableMat, podCapacity);
+    podBestEffortMesh = createPodInstancedMesh(podGeo, podBestEffortMat, podCapacity);
+    priorityChevron1Mesh = createPodInstancedMesh(
+      priorityChevronGeo,
+      priorityChevron1Mat,
+      podCapacity,
+    );
+    priorityChevron1Mesh.renderOrder = 14;
+    priorityChevron2Mesh = createPodInstancedMesh(
+      priorityChevronGeo,
+      priorityChevron2Mat,
+      podCapacity,
+    );
+    priorityChevron2Mesh.renderOrder = 14;
     scene.add(
       podInstancedMesh,
       unreachablePodMesh,
@@ -3819,6 +4406,11 @@ export function createScene(
       suspectCageMesh,
       crashedPodMesh,
       crashedCageMesh,
+      podGuaranteedMesh,
+      podBurstableMesh,
+      podBestEffortMesh,
+      priorityChevron1Mesh,
+      priorityChevron2Mesh,
     );
   }
 
@@ -3842,6 +4434,11 @@ export function createScene(
 
     const evacPods: RenderedPodInstance[] = [];
     let normalIdx = 0;
+    let guaranteedIdx = 0;
+    let burstableIdx = 0;
+    let bestEffortIdx = 0;
+    let chevron1Idx = 0;
+    let chevron2Idx = 0;
     let unreachableIdx = 0;
     let terminatingIdx = 0;
     let frozenIdx = 0;
@@ -3852,6 +4449,11 @@ export function createScene(
     const frostShimmer = 0.5 + 0.5 * Math.sin(realTime * 2.2);
     const suspectPulse = 0.5 + 0.5 * Math.sin(realTime * 3.6);
     const crashPulse = 0.5 + 0.5 * Math.sin(realTime * 7.2);
+    const useQos = hasQosData(currentSnapshot);
+    const useCapacityMode = hasCapacityData(currentSnapshot);
+    const wlById = useCapacityMode && currentSnapshot
+      ? new Map(currentSnapshot.workloads.map((w) => [w.id, w]))
+      : null;
 
     for (let i = 0; i < pods.length; i++) {
       const pod = pods[i]!;
@@ -3882,17 +4484,32 @@ export function createScene(
       }
 
       if (!pod.inFlight && pod.crashed) {
-        // Crashed app instance: crimson X tile with pulsing red warning cage
+        // Crashed / OOM-killed app instance: crimson X tile with pulsing red warning cage
+        const oomFlash = useCapacityMode
+          ? capacityTracker.getOomFlashStrength(pod.podId)
+          : 0;
+        const rapidRedFlash =
+          oomFlash > 0 ? 0.5 + 0.5 * Math.sin(realTime * 28) : 0;
         crashedPodMesh.setMatrixAt(crashedIdx, dummyObj.matrix);
-        tempColor.set("#ffffff").lerp(tempStorageColor2.set("#fecaca"), 0.25 * crashPulse);
+        tempColor
+          .set(oomFlash > 0 ? "#ff3b3b" : "#ffffff")
+          .lerp(
+            tempStorageColor2.set("#fecaca"),
+            oomFlash > 0 ? 0.35 + 0.55 * rapidRedFlash : 0.25 * crashPulse,
+          );
         crashedPodMesh.setColorAt(crashedIdx, tempColor);
 
-        dummyObj.scale.setScalar(pod.scale * (1.06 + 0.10 * crashPulse));
+        dummyObj.scale.setScalar(
+          pod.scale * (1.06 + 0.10 * crashPulse + oomFlash * 0.14),
+        );
         dummyObj.updateMatrix();
         crashedCageMesh.setMatrixAt(crashedIdx, dummyObj.matrix);
         tempColor
           .set(SELF_HEAL_COLORS.crashedCage)
-          .lerp(tempStorageColor2.set("#fef08a"), 0.35 * crashPulse);
+          .lerp(
+            tempStorageColor2.set(oomFlash > 0 ? "#ffffff" : "#fef08a"),
+            oomFlash > 0 ? 0.45 + 0.45 * rapidRedFlash : 0.35 * crashPulse,
+          );
         crashedCageMesh.setColorAt(crashedIdx, tempColor);
         crashedIdx++;
         continue;
@@ -3941,8 +4558,6 @@ export function createScene(
         continue;
       }
 
-      podInstancedMesh.setMatrixAt(normalIdx, dummyObj.matrix);
-
       tempColor.set(pod.colorHex);
       if (pod.evacuating) {
         const pulse = 0.5 + 0.5 * Math.sin(realTime * 8.5);
@@ -3951,13 +4566,92 @@ export function createScene(
       } else if (pod.highlighted) {
         tempColor.lerp(new THREE.Color("#ffffff"), 0.25);
       }
-      podInstancedMesh.setColorAt(normalIdx, tempColor);
-      normalIdx++;
+
+      const wlRes = wlById?.get(pod.workloadId)?.resources;
+      if (useQos && wlRes?.qosClass) {
+        if (wlRes.qosClass === "Guaranteed") {
+          podGuaranteedMesh.setMatrixAt(guaranteedIdx, dummyObj.matrix);
+          podGuaranteedMesh.setColorAt(guaranteedIdx, tempColor);
+          guaranteedIdx++;
+        } else if (wlRes.qosClass === "Burstable") {
+          podBurstableMesh.setMatrixAt(burstableIdx, dummyObj.matrix);
+          podBurstableMesh.setColorAt(burstableIdx, tempColor);
+          burstableIdx++;
+        } else {
+          podBestEffortMesh.setMatrixAt(bestEffortIdx, dummyObj.matrix);
+          podBestEffortMesh.setColorAt(bestEffortIdx, tempColor);
+          bestEffortIdx++;
+        }
+      } else {
+        podInstancedMesh.setMatrixAt(normalIdx, dummyObj.matrix);
+        podInstancedMesh.setColorAt(normalIdx, tempColor);
+        normalIdx++;
+      }
+
+      // Priority chevron badge (▲ / ▲▲) floating cleanly on top-front face of high-priority Pod tiles
+      if (wlRes) {
+        const pTier = classifyPriorityTier(wlRes.priority);
+        if (pTier !== "none") {
+          dummyObj.position.set(
+            pod.position.x,
+            pod.position.y + POD_SIZE * pod.scale * 0.44,
+            pod.position.z + POD_SIZE * pod.scale * 0.54,
+          );
+          dummyObj.rotation.set(0, 0, 0);
+          dummyObj.scale.setScalar(pod.scale);
+          dummyObj.updateMatrix();
+          if (pTier === "critical") {
+            priorityChevron2Mesh.setMatrixAt(chevron2Idx, dummyObj.matrix);
+            priorityChevron2Mesh.setColorAt(chevron2Idx, tempStorageColor2.set("#ffffff"));
+            chevron2Idx++;
+          } else {
+            priorityChevron1Mesh.setMatrixAt(chevron1Idx, dummyObj.matrix);
+            priorityChevron1Mesh.setColorAt(chevron1Idx, tempStorageColor2.set("#ffffff"));
+            chevron1Idx++;
+          }
+        }
+      }
     }
     podInstancedMesh.count = normalIdx;
     podInstancedMesh.instanceMatrix.needsUpdate = true;
     if (podInstancedMesh.instanceColor) {
       podInstancedMesh.instanceColor.needsUpdate = true;
+    }
+
+    podGuaranteedMesh.count = guaranteedIdx;
+    if (guaranteedIdx > 0) {
+      podGuaranteedMesh.instanceMatrix.needsUpdate = true;
+      if (podGuaranteedMesh.instanceColor) {
+        podGuaranteedMesh.instanceColor.needsUpdate = true;
+      }
+    }
+    podBurstableMesh.count = burstableIdx;
+    if (burstableIdx > 0) {
+      podBurstableMesh.instanceMatrix.needsUpdate = true;
+      if (podBurstableMesh.instanceColor) {
+        podBurstableMesh.instanceColor.needsUpdate = true;
+      }
+    }
+    podBestEffortMesh.count = bestEffortIdx;
+    if (bestEffortIdx > 0) {
+      podBestEffortMesh.instanceMatrix.needsUpdate = true;
+      if (podBestEffortMesh.instanceColor) {
+        podBestEffortMesh.instanceColor.needsUpdate = true;
+      }
+    }
+    priorityChevron1Mesh.count = chevron1Idx;
+    if (chevron1Idx > 0) {
+      priorityChevron1Mesh.instanceMatrix.needsUpdate = true;
+      if (priorityChevron1Mesh.instanceColor) {
+        priorityChevron1Mesh.instanceColor.needsUpdate = true;
+      }
+    }
+    priorityChevron2Mesh.count = chevron2Idx;
+    if (chevron2Idx > 0) {
+      priorityChevron2Mesh.instanceMatrix.needsUpdate = true;
+      if (priorityChevron2Mesh.instanceColor) {
+        priorityChevron2Mesh.instanceColor.needsUpdate = true;
+      }
     }
 
     unreachablePodMesh.count = unreachableIdx;
@@ -4998,7 +5692,11 @@ export function createScene(
           )
           .join(";")
       : "ALL_UP";
-    const key = `${currentTopologyKey}|${links.length}|${netStatesPart}`;
+    const joinedSig = snapshot.nodes
+      .filter((n) => !n.hostServerId && n.joined !== undefined)
+      .map((n) => `${n.id}:${n.joined ? "1" : "0"}:${n.lifecycle}:${n.readyCondition ?? ""}`)
+      .join(";");
+    const key = `${currentTopologyKey}|${links.length}|${netStatesPart}|${joinedSig}`;
     if (key === lastNetworkLinksKey) return;
     lastNetworkLinksKey = key;
 
@@ -5835,12 +6533,14 @@ export function createScene(
       selfHealBannerMesh.visible = false;
     }
 
-    // 3. Crashed instance backoff countdown badges
+    // 3. Crashed instance backoff countdown badges (suppressed when capacity OOM badges handle crashed pods)
     const podPosMap = new Map<Id, THREE.Vector3>();
-    for (let i = 0; i < pods.length; i++) {
-      const p = pods[i]!;
-      if (p.crashed) {
-        podPosMap.set(p.podId, p.position);
+    if (!hasCapacityData(snapshot)) {
+      for (let i = 0; i < pods.length; i++) {
+        const p = pods[i]!;
+        if (p.crashed) {
+          podPosMap.set(p.podId, p.position);
+        }
       }
     }
     const crashBadges =
@@ -5929,6 +6629,358 @@ export function createScene(
       haHopHeadMesh.instanceMatrix.needsUpdate = true;
       if (haHopHeadMesh.instanceColor) {
         haHopHeadMesh.instanceColor.needsUpdate = true;
+      }
+    }
+  }
+
+  function renderCapacityVisuals(
+    snapshot: ClusterSnapshot | null,
+    pods: readonly RenderedPodInstance[],
+  ): void {
+    if (!snapshot || !currentLayout || !hasCapacityData(snapshot)) {
+      if (capacityGroup.visible) {
+        clearCapacityLayer();
+      }
+      return;
+    }
+
+    capacityGroup.visible = true;
+    const realTime = capacityTracker.getRealTime();
+    const tray =
+      capacityPendingTrayCache ?? computeCapacityPendingTrayLayout(currentLayout);
+    capacityPendingTrayCache = tray;
+
+    // 1. Overhead Pending tray + per-Pod short reason chips
+    capacityPendingTrayGroup.visible = true;
+    capacityPendingTrayGroup.position.set(tray.centerX, tray.trayY, tray.trayZ);
+    capTrayLedgeMesh.scale.set(tray.width, 1, tray.depth);
+    capTrayLedgeMesh.position.set(0, 0, 0);
+    capTrayRimMesh.scale.set(tray.width + 0.04, 1, 1);
+    capTrayRimMesh.position.set(0, 0.012, tray.depth * 0.5 + 0.008);
+
+    const pendingPods = snapshot.pods.filter(
+      (p) => p.nodeId === null || p.phase === "pending",
+    );
+    const pendingCount = pendingPods.length;
+    const primaryReason = pendingPods.find((p) => p.reason?.trim())?.reason?.trim();
+
+    if (!capTrayHeaderTex) {
+      capTrayHeaderTex = createCapacityPendingHeaderTexture(anisotropy);
+      capTrayHeaderMat.map = capTrayHeaderTex.texture;
+      capTrayHeaderMat.needsUpdate = true;
+    }
+    const headerKey = `${pendingCount}|${primaryReason ? "R" : "0"}`;
+    if (lastCapTrayHeaderKey !== headerKey) {
+      lastCapTrayHeaderKey = headerKey;
+      drawCapacityPendingHeader(capTrayHeaderTex, pendingCount, primaryReason);
+    }
+    const showQosLegend = hasQosData(snapshot);
+    capTrayHeaderMesh.position.set(
+      showQosLegend ? -tray.width * 0.24 : 0,
+      0.30,
+      -tray.depth * 0.32,
+    );
+    capTrayRimMat.color.set(
+      primaryReason
+        ? CAPACITY_COLORS.pendingTrayRimBlocked
+        : pendingCount > 0
+          ? CAPACITY_COLORS.pendingTrayRimActive
+          : CAPACITY_COLORS.pendingTrayRimIdle,
+    );
+
+    // Subtle QoS + Priority legend beside the Pending tray header
+    if (showQosLegend) {
+      const showPrio = hasPriorityData(snapshot);
+      if (!qosLegendTex) {
+        qosLegendTex = createQosLegendTexture(anisotropy);
+        qosLegendMat.map = qosLegendTex.texture;
+        qosLegendMat.needsUpdate = true;
+      }
+      const legKey = showPrio ? "QP" : "Q";
+      if (lastQosLegendKey !== legKey) {
+        lastQosLegendKey = legKey;
+        drawQosLegend(qosLegendTex, showPrio);
+      }
+      qosLegendMesh.visible = true;
+      qosLegendMesh.position.set(
+        tray.centerX + tray.width * 0.24,
+        tray.trayY + 0.30,
+        tray.trayZ - tray.depth * 0.32,
+      );
+    } else {
+      qosLegendMesh.visible = false;
+    }
+
+    // Build live rendered pod position lookup
+    const podPosMap = new Map<Id, THREE.Vector3>();
+    for (let i = 0; i < pods.length; i++) {
+      const p = pods[i]!;
+      podPosMap.set(p.podId, p.position);
+    }
+
+    // Per-Pending-Pod short reason chips
+    const pendingChips = computePendingPodChips(snapshot, podPosMap, tray);
+    const activeChipCount = Math.min(PENDING_REASON_CHIP_POOL_SIZE, pendingChips.length);
+    for (let i = 0; i < PENDING_REASON_CHIP_POOL_SIZE; i++) {
+      const slot = pendingReasonChipPool[i]!;
+      if (i >= activeChipCount) {
+        slot.mesh.visible = false;
+        continue;
+      }
+      const chip = pendingChips[i]!;
+      if (!slot.texture) {
+        slot.texture = createPendingReasonChipTexture(anisotropy);
+        slot.mat.map = slot.texture.texture;
+        slot.mat.needsUpdate = true;
+      }
+      const chipKey = `${chip.workloadName}|${chip.reasonChip}|${chip.colorHex}|${chip.isNominated ? "N" : "0"}`;
+      if (slot.lastKey !== chipKey) {
+        slot.lastKey = chipKey;
+        drawPendingReasonChip(slot.texture, chip);
+      }
+      slot.mesh.visible = true;
+      slot.mesh.position.copy(chip.position);
+    }
+
+    // 2. Grey Evicted husks in per-node failed Pods piles + active pop-out arcs
+    const evictedData = computeEvictedHuskPlacements(snapshot, currentLayout);
+    evictedHusksCache = evictedData.husks;
+    let huskIdx = 0;
+    for (let i = 0; i < evictedData.husks.length && huskIdx < EVICTED_HUSK_CAPACITY; i++) {
+      const h = evictedData.husks[i]!;
+      dummyObj.position.copy(h.position);
+      dummyObj.rotation.set(0, h.rotationY, h.rotationZ);
+      dummyObj.scale.setScalar(h.scale);
+      dummyObj.updateMatrix();
+      evictedHuskMesh.setMatrixAt(huskIdx, dummyObj.matrix);
+      tempColor.set("#94a3b8");
+      evictedHuskMesh.setColorAt(huskIdx, tempColor);
+      huskIdx++;
+    }
+    for (let i = 0; i < activeEvictedPopOutsCache.length && huskIdx < EVICTED_HUSK_CAPACITY; i++) {
+      const pop = activeEvictedPopOutsCache[i]!;
+      dummyObj.position.copy(pop.position);
+      dummyObj.rotation.set(pop.progress * 0.6, pop.progress * 2.2, pop.progress * 0.4);
+      dummyObj.scale.setScalar(pop.scale);
+      dummyObj.updateMatrix();
+      evictedHuskMesh.setMatrixAt(huskIdx, dummyObj.matrix);
+      tempColor.set("#cbd5e1").lerp(tempStorageColor2.set("#64748b"), pop.progress);
+      evictedHuskMesh.setColorAt(huskIdx, tempColor);
+      huskIdx++;
+    }
+    evictedHuskMesh.count = huskIdx;
+    if (huskIdx > 0) {
+      evictedHuskMesh.instanceMatrix.needsUpdate = true;
+      if (evictedHuskMesh.instanceColor) {
+        evictedHuskMesh.instanceColor.needsUpdate = true;
+      }
+    }
+
+    const activePileBadgeCount = Math.min(
+      EVICTED_PILE_BADGE_POOL_SIZE,
+      evictedData.badges.length,
+    );
+    for (let i = 0; i < EVICTED_PILE_BADGE_POOL_SIZE; i++) {
+      const slot = evictedPileBadgePool[i]!;
+      if (i >= activePileBadgeCount) {
+        slot.mesh.visible = false;
+        continue;
+      }
+      const badge = evictedData.badges[i]!;
+      if (!slot.texture) {
+        slot.texture = createEvictedPileBadgeTexture(anisotropy);
+        slot.mat.map = slot.texture.texture;
+        slot.mat.needsUpdate = true;
+      }
+      const key = `${badge.nodeId}|${badge.count}|${badge.label}`;
+      if (slot.lastKey !== key) {
+        slot.lastKey = key;
+        drawEvictedPileBadge(slot.texture, badge);
+      }
+      slot.mesh.visible = true;
+      slot.mesh.position.copy(badge.position);
+    }
+
+    // 3. OOM-killed / CrashLoopBackOff floating badges (with restart count & backoff countdown)
+    const oomBadges = computeOomPodBadges(
+      snapshot,
+      podPosMap,
+      capacityTracker.getBackoffWindowMap(),
+      capacityTracker.getOomFlashMap(),
+    );
+    const activeOomCount = Math.min(OOM_BADGE_POOL_SIZE, oomBadges.length);
+    for (let i = 0; i < OOM_BADGE_POOL_SIZE; i++) {
+      const slot = oomBadgePool[i]!;
+      if (i >= activeOomCount) {
+        slot.sprite.visible = false;
+        continue;
+      }
+      const badge = oomBadges[i]!;
+      if (!slot.texture) {
+        slot.texture = createOomBadgeTexture(anisotropy);
+        slot.mat.map = slot.texture.texture;
+        slot.mat.needsUpdate = true;
+      }
+      const secBucket =
+        badge.restartInSeconds !== null ? Math.ceil(badge.restartInSeconds) : -1;
+      const flashFlag = badge.flashStrength > 0.35 ? "F" : "0";
+      const key = `${badge.statusLabel}|${badge.crashCount}|${secBucket}|${Math.round(badge.backoffProgress * 20)}|${flashFlag}`;
+      if (slot.lastKey !== key) {
+        slot.lastKey = key;
+        drawOomBadge(slot.texture, badge);
+      }
+      slot.sprite.visible = true;
+      const bob = Math.sin(realTime * 5.0 + i * 0.9) * 0.014;
+      slot.sprite.position.set(
+        badge.anchorPos.x,
+        badge.anchorPos.y + bob,
+        badge.anchorPos.z,
+      );
+      const pop = 1 + badge.flashStrength * 0.10;
+      slot.sprite.scale.set(1.16 * pop, 1.16 * (136 / 480) * pop, 1);
+    }
+
+    // 4. Preempted Pods fade-out + rising "Preempted" label
+    const preemptCount = Math.min(PREEMPTED_POOL_SIZE, activePreemptedFadeOutsCache.length);
+    for (let i = 0; i < PREEMPTED_POOL_SIZE; i++) {
+      const podSlot = preemptedPodPool[i]!;
+      const lblSlot = preemptedLabelPool[i]!;
+      if (i >= preemptCount) {
+        podSlot.group.visible = false;
+        lblSlot.sprite.visible = false;
+        continue;
+      }
+      const item = activePreemptedFadeOutsCache[i]!;
+      podSlot.group.visible = true;
+      podSlot.group.position.copy(item.position);
+      podSlot.group.scale.setScalar(item.scale);
+      podSlot.group.rotation.set(item.progress * 0.4, realTime * 1.8 + i, 0);
+      podSlot.cubeMat.color
+        .set(item.colorHex)
+        .lerp(tempStorageColor2.set("#94a3b8"), item.progress * 0.7);
+      podSlot.cubeMat.opacity = item.opacity;
+      podSlot.wireMat.opacity = item.opacity * 0.92;
+
+      if (!lblSlot.texture) {
+        lblSlot.texture = createPreemptedLabelTexture(anisotropy);
+        lblSlot.mat.map = lblSlot.texture.texture;
+        lblSlot.mat.needsUpdate = true;
+      }
+      const lKey = `${item.workloadName}|${item.colorHex}`;
+      if (lblSlot.lastKey !== lKey) {
+        lblSlot.lastKey = lKey;
+        drawPreemptedLabel(lblSlot.texture, item.workloadName, item.colorHex);
+      }
+      lblSlot.sprite.visible = true;
+      lblSlot.sprite.position.copy(item.labelPosition);
+      lblSlot.mat.opacity = item.opacity;
+    }
+
+    // 5. HPA replica gauges floating over HPA workloads' Pods
+    const hpaGauges = hasHpaData(snapshot)
+      ? computeHpaGauges(snapshot, podPosMap, currentLayout)
+      : [];
+    const activeHpaCount = Math.min(HPA_GAUGE_POOL_SIZE, hpaGauges.length);
+    for (let i = 0; i < HPA_GAUGE_POOL_SIZE; i++) {
+      const slot = hpaGaugePool[i]!;
+      if (i >= activeHpaCount) {
+        slot.mesh.visible = false;
+        continue;
+      }
+      const gauge = hpaGauges[i]!;
+      if (!slot.texture) {
+        slot.texture = createHpaGaugeTexture(anisotropy);
+        slot.mat.map = slot.texture.texture;
+        slot.mat.needsUpdate = true;
+      }
+      const cpuKey = gauge.currentCpuPercent !== null ? Math.round(gauge.currentCpuPercent) : "U";
+      const key = `${gauge.workloadName}|${gauge.currentReplicas}|${gauge.minReplicas}|${gauge.maxReplicas}|${gauge.pendingReplicas}|${cpuKey}|${gauge.targetCpuPercent}|${gauge.limitedReason ?? ""}`;
+      if (slot.lastKey !== key) {
+        slot.lastKey = key;
+        drawHpaGauge(slot.texture, gauge);
+      }
+      slot.mesh.visible = true;
+      const bob = Math.sin(realTime * 3.8 + i) * 0.015;
+      slot.mesh.position.set(
+        gauge.position.x,
+        gauge.position.y + bob,
+        gauge.position.z,
+      );
+      const pulse = gauge.isLimited
+        ? 1 + 0.028 * (0.5 + 0.5 * Math.sin(realTime * 6.5))
+        : 1;
+      slot.mesh.scale.set(pulse, pulse, 1);
+    }
+
+    // 6. Local spare-server data cables (visible when full network overlay is off so worker-6 cables dim -> light up cleanly)
+    let spareSegIdx = 0;
+    let spareBeadIdx = 0;
+    if (!networkOverlayOn && capacityTracker.getTrackedSpareServers().size > 0) {
+      const spareCables = computeSpareServerCables(
+        snapshot,
+        currentLayout,
+        capacityTracker.getTrackedSpareServers(),
+        capacityTracker.getJoinFlashMap(),
+      );
+      for (const sc of spareCables) {
+        const radius =
+          sc.state === "ready"
+            ? 0.019 * (1 + sc.joinFlash * 0.35)
+            : 0.012;
+        for (let lIdx = 0; lIdx < sc.lines.length; lIdx++) {
+          const line = sc.lines[lIdx]!;
+          tempColor.set(line.colorHex);
+          if (sc.state === "ready" && sc.joinFlash > 0.02) {
+            tempColor.lerp(tempStorageColor2.set("#ffffff"), sc.joinFlash * 0.45);
+          }
+          for (let p = 1; p < line.points.length && spareSegIdx < SPARE_CABLE_SEG_CAPACITY; p++) {
+            const p0 = line.points[p - 1]!;
+            const p1 = line.points[p]!;
+            tempArcDir.subVectors(p1, p0);
+            const segLen = tempArcDir.length();
+            if (segLen < 1e-4) continue;
+            tempArcMid.addVectors(p0, p1).multiplyScalar(0.5);
+            tempArcDir.divideScalar(segLen);
+            tempArcQuat.setFromUnitVectors(UP_AXIS, tempArcDir);
+            tempScaleVec.set(radius, segLen + radius * 0.4, radius);
+            tempMatrix.compose(tempArcMid, tempArcQuat, tempScaleVec);
+            spareCableMesh.setMatrixAt(spareSegIdx, tempMatrix);
+            spareCableMesh.setColorAt(spareSegIdx, tempColor);
+            spareSegIdx++;
+          }
+          if (sc.state === "ready" && spareBeadIdx < SPARE_CABLE_BEAD_CAPACITY) {
+            // Smooth moving traffic bead along lit data cable
+            const pts = line.points;
+            const segCount = Math.max(1, pts.length - 1);
+            const tRaw = (realTime * 0.72 + lIdx * 0.45) % 1;
+            const scaled = tRaw * segCount;
+            const segI = Math.min(segCount - 1, Math.floor(scaled));
+            const localT = scaled - segI;
+            tempArcVec.lerpVectors(pts[segI]!, pts[segI + 1]!, localT);
+            dummyObj.position.copy(tempArcVec);
+            dummyObj.rotation.set(0, 0, 0);
+            dummyObj.scale.setScalar(radius * 2.1);
+            dummyObj.updateMatrix();
+            spareCableBeadMesh.setMatrixAt(spareBeadIdx, dummyObj.matrix);
+            tempHighlightColor.set(line.colorHex).lerp(tempStorageColor2.set("#ffffff"), 0.52);
+            spareCableBeadMesh.setColorAt(spareBeadIdx, tempHighlightColor);
+            spareBeadIdx++;
+          }
+        }
+      }
+    }
+    spareCableMesh.count = spareSegIdx;
+    if (spareSegIdx > 0) {
+      spareCableMesh.instanceMatrix.needsUpdate = true;
+      if (spareCableMesh.instanceColor) {
+        spareCableMesh.instanceColor.needsUpdate = true;
+      }
+    }
+    spareCableBeadMesh.count = spareBeadIdx;
+    if (spareBeadIdx > 0) {
+      spareCableBeadMesh.instanceMatrix.needsUpdate = true;
+      if (spareCableBeadMesh.instanceColor) {
+        spareCableBeadMesh.instanceColor.needsUpdate = true;
       }
     }
   }
@@ -6044,6 +7096,9 @@ export function createScene(
     networkTracker.step(dt);
     storageTracker.step(dt);
     activeVmHaHopsCache = selfHealTracker.step(dt);
+    const capStep = capacityTracker.step(dt);
+    activePreemptedFadeOutsCache = capStep.preemptedFadeOuts;
+    activeEvictedPopOutsCache = capStep.evictedPopOuts;
     renderedPodsCache = pods;
 
     if (currentSnapshot) {
@@ -6057,6 +7112,7 @@ export function createScene(
     renderNetworkOverlay();
     renderStorageVisuals(currentSnapshot);
     renderSelfHealVisuals(currentSnapshot, pods);
+    renderCapacityVisuals(currentSnapshot, pods);
     renderVipFlags(currentSnapshot);
     renderZoneModeBanner(currentSnapshot);
     renderDissolveEffects(dissolvingPods, dissolvingLabels);
@@ -6083,6 +7139,7 @@ export function createScene(
           networkTracker.reset();
           storageTracker.reset();
           selfHealTracker.reset();
+          capacityTracker.reset();
           hasFramedInitial = false;
           userHasManuallyOrbited = false;
         }
@@ -6100,10 +7157,18 @@ export function createScene(
       }
 
       if (currentLayout) {
+        const useCapacityMode = hasCapacityData(snapshot);
+        capacityPendingTrayCache = useCapacityMode
+          ? computeCapacityPendingTrayLayout(currentLayout)
+          : null;
+        const capTray = capacityPendingTrayCache;
         const placements = computeAllPodPlacements(
           snapshot,
           currentLayout,
           currentVmLayout ?? undefined,
+          capTray
+            ? (idx, total) => computeCapacityPendingPodPosition(capTray, idx, total)
+            : undefined,
         );
         targetPodPositions = placements.targets;
         targetPodScales = placements.scales;
@@ -6118,6 +7183,7 @@ export function createScene(
         networkTracker.syncSnapshot(snapshot, currentLayout);
         storageTracker.syncSnapshot(snapshot);
         selfHealTracker.syncSnapshot(snapshot, currentVmLayout);
+        capacityTracker.syncSnapshot(snapshot, targetPodPositions);
         activeVmHaHopsCache = selfHealTracker.getActiveVmHaHops();
         refreshNetworkLinksCache(snapshot);
         refreshStorageCaches(snapshot);
@@ -6169,6 +7235,7 @@ export function createScene(
       refreshTrustLinksCache(snapshot);
       renderStorageVisuals(snapshot);
       renderSelfHealVisuals(snapshot, renderedPodsCache);
+      renderCapacityVisuals(snapshot, renderedPodsCache);
       applyServerStates(snapshot);
       applyVmStates(snapshot);
       applyNetworkDevices(snapshot);
@@ -6182,10 +7249,17 @@ export function createScene(
 
     handleEvents(events): void {
       if (disposed) return;
-      anim.handleEvents(events, currentSnapshot, currentLayout, currentVmLayout);
+      anim.handleEvents(
+        events,
+        currentSnapshot,
+        currentLayout,
+        currentVmLayout,
+        capacityPendingTrayCache?.origin ?? null,
+      );
       networkTracker.handleEvents(events, currentLayout);
       storageTracker.handleEvents(events, currentSnapshot);
       selfHealTracker.handleEvents(events, currentSnapshot);
+      capacityTracker.handleEvents(events, currentSnapshot, currentLayout);
       for (const ev of events) {
         if (ev.type === "drain-blocked") {
           guestVmTracker.recordDrainBlocked(ev.nodeId, ev.workloadId);
@@ -6333,6 +7407,7 @@ export function createScene(
       networkTracker.setPlaybackSpeed(playbackSpeed);
       storageTracker.setPlaybackSpeed(playbackSpeed);
       selfHealTracker.setPlaybackSpeed(playbackSpeed);
+      capacityTracker.setPlaybackSpeed(playbackSpeed);
     },
 
     dispose(): void {
@@ -6365,6 +7440,12 @@ export function createScene(
       frozenPodTex.dispose();
       suspectPodTex.dispose();
       crashedPodTex.dispose();
+      podQosGuaranteedTex.dispose();
+      podQosBurstableTex.dispose();
+      podQosBestEffortTex.dispose();
+      priorityChevron1Tex.dispose();
+      priorityChevron2Tex.dispose();
+      evictedHuskTex.dispose();
       writingOsTagTex.dispose();
       updatingTagTex.dispose();
       postTagTex.dispose();
@@ -6423,6 +7504,61 @@ export function createScene(
       crashedPodMesh.dispose();
       crashedCageMat.dispose();
       crashedCageMesh.dispose();
+      podGuaranteedMat.dispose();
+      podGuaranteedMesh.dispose();
+      podBurstableMat.dispose();
+      podBurstableMesh.dispose();
+      podBestEffortMat.dispose();
+      podBestEffortMesh.dispose();
+      priorityChevronGeo.dispose();
+      priorityChevron1Mat.dispose();
+      priorityChevron1Mesh.dispose();
+      priorityChevron2Mat.dispose();
+      priorityChevron2Mesh.dispose();
+
+      capTrayLedgeGeo.dispose();
+      capTrayLedgeMat.dispose();
+      capTrayRimGeo.dispose();
+      capTrayRimMat.dispose();
+      capTrayHeaderGeo.dispose();
+      capTrayHeaderMat.dispose();
+      capTrayHeaderTex?.texture.dispose();
+      qosLegendGeo.dispose();
+      qosLegendMat.dispose();
+      qosLegendTex?.texture.dispose();
+      pendingReasonChipGeo.dispose();
+      for (const slot of pendingReasonChipPool) {
+        slot.mat.dispose();
+        slot.texture?.texture.dispose();
+      }
+      evictedHuskMat.dispose();
+      evictedHuskMesh.dispose();
+      evictedPileBadgeGeo.dispose();
+      for (const slot of evictedPileBadgePool) {
+        slot.mat.dispose();
+        slot.texture?.texture.dispose();
+      }
+      for (const slot of oomBadgePool) {
+        slot.mat.dispose();
+        slot.texture?.texture.dispose();
+      }
+      for (const slot of preemptedPodPool) {
+        slot.cubeMat.dispose();
+        slot.wireMat.dispose();
+      }
+      for (const slot of preemptedLabelPool) {
+        slot.mat.dispose();
+        slot.texture?.texture.dispose();
+      }
+      hpaGaugeGeo.dispose();
+      for (const slot of hpaGaugePool) {
+        slot.mat.dispose();
+        slot.texture?.texture.dispose();
+      }
+      spareCableMat.dispose();
+      spareCableMesh.dispose();
+      spareCableBeadMat.dispose();
+      spareCableBeadMesh.dispose();
 
       selfHealBannerGeo.dispose();
       selfHealBannerMat.dispose();
@@ -7073,8 +8209,9 @@ function createServerVisual(
       initLifecycle,
       initPower,
       initReadyCond,
+      node.joined,
     );
-    initPlateKey = `${initName}|${initVersion}|${initIsNew ? "1" : "0"}|${initLifecycle}|${initPower}|${initReadyCond ?? ""}`;
+    initPlateKey = `${initName}|${initVersion}|${initIsNew ? "1" : "0"}|${initLifecycle}|${initPower}|${initReadyCond ?? ""}|${node.joined === false ? "U" : "J"}|0`;
   } else {
     drawHostPlate(plateTexture, initName, sp.server.zone, 0, false);
   }
@@ -7313,6 +8450,36 @@ function createServerVisual(
   group.add(ioBlockedMesh);
   disposables.push(ioBlockedGeo, ioBlockedMat);
 
+  // Capacity CPU & memory dual bars on left server bezel (lazy texture, hidden unless node.usedCpu/usedMemoryGiB present)
+  const capBarsH =
+    sp.server.formFactor === "2U"
+      ? Math.max(sp.chassisHeight * 0.94, 0.286)
+      : Math.max(sp.chassisHeight * 0.96, 0.144);
+  const capacityBarsGeo = new THREE.PlaneGeometry(0.69, capBarsH);
+  const capacityBarsMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    toneMapped: false,
+  });
+  const capacityBarsMesh = new THREE.Mesh(capacityBarsGeo, capacityBarsMat);
+  capacityBarsMesh.position.set(-0.57, 0, sp.frontZ + 0.016);
+  capacityBarsMesh.renderOrder = 10;
+  capacityBarsMesh.visible = false;
+  group.add(capacityBarsMesh);
+  disposables.push(capacityBarsGeo, capacityBarsMat);
+
+  // MemoryPressure / node pressure badge with no-entry taint icon (lazy texture, hidden unless node.pressure present)
+  const pressureBadgeGeo = new THREE.PlaneGeometry(1.14, 0.212);
+  const pressureBadgeMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    toneMapped: false,
+  });
+  const pressureBadgeMesh = new THREE.Mesh(pressureBadgeGeo, pressureBadgeMat);
+  pressureBadgeMesh.position.set(0, sp.chassisHeight * 0.5 + 0.125, sp.frontZ + 0.068);
+  pressureBadgeMesh.renderOrder = 24;
+  pressureBadgeMesh.visible = false;
+  group.add(pressureBadgeMesh);
+  disposables.push(pressureBadgeGeo, pressureBadgeMat);
+
   // Status micro-tag (POST / REBOOTING / STARTING / POWER OFF / BMC POWER-ON / JOINING)
   const statusGeo = new THREE.PlaneGeometry(0.48, 0.12);
   const statusTagMat = new THREE.MeshBasicMaterial({
@@ -7489,6 +8656,14 @@ function createServerVisual(
     ioBlockedMat,
     ioBlockedTexture: null,
     lastIoBlockedKey: "",
+    capacityBarsMesh,
+    capacityBarsMat,
+    capacityBarsTexture: null,
+    lastCapacityBarsKey: "",
+    pressureBadgeMesh,
+    pressureBadgeMat,
+    pressureBadgeTexture: null,
+    lastPressureBadgeKey: "",
     shelfGroup,
     shelfEdgeMat,
     hitMesh,

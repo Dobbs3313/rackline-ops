@@ -1393,8 +1393,11 @@ export class KubernetesSimulation implements Simulation {
     switch (step.kind) {
       case "precheck-nodes": {
         this.setActiveShellActivity("cp-0", "admin shell: kubectl get nodes");
-        this.appendCommand(at, "cp-0", "kubectl get nodes -o wide");
-        this.appendOutput(at, formatKubectlGetNodesOutput(this.cluster.nodes, true));
+        this.appendCommand(at, "cp-0", "kubectl get nodes");
+        this.appendOutput(at, [
+          ...formatKubectlGetNodesOutput(this.cluster.nodes, { defaultAgeSeconds: 145 * 86400 }),
+          `# Nodes run ${KUBERNETES_LESSON_VERSIONS.osImage} with ${KUBERNETES_LESSON_VERSIONS.containerRuntime}`,
+        ]);
         this.setCaption(KUBERNETES_CAPTIONS.prechecksStart(this.fromVersion, this.toVersion), at, events);
         this.activeStep = {
           step,
@@ -2015,7 +2018,10 @@ export class KubernetesSimulation implements Simulation {
       case "verify-nodes": {
         this.setActiveShellActivity("cp-0", "admin shell: kubectl get nodes");
         this.appendCommand(at, "cp-0", "kubectl get nodes");
-        this.appendOutput(at, formatKubectlGetNodesOutput(this.cluster.nodes, false));
+        this.appendOutput(
+          at,
+          formatKubectlGetNodesOutput(this.cluster.nodes, { defaultAgeSeconds: 145 * 86400 }),
+        );
         this.setCaption(
           KUBERNETES_CAPTIONS.verifyComplete(
             this.fromVersion,

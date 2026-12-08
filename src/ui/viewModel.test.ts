@@ -9,12 +9,16 @@ import {
   formatBytesPerSec,
   formatCertificateDaysLeft,
   formatClock,
+  formatCpuQuantity,
   formatDrainLabel,
   formatDurationSince,
+  formatMemoryQuantityGiB,
   formatStorageTiB,
   groupComponents,
+  hasCapacityData,
   hasCommandLogLines,
   isComponentAtTargetVersion,
+  isJoinedNode,
   normalizeVersion,
   parseCrushLocation,
   parseShellPrompt,
@@ -25,6 +29,7 @@ import {
   resolveNetworkOverlayDefault,
   summarizeAlerts,
   summarizeBackups,
+  summarizeCapacity,
   summarizeCertificates,
   summarizeChangeWindow,
   summarizeControlPlane,
@@ -33,6 +38,7 @@ import {
   summarizeMigrations,
   summarizeNetwork,
   summarizeOperationLog,
+  summarizePendingReason,
   summarizeSelfHealing,
   summarizeStorage,
   summarizeTerminalSessions,
@@ -2636,5 +2642,466 @@ describe("resolveKeyAction polish hotkeys", () => {
     expect(resolveKeyAction({ ...base, key: "?" })).toEqual({ type: "toggle-help" });
     expect(resolveKeyAction({ ...base, key: "t", isTypingTarget: true })).toBeNull();
     expect(resolveKeyAction({ ...base, key: "d", ctrlKey: true })).toBeNull();
+  });
+});
+
+describe("capacity viewModel and unjoined server filtering", () => {
+  it("returns null from summarizeCapacity for standard lessons 1-9 snapshots without capacity fields", () => {
+    const snap = makeSnapshot();
+    expect(hasCapacityData(snap)).toBe(false);
+    expect(summarizeCapacity(snap)).toBeNull();
+  });
+
+  it("hides unjoined servers (joined === false) from groups, counts, capacity totals, and self-healing while keeping joined undefined/true unchanged", () => {
+    expect(isJoinedNode({ joined: undefined })).toBe(true);
+    expect(isJoinedNode({ joined: true })).toBe(true);
+    expect(isJoinedNode({ joined: false })).toBe(false);
+
+    const baseSnap = makeSnapshot({
+      nodes: [
+        {
+          id: "cp-0",
+          name: "cp-0",
+          role: "control-plane",
+          groupId: "master",
+          lifecycle: "ready",
+          schedulable: false,
+          version: "v1.37.3",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 8,
+          allocatedCpu: 2,
+          usedCpu: 1,
+          capacityMemoryGiB: 32,
+          allocatedMemoryGiB: 8,
+          usedMemoryGiB: 6,
+          taints: ["node-role.kubernetes.io/control-plane:NoSchedule"],
+        },
+        {
+          id: "w-0",
+          name: "worker-0",
+          role: "worker",
+          groupId: "worker",
+          lifecycle: "ready",
+          schedulable: true,
+          version: "v1.37.3",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 16,
+          allocatedCpu: 15.2,
+          usedCpu: 4,
+          capacityMemoryGiB: 128,
+          allocatedMemoryGiB: 48,
+          usedMemoryGiB: 32,
+          joined: true,
+        },
+        {
+          id: "w-6",
+          name: "worker-6",
+          role: "worker",
+          groupId: "worker",
+          lifecycle: "not-ready",
+          schedulable: false,
+          version: "v1.37.3",
+          power: "on",
+          healthLed: "off",
+          capacityCpu: 16,
+          allocatedCpu: 0,
+          usedCpu: 0,
+          capacityMemoryGiB: 128,
+          allocatedMemoryGiB: 0,
+          usedMemoryGiB: 0,
+          joined: false,
+        },
+      ],
+      groups: [
+        {
+          id: "master",
+          name: "control-plane",
+          nodeIds: ["cp-0"],
+          paused: false,
+          maxUnavailable: 1,
+          updatedCount: 1,
+          updatingCount: 0,
+          degradedCount: 0,
+        },
+        {
+          id: "worker",
+          name: "workers",
+          nodeIds: ["w-0", "w-6"],
+          paused: false,
+          maxUnavailable: 1,
+          updatedCount: 1,
+          updatingCount: 0,
+          degradedCount: 0,
+        },
+      ],
+    });
+
+    const groups = summarizeGroups(baseSnap);
+    const workerGroup = groups.find((g) => g.id === "worker")!;
+    expect(workerGroup.totalNodes).toBe(1);
+    expect(workerGroup.nodes.map((n) => n.node.name)).toEqual(["worker-0"]);
+    expect(workerGroup.memoryHeadroom?.totalCapacityGiB).toBe(128);
+
+    const cap = summarizeCapacity(baseSnap)!;
+    expect(cap).not.toBeNull();
+    expect(cap.nodeCount).toBe(2);
+    expect(cap.workerCount).toBe(1);
+    expect(cap.nodes.map((n) => n.name)).toEqual(["worker-0", "cp-0"]);
+    expect(cap.fleetCpuCap).toBe(16);
+    expect(cap.fleetCpuReqPct).toBe(95);
+    expect(cap.fleetCpuUsedPct).toBe(25);
+    expect(cap.hasIdleButFullGap).toBe(true);
+    expect(cap.fleetCpuGapPct).toBe(70);
+
+    // Once worker-6 joins, it appears immediately in groups and capacity totals
+    const joinedSnap = makeSnapshot({
+      ...baseSnap,
+      nodes: baseSnap.nodes.map((n) =>
+        n.id === "w-6" ? { ...n, joined: true, lifecycle: "ready" as const, schedulable: true, healthLed: "green" as const } : n,
+      ),
+    });
+    const joinedGroups = summarizeGroups(joinedSnap);
+    expect(joinedGroups.find((g) => g.id === "worker")!.totalNodes).toBe(2);
+    expect(joinedGroups.find((g) => g.id === "worker")!.nodes.map((n) => n.node.name)).toEqual([
+      "worker-0",
+      "worker-6",
+    ]);
+    const joinedCap = summarizeCapacity(joinedSnap)!;
+    expect(joinedCap.nodeCount).toBe(3);
+    expect(joinedCap.workerCount).toBe(2);
+    expect(joinedCap.fleetCpuCap).toBe(32);
+    expect(joinedCap.nodes.map((n) => n.name)).toContain("worker-6");
+  });
+
+  it("summarizes full capacity state: pressure, taints, Pending + nominatedNode, HPAs, Evicted pods, Quotas/LimitRanges, PriorityClasses, Join tokens", () => {
+    const snap = makeSnapshot({
+      simSeconds: 3600,
+      fromVersion: "v1.37.3",
+      toVersion: "v1.37.3",
+      clusterVersion: "v1.37.3",
+      vocabulary: {
+        node: "Node",
+        group: "NodeGroup",
+        component: "Control Plane",
+        drain: "Drain",
+        disruptionRule: "PodDisruptionBudget",
+        workloadInstance: "Pod",
+      },
+      nodes: [
+        {
+          id: "w-2",
+          name: "worker-2",
+          role: "worker",
+          groupId: "worker",
+          lifecycle: "ready",
+          schedulable: true,
+          version: "v1.37.3",
+          power: "on",
+          healthLed: "amber",
+          capacityCpu: 16,
+          allocatedCpu: 15,
+          usedCpu: 4,
+          capacityMemoryGiB: 128,
+          allocatedMemoryGiB: 40,
+          usedMemoryGiB: 127.9,
+          pressure: ["MemoryPressure"],
+          taints: ["node.kubernetes.io/memory-pressure:NoSchedule"],
+        },
+      ],
+      workloads: [
+        {
+          id: "web",
+          name: "web-frontend",
+          kind: "app",
+          controller: "Deployment",
+          replicas: 10,
+          cpuPerReplica: 2,
+          memoryPerReplicaGiB: 4,
+          colorIndex: 0,
+          availableReplicas: 8,
+          resources: {
+            namespace: "shop",
+            cpuLimitPerReplica: 4,
+            memoryLimitPerReplicaGiB: 8,
+            cpuUsagePerReplica: 2.8,
+            memoryUsagePerReplicaGiB: 2.5,
+            qosClass: "Burstable",
+            priorityClassName: "business-critical",
+            priority: 100000,
+          },
+          hpa: {
+            minReplicas: 3,
+            maxReplicas: 10,
+            targetCpuUtilizationPercent: 70,
+            currentCpuUtilizationPercent: 140,
+            desiredReplicas: 14,
+            limitedReason: "TooManyReplicas",
+          },
+        },
+        {
+          id: "api",
+          name: "orders-api",
+          kind: "app",
+          controller: "Deployment",
+          replicas: 3,
+          cpuPerReplica: 2,
+          colorIndex: 1,
+          availableReplicas: 3,
+          hpa: {
+            minReplicas: 2,
+            maxReplicas: 6,
+            targetCpuUtilizationPercent: 80,
+            currentCpuUtilizationPercent: null,
+          },
+        },
+      ],
+      pods: [
+        {
+          id: "web-frontend-9",
+          workloadId: "web",
+          nodeId: null,
+          phase: "pending",
+          reason: "0/9 nodes are available: 3 node(s) had untolerated taint(s), 6 Insufficient cpu.",
+          nominatedNodeId: "w-2",
+        },
+        {
+          id: "web-frontend-0",
+          workloadId: "web",
+          nodeId: "w-2",
+          phase: "running",
+        },
+      ],
+      capacity: {
+        failedPods: [
+          {
+            id: "img-evicted-1",
+            name: "image-resizer-6d8f7c9b5-k2x8p",
+            namespace: "media",
+            workloadId: "img",
+            nodeId: "w-2",
+            reason: "Evicted",
+            message:
+              "The node was low on resource: memory. Threshold quantity: 100Mi, available: 91236Ki.",
+            atSimSeconds: 3540,
+          },
+        ],
+        priorityClasses: [
+          { name: "batch-low", value: -10, preemptionPolicy: "Never" },
+          { name: "system-node-critical", value: 2000001000, builtIn: true },
+          { name: "business-critical", value: 100000, globalDefault: true },
+        ],
+        quotas: [
+          {
+            namespace: "reports",
+            name: "reports-quota",
+            hard: { "requests.cpu": "8", "requests.memory": "32Gi" },
+            used: { "requests.cpu": "8", "requests.memory": "28Gi" },
+            usedFraction: { "requests.cpu": 1, "requests.memory": 0.875 },
+          },
+        ],
+        limitRanges: [
+          {
+            namespace: "reports",
+            name: "reports-limits",
+            defaultRequest: { cpu: "250m", memory: "512Mi" },
+            default: { cpu: "1", memory: "1Gi" },
+          },
+        ],
+        joinTokens: [
+          { id: "ab12cd", expiresAtSimSeconds: 100, expired: true },
+          { id: "ef34gh", expiresAtSimSeconds: 3600 + 86400, expired: false },
+          { id: "ij56kl", expiresAtSimSeconds: null, expired: false },
+        ],
+      },
+    });
+
+    const vm = summarizeCapacity(snap)!;
+    expect(vm.pressureNodeCount).toBe(1);
+    expect(vm.nodes[0]!.pressure).toEqual(["MemoryPressure"]);
+    expect(vm.nodes[0]!.taints).toEqual(["node.kubernetes.io/memory-pressure:NoSchedule"]);
+    expect(vm.nodes[0]!.podCount).toBe(1);
+    expect(vm.nodes[0]!.memUsedPct).toBe(100);
+
+    expect(vm.pendingPods).toHaveLength(1);
+    expect(vm.pendingPods[0]!.nominatedNodeName).toBe("worker-2");
+    expect(vm.pendingPods[0]!.priorityClassName).toBe("business-critical");
+    expect(vm.pendingPods[0]!.qosClass).toBe("Burstable");
+
+    expect(vm.hpas).toHaveLength(2);
+    expect(vm.hpas[0]).toMatchObject({
+      reference: "Deployment/web-frontend",
+      targetsText: "cpu: 140%/70%",
+      currentReplicas: 10,
+      desiredReplicas: 14,
+      limitedReason: "TooManyReplicas",
+      isLimited: true,
+    });
+    expect(vm.hpas[1]!.targetsText).toBe("cpu: <unknown>/80%");
+
+    expect(vm.failedPods).toHaveLength(1);
+    expect(vm.failedPods[0]).toMatchObject({
+      name: "image-resizer-6d8f7c9b5-k2x8p",
+      namespace: "media",
+      nodeName: "worker-2",
+      reason: "Evicted",
+      ageText: "1m 00s",
+    });
+
+    expect(vm.quotas[0]!.anyExceeded).toBe(true);
+    expect(vm.quotas[0]!.resources.find((r) => r.resource === "requests.cpu")?.usedPct).toBe(100);
+    expect(vm.limitRanges[0]!.defaultRequestText).toBe("cpu=250m, memory=512Mi");
+    expect(vm.limitRanges[0]!.defaultLimitText).toBe("cpu=1, memory=1Gi");
+
+    // Sorted descending by value
+    expect(vm.priorityClasses.map((p) => p.name)).toEqual([
+      "system-node-critical",
+      "business-critical",
+      "batch-low",
+    ]);
+    expect(vm.priorityClasses[0]!.builtIn).toBe(true);
+    expect(vm.priorityClasses[1]!.globalDefault).toBe(true);
+    expect(vm.priorityClasses[2]!.preemptionPolicy).toBe("Never");
+
+    expect(vm.joinTokens.map((t) => [t.id, t.ttlText, t.statusLabel])).toEqual([
+      ["ab12cd", "expired", "Expired"],
+      ["ef34gh", "24h 00m", "Active"],
+      ["ij56kl", "<forever>", "Forever"],
+    ]);
+
+    expect(formatCpuQuantity(0.5)).toBe("500m");
+    expect(formatCpuQuantity(4)).toBe("4");
+    expect(formatMemoryQuantityGiB(0.5)).toBe("512Mi");
+    expect(formatMemoryQuantityGiB(16)).toBe("16Gi");
+  });
+
+  it("surfaces OOMKilled/CrashLoopBackOff statusText, lastTerminationReason, restart countdown, QoS, priority, and nominatedNode in summarizeWorkloads", () => {
+    const snap = makeSnapshot({
+      simSeconds: 200,
+      nodes: [
+        {
+          id: "w-2",
+          name: "worker-2",
+          role: "worker",
+          groupId: "worker",
+          lifecycle: "ready",
+          schedulable: true,
+          version: "v1.37.3",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 16,
+          allocatedCpu: 4,
+        },
+      ],
+      workloads: [
+        {
+          id: "img",
+          name: "image-resizer",
+          kind: "app",
+          replicas: 2,
+          cpuPerReplica: 0,
+          colorIndex: 2,
+          availableReplicas: 0,
+          resources: {
+            namespace: "media",
+            memoryLimitPerReplicaGiB: 1,
+            cpuUsagePerReplica: 0.2,
+            memoryUsagePerReplicaGiB: 1,
+            qosClass: "Burstable",
+            priorityClassName: "batch-low",
+            priority: -10,
+          },
+        },
+      ],
+      pods: [
+        {
+          id: "img-0",
+          workloadId: "img",
+          nodeId: "w-2",
+          phase: "crashed",
+          statusText: "CrashLoopBackOff",
+          lastTerminationReason: "OOMKilled",
+          crashCount: 3,
+          restartAtSimSeconds: 240,
+        },
+        {
+          id: "img-1",
+          workloadId: "img",
+          nodeId: null,
+          phase: "pending",
+          reason: "Insufficient memory",
+          nominatedNodeId: "w-2",
+        },
+      ],
+    });
+
+    const wms = summarizeWorkloads(snap);
+    expect(wms[0]!.resources?.qosClass).toBe("Burstable");
+    expect(wms[0]!.resources?.priorityClassName).toBe("batch-low");
+    expect(wms[0]!.instances[0]).toMatchObject({
+      stateKey: "crashed",
+      stateLabel: "CrashLoopBackOff",
+      statusText: "CrashLoopBackOff",
+      lastTerminationReason: "OOMKilled",
+      crashCount: 3,
+      restartInSeconds: 40,
+      restartInText: "40s",
+    });
+    expect(wms[0]!.instances[1]).toMatchObject({
+      stateKey: "pending",
+      nominatedNodeId: "w-2",
+      nominatedNodeName: "worker-2",
+    });
+    expect(wms[0]!.affectedPods[0]!.phaseLabel).toBe("CrashLoopBackOff");
+    expect(wms[0]!.affectedPods[1]!.nominatedNodeName).toBe("worker-2");
+  });
+
+  it("parses admin@cp-0:~$ and admin@worker-6:~$ terminal prompts cleanly for multi-host sessions", () => {
+    expect(parseShellPrompt("admin@cp-0:~$")).toMatchObject({
+      hostId: "cp-0",
+      hostLabel: "cp-0",
+      user: "admin",
+      isRoot: false,
+    });
+    expect(parseShellPrompt("admin@worker-6:~$")).toMatchObject({
+      hostId: "worker-6",
+      hostLabel: "worker-6",
+      user: "admin",
+      isRoot: false,
+    });
+
+    const rows = summarizeOperationLog([
+      { at: 10, kind: "command", shellPrompt: "admin@cp-0:~$", text: "kubeadm token create --print-join-command" },
+      { at: 11, kind: "output", text: "kubeadm join api.cluster.example:6443 --token ab12cd.0123456789abcdef --discovery-token-ca-cert-hash sha256:0000" },
+      { at: 20, kind: "command", shellPrompt: "admin@worker-6:~$", text: "sudo kubeadm join api.cluster.example:6443 --token ab12cd.0123456789abcdef" },
+    ]);
+    const sessions = summarizeTerminalSessions(rows, "admin@worker-6:~$");
+    expect(sessions.map((s) => s.hostId)).toEqual(["cp-0", "worker-6"]);
+    expect(sessions.find((s) => s.hostId === "worker-6")?.isActive).toBe(true);
+  });
+
+  it("summarizes long FailedScheduling strings concisely for compact workload cards while keeping short reasons verbatim", () => {
+    expect(summarizePendingReason("insufficient resources: memory")).toBe("insufficient resources: memory");
+    expect(
+      summarizePendingReason(
+        "0/9 nodes are available: 3 node(s) had untolerated taint(s), 6 Insufficient cpu. preemption: 0/9 nodes are available: 3 Preemption is not helpful for scheduling, 6 No preemption victims found for incoming pod.",
+      ),
+    ).toBe("Insufficient cpu");
+    expect(
+      summarizePendingReason(
+        "0/9 nodes are available: 3 node(s) had untolerated taint(s), 6 Insufficient cpu, 6 Insufficient memory.",
+      ),
+    ).toBe("Insufficient cpu & memory");
+    expect(
+      summarizePendingReason(
+        "0/9 nodes are available: 3 node(s) had untolerated taint(s), 6 node(s) were unschedulable.",
+      ),
+    ).toBe("nodes unschedulable");
+    expect(
+      summarizePendingReason(
+        "0/9 nodes are available: 9 node(s) had untolerated taint(s). preemption: 0/9 nodes are available: 9 Preemption is not helpful for scheduling.",
+      ),
+    ).toBe("untolerated taint(s)");
   });
 });

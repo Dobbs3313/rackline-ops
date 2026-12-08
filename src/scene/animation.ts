@@ -301,9 +301,11 @@ export class SceneAnimationState {
     snapshot: ClusterSnapshot | null,
     layout: DatacenterLayout | null,
     vmLayout: VmLayoutData | null = null,
+    pendingOriginOverride: THREE.Vector3 | null = null,
   ): void {
     if (events.length === 0) return;
 
+    const pendingTargetOrigin = pendingOriginOverride ?? layout?.pendingOrigin ?? null;
     const durations = computeVisualDurations(this.playbackSpeed);
     const workloadColorById = buildWorkloadColorMap(snapshot);
     const isGuestVmPod = (podId: Id): boolean => {
@@ -436,6 +438,10 @@ export class SceneAnimationState {
 
         case "pod-evicted": {
           if (isGuestVmPod(ev.podId)) break;
+          // Capacity visuals animate node-pressure husks and preemption fade-outs directly.
+          if (ev.reason === "node-pressure" || ev.reason === "preemption") {
+            break;
+          }
           const fromPos = this.resolveEvictionOrigin(
             ev.podId,
             ev.fromNodeId,
@@ -609,8 +615,8 @@ export class SceneAnimationState {
             existing.toNodeId = null;
             existing.toPending = true;
             existing.toScale = 1;
-            existing.toPos = layout
-              ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
+            existing.toPos = pendingTargetOrigin
+              ? pendingTargetOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
               : existing.fromPos.clone();
             const idx = unmatchedEvictions.indexOf(existing);
             if (idx >= 0) unmatchedEvictions.splice(idx, 1);
@@ -635,8 +641,8 @@ export class SceneAnimationState {
               colorHex,
               fromNodeId: evicted.fromNodeId,
               fromPos: evicted.fromPos.clone(),
-              toPos: layout
-                ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
+              toPos: pendingTargetOrigin
+                ? pendingTargetOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
                 : evicted.fromPos.clone(),
               fromScale: evicted.fromScale,
               toScale: 1,
@@ -663,8 +669,8 @@ export class SceneAnimationState {
               colorHex,
               fromNodeId: evacOrigin.fromNodeId,
               fromPos: evacOrigin.fromPos.clone(),
-              toPos: layout
-                ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
+              toPos: pendingTargetOrigin
+                ? pendingTargetOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
                 : evacOrigin.fromPos.clone(),
               fromScale: evacOrigin.fromScale,
               toScale: 1,
@@ -694,8 +700,8 @@ export class SceneAnimationState {
               colorHex,
               fromNodeId: suspectPendingOrigin.fromNodeId,
               fromPos: suspectPendingOrigin.fromPos,
-              toPos: layout
-                ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
+              toPos: pendingTargetOrigin
+                ? pendingTargetOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
                 : suspectPendingOrigin.fromPos.clone(),
               fromScale: suspectPendingOrigin.fromScale,
               toScale: 1,
@@ -721,8 +727,8 @@ export class SceneAnimationState {
               colorHex,
               fromNodeId,
               fromPos: knownPos.clone(),
-              toPos: layout
-                ? layout.pendingOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
+              toPos: pendingTargetOrigin
+                ? pendingTargetOrigin.clone().add(new THREE.Vector3(0, 0.16, 0))
                 : knownPos.clone(),
               fromScale: this.renderedPodScale.get(ev.podId) ?? 1,
               toScale: 1,
@@ -832,6 +838,7 @@ export class SceneAnimationState {
     );
 
     // Track node changes even if snapshot updated without explicit events
+    const nodeById = new Map(snapshot.nodes.map((n) => [n.id, n]));
     for (const node of snapshot.nodes) {
       const prevVersion = this.lastNodeVersion.get(node.id);
       if (prevVersion !== undefined && prevVersion !== node.version) {
@@ -1157,6 +1164,32 @@ export class SceneAnimationState {
             colorHex,
             durations.podFlightSeconds,
           );
+        } else if (pod.nodeId) {
+          // Newly-joined capacity node (e.g. CNI Pod dropping onto worker-6 while NotReady)
+          const targetNode = nodeById.get(pod.nodeId);
+          if (
+            targetNode &&
+            targetNode.joined === true &&
+            (targetNode.lifecycle === "not-ready" || pod.phase === "starting")
+          ) {
+            const dropFrom = targetPos.clone().add(new THREE.Vector3(0, 0.78, 0.32));
+            this.flights.set(pod.id, {
+              podId: pod.id,
+              workloadId: pod.workloadId,
+              colorHex,
+              fromNodeId: null,
+              fromPos: dropFrom,
+              toPos: targetPos.clone(),
+              fromScale: targetScale,
+              toScale: targetScale,
+              toNodeId: pod.nodeId,
+              toPending: false,
+              fadeOut: false,
+              elapsed: 0,
+              duration: Math.max(0.28, durations.podFlightSeconds * 0.75),
+              awaitingTargetElapsed: 0,
+            });
+          }
         }
       }
 

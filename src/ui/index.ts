@@ -18,6 +18,11 @@ import { SHORTCUT_GROUPS } from "./catalog/model";
 import { createIcon, type UiIconName } from "./icons";
 import "./styles.css";
 import {
+  buildCapacityPanelContent,
+  buildCapacityPanelMemoKey,
+  type CapacityPanelUiState,
+} from "./capacityPanel";
+import {
   buildSelfHealPanelContent,
   buildSelfHealPanelMemoKey,
   type SelfHealPanelUiState,
@@ -51,8 +56,12 @@ import {
   buildDebriefViewModel,
   clamp01,
   formatClock,
+  formatCpuQuantity,
+  formatMemoryQuantityGiB,
   groupComponents,
+  hasCapacityData,
   hasCommandLogLines,
+  isJoinedNode,
   normalizeVersion,
   parseShellPrompt,
   pluralize,
@@ -60,6 +69,7 @@ import {
   resolveNetworkOverlayDefault,
   summarizeAlerts,
   summarizeBackups,
+  summarizeCapacity,
   summarizeCertificates,
   summarizeControlPlane,
   summarizeDatastore,
@@ -67,6 +77,7 @@ import {
   summarizeMigrations,
   summarizeNetwork,
   summarizeOperationLog,
+  summarizePendingReason,
   summarizeSelfHealing,
   summarizeStorage,
   summarizeTerminalSessions,
@@ -162,7 +173,9 @@ function formatSimEventSummary(event: SimEvent, vocab?: PlatformVocabulary): str
     case "node-version":
       return `${nodeLabel} ${event.nodeId} updated → ${event.version}`;
     case "pod-evicted":
-      return `Evicted ${event.podId} from ${event.fromNodeId}`;
+      return event.reason
+        ? `Evicted ${event.podId} from ${event.fromNodeId} (${event.reason})`
+        : `Evicted ${event.podId} from ${event.fromNodeId}`;
     case "pod-scheduled":
       return `Scheduled ${event.podId} on ${event.toNodeId}`;
     case "pod-pending":
@@ -190,7 +203,9 @@ function formatSimEventSummary(event: SimEvent, vocab?: PlatformVocabulary): str
     case "network-device":
       return `${event.deviceId}: ${event.status}`;
     case "pod-crashed":
-      return `Instance ${event.podId} crashed (${event.crashCount})`;
+      return event.reason
+        ? `Instance ${event.podId} crashed (${event.reason}, #${event.crashCount})`
+        : `Instance ${event.podId} crashed (${event.crashCount})`;
     case "disk-status":
       return `Disk ${event.diskId}: ${event.health}`;
     case "osd-status":
@@ -270,6 +285,16 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     hostsCollapsed: false,
     alertsCollapsed: false,
   };
+  const capacityPanelState: CapacityPanelUiState = {
+    nodesCollapsed: false,
+    pendingCollapsed: false,
+    hpasCollapsed: false,
+    failedPodsCollapsed: false,
+    quotasCollapsed: false,
+    priorityCollapsed: false,
+    tokensCollapsed: false,
+    glossaryCollapsed: true,
+  };
   let eventLogCollapsed = true;
   let decisionMinimized = false;
   let commandDecisionId: Id = "";
@@ -290,6 +315,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   let lastStorageKey = "";
   let lastSelfHealKey = "";
   let lastSelfHealSecond = -1;
+  let lastCapacityKey = "";
+  let lastCapacitySecond = -1;
   let lastVmsKey = "";
   let lastMigrationsKey = "";
   let lastTrustLinksKey = "";
@@ -393,8 +420,17 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const leftNetBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftStorageBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftSelfHealBadge = el("span", "ui-badge ui-mono ui-hidden");
+  const leftCapacityBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftVocabBadge = el("span", "ui-badge");
-  leftTitleGroup.append(leftStatusDot, leftTitle, leftCertsBadge, leftNetBadge, leftStorageBadge, leftSelfHealBadge);
+  leftTitleGroup.append(
+    leftStatusDot,
+    leftTitle,
+    leftCertsBadge,
+    leftNetBadge,
+    leftStorageBadge,
+    leftSelfHealBadge,
+    leftCapacityBadge,
+  );
 
   const leftHeaderActions = el("div", "hud-panel-actions");
   const leftExpandBtn = el("button", "ui-btn ui-btn-compact hud-panel-expand-btn");
@@ -421,6 +457,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   storagePanelWrap.setAttribute("aria-label", "Storage");
   const selfHealPanelWrap = el("div", "selfheal-panel ui-hidden");
   selfHealPanelWrap.setAttribute("aria-label", "Self-Healing");
+  const capacityPanelWrap = el("div", "capacity-panel ui-hidden");
+  capacityPanelWrap.setAttribute("aria-label", "Capacity");
   const vmsSection = el("section", "section-block vms-section ui-hidden");
   vmsSection.setAttribute("aria-label", "Virtual Machines");
   const compGroupsContainer = el("div", "section-block hud-left-details");
@@ -433,6 +471,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     networkPanelWrap,
     storagePanelWrap,
     selfHealPanelWrap,
+    capacityPanelWrap,
     vmsSection,
     compGroupsContainer,
     certsPanelWrap,
@@ -492,7 +531,11 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   leftToggleAllBtn.addEventListener("click", (ev) => {
     blurOnMouseClick(leftToggleAllBtn, ev);
     if (!lastSnapshot) return;
-    const groups = groupComponents(lastSnapshot.components, lastSnapshot.toVersion, lastSnapshot.nodes);
+    const groups = groupComponents(
+      lastSnapshot.components,
+      lastSnapshot.toVersion,
+      lastSnapshot.nodes.filter(isJoinedNode),
+    );
     const anyExpanded = groups.some((g) => !collapsedComponentGroups.has(g.name));
     if (anyExpanded) {
       for (const g of groups) collapsedComponentGroups.add(g.name);
@@ -814,12 +857,14 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     const deltaRem = (opLogResizeStartY - ev.clientY) / rootPx;
     opLogHeightRem = clampTerminalHeightRem(opLogResizeStartRem + deltaRem);
     opLogPanel.style.setProperty?.("--op-log-open-h", `${opLogHeightRem}rem`);
+    updateHudCssVars();
   };
 
   const onOpLogResizeEnd = (): void => {
     if (!opLogResizing) return;
     opLogResizing = false;
     updateViewPreferences({ terminalHeightRem: opLogHeightRem });
+    updateHudCssVars();
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
       window.removeEventListener("pointermove", onOpLogResizeMove);
       window.removeEventListener("pointerup", onOpLogResizeEnd);
@@ -1390,6 +1435,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     const hasOpenTerminal = opLogOpen && opLogVisible;
     const stacked = hasOpenDecision && hasOpenTerminal;
     hudLayer.classList.toggle("hud-decision-with-terminal", stacked);
+    hudLayer.classList.toggle("hud-terminal-open", hasOpenTerminal);
   }
 
   function updateHudCssVars(): void {
@@ -1410,6 +1456,13 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       const opRect = opLogPanel.getBoundingClientRect();
       if (opRect.height > 0) {
         hudLayer.style.setProperty?.("--hud-open-terminal-h", `${Math.ceil(opRect.height)}px`);
+        if (typeof hudLayer.getBoundingClientRect === "function") {
+          const hudRect = hudLayer.getBoundingClientRect();
+          const fromBottom = Math.ceil(hudRect.bottom - opRect.top + 8);
+          if (fromBottom > 0) {
+            hudLayer.style.setProperty?.("--hud-caption-above-terminal", `${fromBottom}px`);
+          }
+        }
       }
     }
     if (leftPanelMode !== "collapsed" && typeof leftPanel.getBoundingClientRect === "function") {
@@ -1575,13 +1628,17 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     topOperationBadge.textContent = opLabel ?? "";
     topOperationBadge.classList.toggle("ui-hidden", !opLabel || Boolean(snapshot.selfHealing));
 
-    versionValue.textContent = `${snapshot.fromVersion} → ${snapshot.toVersion}`;
+    const isSameVersion =
+      normalizeVersion(snapshot.fromVersion) === normalizeVersion(snapshot.toVersion);
+    const capacityActive = hasCapacityData(snapshot);
+    versionValue.textContent =
+      capacityActive && isSameVersion
+        ? snapshot.clusterVersion
+        : `${snapshot.fromVersion} → ${snapshot.toVersion}`;
     const reportedComplete =
       normalizeVersion(snapshot.clusterVersion) === normalizeVersion(snapshot.toVersion);
     const hideRedundantVersion =
-      Boolean(snapshot.selfHealing) &&
-      normalizeVersion(snapshot.fromVersion) === normalizeVersion(snapshot.toVersion) &&
-      reportedComplete;
+      Boolean(snapshot.selfHealing) && isSameVersion && reportedComplete;
     versionMetric.classList.toggle("ui-hidden", hideRedundantVersion);
     reportedBadge.replaceChildren(
       createIcon(reportedComplete ? "check" : "info"),
@@ -1693,7 +1750,11 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       normalizeVersion(snapshot.clusterVersion) !== normalizeVersion(snapshot.toVersion)
         ? snapshot.clusterVersion
         : snapshot.toVersion;
-    const groups = groupComponents(snapshot.components, compTargetVersion, snapshot.nodes);
+    const groups = groupComponents(
+      snapshot.components,
+      compTargetVersion,
+      snapshot.nodes.filter(isJoinedNode),
+    );
     const key = JSON.stringify([
       summary.assessmentLabel,
       summary.reportedVersion,
@@ -2366,7 +2427,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       leftSubHeader.classList.add("ui-hidden");
       cpSummaryBox.classList.add("ui-hidden");
       const hasClusterComponents =
-        groupComponents(snapshot.components, snapshot.toVersion, snapshot.nodes).length > 0;
+        groupComponents(snapshot.components, snapshot.toVersion, snapshot.nodes.filter(isJoinedNode)).length > 0;
       compGroupsContainer.classList.toggle("ui-hidden", !hasClusterComponents);
       leftTitle.textContent = "Storage";
       leftExpandBtn.title = "Expand or compact storage panel ([)";
@@ -2426,7 +2487,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     leftSubHeader.classList.add("ui-hidden");
     cpSummaryBox.classList.add("ui-hidden");
     const hasClusterComponents =
-      groupComponents(snapshot.components, snapshot.toVersion, snapshot.nodes).length > 0;
+      groupComponents(snapshot.components, snapshot.toVersion, snapshot.nodes.filter(isJoinedNode)).length > 0;
     compGroupsContainer.classList.toggle("ui-hidden", !hasClusterComponents);
     leftTitle.textContent = vm.panelTitle;
     leftExpandBtn.title = "Expand or compact self-healing panel ([)";
@@ -2466,6 +2527,66 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       },
     });
     selfHealPanelWrap.replaceChildren(fragments);
+  }
+
+  function renderCapacityPanel(snapshot: ClusterSnapshot): void {
+    const hasCerts = Boolean(snapshot.certificates && snapshot.certificates.length > 0);
+    const hasHigherPriorityLeftPanel =
+      hasCerts ||
+      snapshot.network !== undefined ||
+      snapshot.storage !== undefined ||
+      snapshot.selfHealing !== undefined ||
+      Boolean(snapshot.hostStates && snapshot.hostStates.length > 0);
+    const vm = hasHigherPriorityLeftPanel ? null : summarizeCapacity(snapshot);
+    if (!vm) {
+      hudLayer.classList.remove("hud-has-capacity");
+      leftPanel.classList.remove("hud-panel-capacity");
+      capacityPanelWrap.classList.add("ui-hidden");
+      leftCapacityBadge.classList.add("ui-hidden");
+      lastCapacityKey = "";
+      lastCapacitySecond = -1;
+      return;
+    }
+
+    hudLayer.classList.add("hud-has-capacity");
+    leftPanel.classList.add("hud-panel-capacity");
+    capacityPanelWrap.classList.remove("ui-hidden");
+    leftCapacityBadge.classList.remove("ui-hidden");
+
+    leftSubHeader.classList.add("ui-hidden");
+    cpSummaryBox.classList.add("ui-hidden");
+    const hasClusterComponents =
+      groupComponents(snapshot.components, snapshot.toVersion, snapshot.nodes.filter(isJoinedNode)).length > 0;
+    compGroupsContainer.classList.toggle("ui-hidden", !hasClusterComponents);
+    leftTitle.textContent = "Capacity";
+    leftExpandBtn.title = "Expand or compact capacity panel ([)";
+    leftCollapseBtn.title = "Collapse or restore capacity panel";
+    healthHeadingText.textContent = "Health & Alerts";
+
+    const secondBucket = Math.floor(snapshot.simSeconds);
+    const key = buildCapacityPanelMemoKey(vm, capacityPanelState);
+    const hasLiveTimers = vm.joinTokens.some((t) => !t.expired && !t.forever) || vm.failedPods.length > 0;
+    if (key === lastCapacityKey && (!hasLiveTimers || secondBucket === lastCapacitySecond)) {
+      return;
+    }
+    lastCapacityKey = key;
+    lastCapacitySecond = secondBucket;
+
+    leftCapacityBadge.replaceChildren(
+      createIcon(vm.overallIcon),
+      el("span", undefined, vm.overallLabel),
+    );
+    leftCapacityBadge.style.borderColor = vm.overallColor;
+    leftCapacityBadge.style.color = vm.overallColor;
+
+    const fragments = buildCapacityPanelContent(vm, capacityPanelState, {
+      onToggleSection: (section) => {
+        capacityPanelState[section] = !capacityPanelState[section];
+        lastCapacityKey = "";
+        if (lastSnapshot) renderCapacityPanel(lastSnapshot);
+      },
+    });
+    capacityPanelWrap.replaceChildren(fragments);
   }
 
   function renderVirtualMachines(snapshot: ClusterSnapshot): void {
@@ -3595,6 +3716,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
           n.readyCondition ?? "",
           n.unreachable ?? false,
           ...(n.taints ?? []),
+          ...(n.pressure ?? []),
           n.podCount,
           n.cpuText,
           n.cpuPct,
@@ -4011,6 +4133,23 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
           tbody.appendChild(taintTr);
         }
 
+        if (rowVm.pressure && rowVm.pressure.length > 0) {
+          const presTr = el("tr", "node-pressure-row");
+          presTr.setAttribute("data-node-pressure-id", rowVm.node.id);
+          const presTd = el("td", "node-taints-cell");
+          presTd.setAttribute("colspan", "4");
+          const presWrap = el("div", "node-taints-pills ui-mono");
+          presWrap.appendChild(el("span", "node-taints-label", "Pressure:"));
+          for (const cond of rowVm.pressure) {
+            presWrap.appendChild(
+              makeBadge("warning", cond, STATUS_COLORS.failed, "capacity-pressure-pill"),
+            );
+          }
+          presTd.appendChild(presWrap);
+          presTr.appendChild(presTd);
+          tbody.appendChild(presTr);
+        }
+
         if (rowVm.memory) {
           const mem = rowVm.memory;
           const resTr = el("tr", "node-resources-row");
@@ -4287,6 +4426,9 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
           p.nodeName ?? "",
           p.crashCount ?? -1,
           p.restartInText ?? "",
+          p.statusText ?? "",
+          p.lastTerminationReason ?? "",
+          p.nominatedNodeName ?? "",
         ]),
         hasSelfHealAppView
           ? w.instances.map((inst) => [
@@ -4297,7 +4439,32 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
               inst.crashCount ?? -1,
               inst.restartInText ?? "",
               inst.reason ?? "",
+              inst.statusText ?? "",
+              inst.lastTerminationReason ?? "",
+              inst.nominatedNodeName ?? "",
             ])
+          : null,
+        w.resources
+          ? [
+              w.resources.namespace,
+              w.resources.qosClass,
+              w.resources.priority,
+              w.resources.priorityClassName ?? "",
+              w.resources.cpuUsagePerReplica,
+              w.resources.memoryUsagePerReplicaGiB,
+              w.resources.cpuLimitPerReplica ?? -1,
+              w.resources.memoryLimitPerReplicaGiB ?? -1,
+            ]
+          : null,
+        w.hpa
+          ? [
+              w.hpa.minReplicas,
+              w.hpa.maxReplicas,
+              w.hpa.currentCpuUtilizationPercent ?? -1,
+              w.hpa.targetCpuUtilizationPercent,
+              w.hpa.desiredReplicas ?? -1,
+              w.hpa.limitedReason ?? "",
+            ]
           : null,
         w.disruptionText ?? "",
       ]),
@@ -4371,6 +4538,41 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
         head.append(nameWrap, countBadge);
         card.appendChild(head);
 
+        // Capacity metadata strip (namespace, QoS, priority, HPA) when present
+        if (w.resources || w.hpa) {
+          const capMeta = el("div", "workload-cap-meta ui-mono");
+          if (w.resources) {
+            capMeta.appendChild(el("span", "capacity-ns-tag", w.resources.namespace));
+            const qosPill = el(
+              "span",
+              `capacity-qos-pill capacity-qos-${w.resources.qosClass.toLowerCase()}`,
+              w.resources.qosClass,
+            );
+            qosPill.setAttribute("data-qos-class", w.resources.qosClass);
+            capMeta.appendChild(qosPill);
+            if (w.resources.priorityClassName) {
+              const priPill = el(
+                "span",
+                "capacity-pri-pill",
+                `${w.resources.priorityClassName} (${w.resources.priority})`,
+              );
+              priPill.setAttribute("data-priority-class", w.resources.priorityClassName);
+              capMeta.appendChild(priPill);
+            } else if (w.resources.priority !== 0) {
+              capMeta.appendChild(el("span", "capacity-pri-pill", `pri ${w.resources.priority}`));
+            }
+          }
+          if (w.hpa) {
+            const hpaPill = el(
+              "span",
+              `workload-hpa-tag${w.hpa.limitedReason ? " workload-hpa-tag-limited" : ""}`,
+              `HPA ${w.replicas}/${w.hpa.minReplicas}-${w.hpa.maxReplicas}`,
+            );
+            capMeta.appendChild(hpaPill);
+          }
+          card.appendChild(capMeta);
+        }
+
         // State summary badges for non-running states
         const alertsWrap = el("div", "workload-phase-alerts");
         let hasPhaseAlert = false;
@@ -4406,7 +4608,12 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
           hasPhaseAlert = true;
           const pend = el("span", "workload-phase-item workload-phase-pending ui-mono");
           pend.style.color = STATUS_COLORS.failed;
-          const reasonSuffix = w.pendingReasons.length > 0 ? ` (${w.pendingReasons[0]})` : "";
+          const rawReason = w.pendingReasons[0];
+          const shortReason = rawReason ? summarizePendingReason(rawReason) : undefined;
+          const reasonSuffix = shortReason ? ` (${shortReason})` : "";
+          if (rawReason) {
+            pend.title = rawReason;
+          }
           pend.append(createIcon("warning"), el("span", undefined, `${w.pendingCount} pending${reasonSuffix}`));
           alertsWrap.appendChild(pend);
         }
@@ -4424,17 +4631,20 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
             pill.style.borderColor = inst.stateColor;
             pill.style.color = inst.stateColor;
 
-            let pillText = `${inst.indexLabel} ${inst.stateKey}`;
+            let pillText = `${inst.indexLabel} ${inst.statusText ?? inst.stateKey}`;
             if (inst.stateKey === "crashed") {
+              const crashLabel = inst.statusText ?? "crashed";
               const crashTag = inst.crashCount !== undefined ? ` ×${inst.crashCount}` : "";
               const restartTag = inst.restartInText ? ` · ${inst.restartInText}` : "";
-              pillText = `${inst.indexLabel} crashed${crashTag}${restartTag}`;
+              pillText = `${inst.indexLabel} ${crashLabel}${crashTag}${restartTag}`;
             }
 
             const titleParts = [`${w.name} ${inst.indexLabel} (${inst.id}): ${inst.stateLabel}`];
             if (inst.nodeName) titleParts.push(`on ${inst.nodeName}${inst.zone ? ` (${inst.zone})` : ""}`);
-            if (inst.crashCount !== undefined) titleParts.push(`crashes: ${inst.crashCount}`);
+            if (inst.lastTerminationReason) titleParts.push(`last: ${inst.lastTerminationReason}`);
+            if (inst.crashCount !== undefined) titleParts.push(`restarts: ${inst.crashCount}`);
             if (inst.restartInText) titleParts.push(`restart: ${inst.restartInText}`);
+            if (inst.nominatedNodeName) titleParts.push(`nominated: ${inst.nominatedNodeName}`);
             if (inst.reason) titleParts.push(inst.reason);
             pill.title = titleParts.join(" · ");
 
@@ -4453,10 +4663,13 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
           const shown = detailInstances.slice(0, 6);
           for (const inst of shown) {
             const row = el("div", `workload-inst-detail-row workload-inst-detail-${inst.stateKey}`);
-            const parts: string[] = [`${inst.indexLabel} ${inst.stateKey}`];
+            const parts: string[] = [`${inst.indexLabel} ${inst.statusText ?? inst.stateKey}`];
             if (inst.stateKey === "crashed") {
+              if (inst.lastTerminationReason && inst.lastTerminationReason !== inst.statusText) {
+                parts.push(`last: ${inst.lastTerminationReason}`);
+              }
               if (inst.crashCount !== undefined) {
-                parts.push(`crashes: ${inst.crashCount}`);
+                parts.push(inst.statusText ? `restarts: ${inst.crashCount}` : `crashes: ${inst.crashCount}`);
               }
               if (inst.restartInText) {
                 parts.push(
@@ -4467,6 +4680,9 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
               } else {
                 parts.push("no further restarts");
               }
+            }
+            if (inst.nominatedNodeName) {
+              parts.push(`nominated → ${inst.nominatedNodeName}`);
             }
             if (inst.reason) {
               parts.push(inst.reason);
@@ -4563,16 +4779,91 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       }
       if (w.pendingCount > 0) {
         hasPhaseAlert = true;
-        const reasonSuffix = w.pendingReasons.length > 0 ? ` (${w.pendingReasons[0]})` : "";
-        const pend = el("span", "workload-phase-item ui-mono");
+        const rawReason = w.pendingReasons[0];
+        const shortReason = rawReason ? summarizePendingReason(rawReason) : undefined;
+        const reasonSuffix = shortReason ? ` (${shortReason})` : "";
+        const pend = el("span", "workload-phase-item workload-phase-pending ui-mono");
         pend.style.color = STATUS_COLORS.failed;
+        if (rawReason) {
+          pend.title = rawReason;
+        }
         pend.append(createIcon("warning"), el("span", undefined, `${w.pendingCount} pending${reasonSuffix}`));
         alertsWrap.appendChild(pend);
+        if (rawReason && shortReason && shortReason !== rawReason) {
+          alertsWrap.appendChild(el("div", "workload-pending-full-reason ui-mono", rawReason));
+        }
       }
 
       chip.append(head, sub);
+      if (w.resources || w.hpa) {
+        const capMeta = el("div", "workload-cap-meta ui-mono");
+        if (w.resources) {
+          capMeta.appendChild(el("span", "capacity-ns-tag", w.resources.namespace));
+          const qosPill = el(
+            "span",
+            `capacity-qos-pill capacity-qos-${w.resources.qosClass.toLowerCase()}`,
+            w.resources.qosClass,
+          );
+          qosPill.setAttribute("data-qos-class", w.resources.qosClass);
+          capMeta.appendChild(qosPill);
+          if (w.resources.priorityClassName) {
+            const priPill = el(
+              "span",
+              "capacity-pri-pill",
+              `${w.resources.priorityClassName} (${w.resources.priority})`,
+            );
+            priPill.setAttribute("data-priority-class", w.resources.priorityClassName);
+            capMeta.appendChild(priPill);
+          } else if (w.resources.priority !== 0) {
+            capMeta.appendChild(el("span", "capacity-pri-pill", `pri ${w.resources.priority}`));
+          }
+        }
+        if (w.hpa) {
+          const hpaPill = el(
+            "span",
+            `workload-hpa-tag${w.hpa.limitedReason ? " workload-hpa-tag-limited" : ""}`,
+            `HPA ${w.replicas}/${w.hpa.minReplicas}-${w.hpa.maxReplicas}`,
+          );
+          capMeta.appendChild(hpaPill);
+        }
+        chip.appendChild(capMeta);
+        if (w.resources) {
+          const reqStr = `${formatCpuQuantity(w.resources.cpuUsagePerReplica)} use`;
+          const memUseStr =
+            w.resources.memoryUsagePerReplicaGiB > 0
+              ? ` · ${formatMemoryQuantityGiB(w.resources.memoryUsagePerReplicaGiB)}`
+              : "";
+          const limParts: string[] = [];
+          if (w.resources.cpuLimitPerReplica !== undefined) {
+            limParts.push(`cpu ${formatCpuQuantity(w.resources.cpuLimitPerReplica)}`);
+          }
+          if (w.resources.memoryLimitPerReplicaGiB !== undefined) {
+            limParts.push(`mem ${formatMemoryQuantityGiB(w.resources.memoryLimitPerReplicaGiB)}`);
+          }
+          const limStr = limParts.length > 0 ? ` · lim ${limParts.join("/")}` : "";
+          chip.appendChild(
+            el("div", "workload-cap-usage ui-mono", `${reqStr}${memUseStr}${limStr}`),
+          );
+        }
+      }
       if (hasPhaseAlert) {
         chip.appendChild(alertsWrap);
+      }
+      const nominatedPending = w.affectedPods.filter(
+        (p) => p.phase === "pending" && p.nominatedNodeName,
+      );
+      if (nominatedPending.length > 0) {
+        const nomList = el("div", "workload-affected-pods ui-mono");
+        for (const p of nominatedPending.slice(0, 3)) {
+          nomList.appendChild(
+            el(
+              "div",
+              "workload-affected-pod workload-nominated-pod",
+              `${p.id}: nominated → ${p.nominatedNodeName}`,
+            ),
+          );
+        }
+        chip.appendChild(nomList);
       }
       const notablePods = w.affectedPods.filter((p) => p.phase === "terminating" || p.unreachable);
       if (notablePods.length > 0 && (hasNetwork || w.unreachableCount > 0)) {
@@ -4686,7 +4977,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       const terminalFrame = el("div", "decision-terminal-frame");
       const shellBar = el("div", "decision-shell-bar");
       const promptText = decision.shellPrompt?.trim() || "$";
-      const knownNodeIds = snapshot.nodes.map((n) => n.name);
+      const knownNodeIds = snapshot.nodes.filter(isJoinedNode).map((n) => n.name);
       const logRowsForContext = snapshot.operationLog
         ? summarizeOperationLog(snapshot.operationLog, knownNodeIds)
         : [];
@@ -4781,6 +5072,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   }
 
   function computeLeftPanelStatus(snapshot: ClusterSnapshot): "ok" | "warning" | "error" {
+    const joinedNodes = snapshot.nodes.filter(isJoinedNode);
+    const capacityActive = hasCapacityData(snapshot);
     if (
       snapshot.components.some((c) => c.degraded || !c.available) ||
       snapshot.datastore?.quorum === "lost" ||
@@ -4790,7 +5083,16 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       snapshot.certificates?.some((c) => c.expiresAtSimSeconds - snapshot.simSeconds <= 0) ||
       snapshot.network?.devices.some((d) => d.status === "down") ||
       snapshot.network?.bonds?.some((b) => b.status === "down") ||
-      snapshot.network?.vips?.some((v) => !v.holderNodeId)
+      snapshot.network?.vips?.some((v) => !v.holderNodeId) ||
+      (capacityActive &&
+        (joinedNodes.some((n) => (n.pressure?.length ?? 0) > 0) ||
+          snapshot.pods.some((p) => p.phase === "pending" || p.phase === "crashed") ||
+          (snapshot.capacity?.failedPods.length ?? 0) > 0 ||
+          Boolean(
+            snapshot.capacity?.quotas.some((q) =>
+              Object.values(q.usedFraction).some((f) => f >= 1),
+            ),
+          )))
     ) {
       return "error";
     }
@@ -4805,7 +5107,25 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       snapshot.certificates?.some((c) => c.transitional || c.expiresAtSimSeconds - snapshot.simSeconds < 30 * 86400) ||
       snapshot.network?.devices.some((d) => d.status === "upgrading" || d.status === "rebooting") ||
       snapshot.network?.bonds?.some((b) => b.status === "degraded") ||
-      snapshot.workloads.some((w) => w.vm && (!w.vm.liveMigratable || w.vm.status === "Migrating"))
+      snapshot.workloads.some((w) => w.vm && (!w.vm.liveMigratable || w.vm.status === "Migrating")) ||
+      (capacityActive &&
+        (snapshot.workloads.some((w) => Boolean(w.hpa?.limitedReason)) ||
+          joinedNodes.some(
+            (n) =>
+              n.role === "worker" &&
+              n.capacityCpu > 0 &&
+              n.allocatedCpu / n.capacityCpu >= 0.85,
+          ) ||
+          Boolean(
+            snapshot.capacity?.quotas.some((q) =>
+              Object.values(q.usedFraction).some((f) => f >= 0.85),
+            ),
+          ) ||
+          Boolean(
+            snapshot.capacity?.joinTokens.some(
+              (t) => t.expired || t.expiresAtSimSeconds === null,
+            ),
+          )))
     ) {
       return "warning";
     }
@@ -4813,11 +5133,18 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   }
 
   function computeRightPanelStatus(snapshot: ClusterSnapshot): "ok" | "warning" | "error" {
+    const joinedNodes = snapshot.nodes.filter(isJoinedNode);
     if (
       snapshot.stalled ||
       snapshot.alerts.some((a) => a.severity === "critical") ||
       snapshot.groups.some((g) => g.degradedCount > 0 || g.phase === "failed") ||
-      snapshot.nodes.some((n) => n.lifecycle === "failed" || Boolean(n.unreachable) || n.healthLed === "red") ||
+      joinedNodes.some(
+        (n) =>
+          n.lifecycle === "failed" ||
+          Boolean(n.unreachable) ||
+          n.healthLed === "red" ||
+          (n.pressure?.length ?? 0) > 0,
+      ) ||
       snapshot.pods.some((p) => p.phase === "pending" || p.phase === "crashed" || Boolean(p.unreachable)) ||
       snapshot.workloads.some((w) => Boolean(w.storageBlocked)) ||
       snapshot.trustLinks?.some((l) => l.status === "broken") ||
@@ -4828,7 +5155,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     if (
       snapshot.alerts.some((a) => a.severity === "warning") ||
       snapshot.groups.some((g) => g.paused || g.updatingCount > 0) ||
-      snapshot.nodes.some((n) => n.lifecycle !== "ready" || !n.schedulable || n.healthLed === "amber") ||
+      joinedNodes.some((n) => n.lifecycle !== "ready" || !n.schedulable || n.healthLed === "amber") ||
       snapshot.pods.some((p) => p.phase === "terminating" || p.phase === "evacuating" || p.phase === "starting" || Boolean(p.suspect)) ||
       snapshot.trustLinks?.some((l) => l.status === "transition") ||
       snapshot.migrations?.some((m) => m.phase !== "Succeeded" && m.phase !== "Failed")
@@ -4891,11 +5218,15 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
 
       if (snapshot.caption.term) {
         captionGlossaryLabel.textContent = `Glossary · ${snapshot.caption.term.word}`;
+        captionGlossaryChip.setAttribute("data-glossary-term", snapshot.caption.term.word);
+        captionGlossaryChip.title = `${snapshot.caption.term.word}: ${snapshot.caption.term.meaning}`;
         captionTermWord.textContent = `Glossary · ${snapshot.caption.term.word}`;
         captionTermMeaning.textContent = snapshot.caption.term.meaning;
         captionGlossaryChip.classList.remove("ui-hidden");
       } else {
         captionGlossaryChip.classList.add("ui-hidden");
+        captionGlossaryChip.removeAttribute("data-glossary-term");
+        captionGlossaryChip.title = "";
         captionGlossaryOpen = false;
         syncCaptionGlossaryPopover();
       }
@@ -5069,7 +5400,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     opLogTitleText.textContent = titleLabel;
     opLogStripTitle.textContent = titleLabel;
 
-    const knownNodeIds = snapshot.nodes.map((n) => n.name);
+    const knownNodeIds = snapshot.nodes.filter(isJoinedNode).map((n) => n.name);
     const rows = summarizeOperationLog(rawLog, knownNodeIds);
     const activeDecisionPrompt =
       snapshot.pendingDecision?.style === "command" ? snapshot.pendingDecision.shellPrompt : undefined;
@@ -5794,12 +6125,22 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       selfHealPanelState.workersCollapsed = false;
       selfHealPanelState.hostsCollapsed = false;
       selfHealPanelState.alertsCollapsed = false;
+      capacityPanelState.nodesCollapsed = false;
+      capacityPanelState.pendingCollapsed = false;
+      capacityPanelState.hpasCollapsed = false;
+      capacityPanelState.failedPodsCollapsed = false;
+      capacityPanelState.quotasCollapsed = false;
+      capacityPanelState.priorityCollapsed = false;
+      capacityPanelState.tokensCollapsed = false;
+      capacityPanelState.glossaryCollapsed = true;
       lastComponentsKey = "";
       lastCertsKey = "";
       lastNetworkKey = "";
       lastStorageKey = "";
       lastSelfHealKey = "";
       lastSelfHealSecond = -1;
+      lastCapacityKey = "";
+      lastCapacitySecond = -1;
       lastVmsKey = "";
       lastMigrationsKey = "";
       lastTrustLinksKey = "";
@@ -5813,8 +6154,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       lastBackupsKey = "";
       lastDecisionKey = "";
       lastScenarioSelectKey = "";
-      hudLayer.classList.remove("hud-has-certs", "hud-has-virt", "hud-has-network", "hud-has-storage", "hud-has-selfheal");
-      leftPanel.classList.remove("hud-panel-certs", "hud-panel-virt", "hud-panel-network", "hud-panel-storage", "hud-panel-selfheal");
+      hudLayer.classList.remove("hud-has-certs", "hud-has-virt", "hud-has-network", "hud-has-storage", "hud-has-selfheal", "hud-has-capacity", "hud-terminal-open");
+      leftPanel.classList.remove("hud-panel-certs", "hud-panel-virt", "hud-panel-network", "hud-panel-storage", "hud-panel-selfheal", "hud-panel-capacity");
       certsPanelWrap.classList.add("ui-hidden");
       leftCertsBadge.classList.add("ui-hidden");
       networkPanelWrap.classList.add("ui-hidden");
@@ -5823,6 +6164,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       leftStorageBadge.classList.add("ui-hidden");
       selfHealPanelWrap.classList.add("ui-hidden");
       leftSelfHealBadge.classList.add("ui-hidden");
+      capacityPanelWrap.classList.add("ui-hidden");
+      leftCapacityBadge.classList.add("ui-hidden");
       topSelfHealBadge.classList.add("ui-hidden");
       versionMetric.classList.remove("ui-hidden");
       healthHeadingText.textContent = "Update Health";
@@ -5881,6 +6224,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       renderNetworkPanel(snapshot);
       renderStoragePanel(snapshot);
       renderSelfHealPanel(snapshot);
+      renderCapacityPanel(snapshot);
       renderVirtualMachines(snapshot);
       renderTrustLinks(snapshot);
       renderGroups(snapshot);

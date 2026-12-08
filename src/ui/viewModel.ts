@@ -11,6 +11,7 @@ import {
   type DiskState,
   type HealthLed,
   type HostState,
+  type HpaState,
   type Id,
   type LogLine,
   type MigrationState,
@@ -21,11 +22,13 @@ import {
   type NetworkLinkLayout,
   type NetworkLinkState,
   type NodeLifecycle,
+  type NodePressureCondition,
   type NodeState,
   type OsdState,
   type PlatformVocabulary,
   type PodPhase,
   type PowerState,
+  type QosClass,
   type ScenarioDefinition,
   type ScoreReport,
   type SelfHealingState,
@@ -35,6 +38,7 @@ import {
   type TrustLink,
   type UpdateGroupState,
   type VirtualMachineInfo,
+  type WorkloadResources,
   type WorkloadState,
 } from "../core/contracts";
 
@@ -172,6 +176,10 @@ export interface NodeRowViewModel {
   readyConditionColor?: string;
   taints?: string[];
   unreachable?: boolean;
+  /** Capacity lessons: active pressure conditions and actual usage. */
+  pressure?: NodePressureCondition[];
+  usedCpu?: number;
+  usedMemoryGiB?: number;
 }
 
 export interface GroupViewModel {
@@ -227,6 +235,10 @@ export interface WorkloadAffectedPodViewModel {
   crashCount?: number;
   restartInSeconds?: number;
   restartInText?: string;
+  statusText?: string;
+  lastTerminationReason?: string;
+  nominatedNodeId?: Id;
+  nominatedNodeName?: string;
 }
 
 export type WorkloadInstanceStateKey =
@@ -255,6 +267,10 @@ export interface WorkloadInstanceViewModel {
   crashCount?: number;
   restartInSeconds?: number;
   restartInText?: string;
+  statusText?: string;
+  lastTerminationReason?: string;
+  nominatedNodeId?: Id;
+  nominatedNodeName?: string;
 }
 
 export interface WorkloadViewModel {
@@ -283,6 +299,8 @@ export interface WorkloadViewModel {
   isVm: boolean;
   memoryPerReplicaGiB?: number;
   storageBlocked: boolean;
+  resources?: WorkloadResources;
+  hpa?: HpaState;
 }
 
 export interface VirtualMachineRowViewModel {
@@ -994,6 +1012,183 @@ export interface SelfHealingSummaryViewModel {
   instanceVocab: string;
 }
 
+export type CapacityTone = "ok" | "warning" | "error";
+
+export interface CapacityNodeViewModel {
+  id: Id;
+  name: string;
+  role: NodeState["role"];
+  lifecycle: NodeLifecycle;
+  schedulable: boolean;
+  readyCondition?: NodeState["readyCondition"];
+  ledColor: string;
+  statusLabel: string;
+  statusTone: CapacityTone;
+  statusIcon: StatusIconKind;
+  statusColor: string;
+  podCount: number;
+  cpuCapacity: number;
+  cpuRequested: number;
+  cpuUsed?: number;
+  cpuReqPct: number;
+  cpuUsedPct?: number;
+  cpuReqText: string;
+  cpuUsedText?: string;
+  cpuGapPct?: number;
+  cpuReqTone: CapacityTone;
+  cpuUsedTone?: CapacityTone;
+  hasMemory: boolean;
+  memCapacityGiB: number;
+  memRequestedGiB: number;
+  memUsedGiB?: number;
+  memReqPct: number;
+  memUsedPct?: number;
+  memReqText?: string;
+  memUsedText?: string;
+  memReqTone: CapacityTone;
+  memUsedTone?: CapacityTone;
+  pressure: NodePressureCondition[];
+  taints: string[];
+}
+
+export interface CapacityPendingPodViewModel {
+  id: Id;
+  workloadId: Id;
+  workloadName: string;
+  namespace?: string;
+  color: string;
+  reason?: string;
+  nominatedNodeId?: Id;
+  nominatedNodeName?: string;
+  qosClass?: QosClass;
+  priority?: number;
+  priorityClassName?: string;
+}
+
+export interface CapacityQuotaResourceViewModel {
+  resource: string;
+  used: string;
+  hard: string;
+  usedFraction: number;
+  usedPct: number;
+  tone: CapacityTone;
+  barColor: string;
+}
+
+export interface CapacityQuotaViewModel {
+  namespace: string;
+  name: string;
+  resources: CapacityQuotaResourceViewModel[];
+  anyExceeded: boolean;
+  anyHigh: boolean;
+}
+
+export interface CapacityLimitRangeViewModel {
+  namespace: string;
+  name: string;
+  defaultRequestText?: string;
+  defaultLimitText?: string;
+}
+
+export interface CapacityPriorityClassViewModel {
+  name: string;
+  value: number;
+  valueText: string;
+  globalDefault: boolean;
+  preemptionPolicy: "PreemptLowerPriority" | "Never";
+  builtIn: boolean;
+}
+
+export interface CapacityHpaViewModel {
+  workloadId: Id;
+  workloadName: string;
+  reference: string;
+  namespace?: string;
+  color: string;
+  currentReplicas: number;
+  desiredReplicas: number;
+  minReplicas: number;
+  maxReplicas: number;
+  currentCpuPct: number | null;
+  targetCpuPct: number;
+  targetsText: string;
+  limitedReason?: string;
+  isLimited: boolean;
+  fillPct: number;
+  tone: CapacityTone;
+  barColor: string;
+}
+
+export interface CapacityFailedPodViewModel {
+  id: Id;
+  name: string;
+  namespace: string;
+  workloadId: Id;
+  nodeId: Id;
+  nodeName: string;
+  reason: string;
+  message: string;
+  atSimSeconds: number;
+  ageText: string;
+}
+
+export interface CapacityJoinTokenViewModel {
+  id: string;
+  expired: boolean;
+  forever: boolean;
+  ttlText: string;
+  statusLabel: "Active" | "Forever" | "Expired";
+  tone: CapacityTone;
+  icon: StatusIconKind;
+  color: string;
+}
+
+export interface CapacitySummaryViewModel {
+  nodeCount: number;
+  workerCount: number;
+  fleetCpuCap: number;
+  fleetCpuReq: number;
+  fleetCpuUsed?: number;
+  fleetCpuReqPct: number;
+  fleetCpuUsedPct?: number;
+  fleetCpuGapPct?: number;
+  fleetCpuReqText: string;
+  fleetCpuUsedText?: string;
+  hasIdleButFullGap: boolean;
+  fleetHasMemory: boolean;
+  fleetMemCapGiB: number;
+  fleetMemReqGiB: number;
+  fleetMemUsedGiB?: number;
+  fleetMemReqPct: number;
+  fleetMemUsedPct?: number;
+  fleetMemReqText?: string;
+  fleetMemUsedText?: string;
+  pressureNodeCount: number;
+  notReadyNodeCount: number;
+  cordonedNodeCount: number;
+  pendingCount: number;
+  failedPodCount: number;
+  limitedHpaCount: number;
+  exceededQuotaCount: number;
+  activeJoinTokenCount: number;
+  expiredJoinTokenCount: number;
+  foreverJoinTokenCount: number;
+  overallLabel: string;
+  overallIcon: StatusIconKind;
+  overallColor: string;
+  overallTone: CapacityTone;
+  nodes: CapacityNodeViewModel[];
+  pendingPods: CapacityPendingPodViewModel[];
+  hpas: CapacityHpaViewModel[];
+  failedPods: CapacityFailedPodViewModel[];
+  quotas: CapacityQuotaViewModel[];
+  limitRanges: CapacityLimitRangeViewModel[];
+  priorityClasses: CapacityPriorityClassViewModel[];
+  joinTokens: CapacityJoinTokenViewModel[];
+  nodeVocab: string;
+  instanceVocab: string;
+}
+
 export interface DebriefAvailabilityRow {
   workloadId: Id;
   name: string;
@@ -1187,6 +1382,11 @@ export function isComponentAtTargetVersion(
   return normalizeVersion(comp.version) === normalizeVersion(target);
 }
 
+/** Returns true for cluster nodes (`joined` unset or `true`); false for unjoined spare servers. */
+export function isJoinedNode(node: Pick<NodeState, "joined">): boolean {
+  return node.joined !== false;
+}
+
 export function partitionComponents(
   components: readonly ComponentState[],
   nodes: readonly NodeState[],
@@ -1194,6 +1394,7 @@ export function partitionComponents(
   const nodeIdById = new Map<string, Id>();
   const nodeIdByName = new Map<string, Id>();
   for (const node of nodes) {
+    if (!isJoinedNode(node)) continue;
     nodeIdById.set(node.id, node.id);
     nodeIdByName.set(node.name, node.id);
   }
@@ -1298,7 +1499,8 @@ export function groupComponents(
 }
 
 export function summarizeControlPlane(snapshot: ClusterSnapshot): ControlPlaneSummary {
-  const { clusterComponents } = partitionComponents(snapshot.components, snapshot.nodes);
+  const joinedNodes = snapshot.nodes.filter(isJoinedNode);
+  const { clusterComponents } = partitionComponents(snapshot.components, joinedNodes);
   const total = clusterComponents.length;
   let updatedCount = 0;
   let updatingCount = 0;
@@ -1321,10 +1523,10 @@ export function summarizeControlPlane(snapshot: ClusterSnapshot): ControlPlaneSu
   }
 
   const waitingCount = Math.max(0, total - updatedCount - updatingCount);
-  const cpNodeFault = snapshot.nodes.some(
+  const cpNodeFault = joinedNodes.some(
     (n) => n.role === "control-plane" && (n.lifecycle === "failed" || n.power === "faulted"),
   );
-  const cpNodeProgressing = snapshot.nodes.some(
+  const cpNodeProgressing = joinedNodes.some(
     (n) => n.role === "control-plane" && n.lifecycle !== "ready",
   );
   const reportedComplete =
@@ -1677,6 +1879,9 @@ function summarizeNodeRow(
     readyConditionColor,
     taints,
     unreachable,
+    pressure: node.pressure && node.pressure.length > 0 ? [...node.pressure] : undefined,
+    usedCpu: node.usedCpu,
+    usedMemoryGiB: node.usedMemoryGiB,
   };
 }
 
@@ -1768,10 +1973,14 @@ function summarizeGroupMemoryHeadroom(
 }
 
 export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
-  const { componentsByNodeId } = partitionComponents(snapshot.components, snapshot.nodes);
+  const joinedNodes = snapshot.nodes.filter(isJoinedNode);
+  const unjoinedNodeIds = new Set<Id>(
+    snapshot.nodes.filter((n) => !isJoinedNode(n)).map((n) => n.id),
+  );
+  const { componentsByNodeId } = partitionComponents(snapshot.components, joinedNodes);
   const caBadgeById = buildCaBadgeMap(snapshot.certificates, snapshot.simSeconds);
   const nodeById = new Map<Id, NodeState>();
-  for (const node of snapshot.nodes) {
+  for (const node of joinedNodes) {
     nodeById.set(node.id, node);
   }
 
@@ -1810,20 +2019,22 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
     const groupNodes: NodeState[] = [];
 
     for (const id of group.nodeIds) {
+      if (unjoinedNodeIds.has(id)) continue;
       const node = nodeById.get(id);
       if (node && !seenIds.has(id)) {
         seenIds.add(id);
         groupNodes.push(node);
       }
     }
-    for (const node of snapshot.nodes) {
+    for (const node of joinedNodes) {
       if (node.groupId === group.id && !seenIds.has(node.id)) {
         seenIds.add(node.id);
         groupNodes.push(node);
       }
     }
 
-    const totalNodes = Math.max(group.nodeIds.length, groupNodes.length);
+    const joinedGroupNodeIdsCount = group.nodeIds.filter((id) => !unjoinedNodeIds.has(id)).length;
+    const totalNodes = Math.max(joinedGroupNodeIdsCount, groupNodes.length);
     const completionPct = totalNodes > 0 ? Math.round((group.updatedCount / totalNodes) * 100) : 0;
     const completionText = `${completionPct}% (${group.updatedCount}/${totalNodes})`;
     const nodeRows = groupNodes.map((n) =>
@@ -2038,16 +2249,18 @@ function classifyWorkloadInstanceState(
   phase: PodPhase,
   suspect: boolean,
   unreachable: boolean,
+  statusText?: string,
 ): {
   stateKey: WorkloadInstanceStateKey;
   stateLabel: string;
   stateIcon: StatusIconKind;
   stateColor: string;
 } {
+  const cleanStatusText = statusText?.trim() || undefined;
   if (suspect) {
     return {
       stateKey: "suspect",
-      stateLabel: "Suspect",
+      stateLabel: cleanStatusText ?? "Suspect",
       stateIcon: "warning",
       stateColor: STATUS_COLORS.cordoned,
     };
@@ -2055,7 +2268,7 @@ function classifyWorkloadInstanceState(
   if (phase === "crashed") {
     return {
       stateKey: "crashed",
-      stateLabel: "Crashed",
+      stateLabel: cleanStatusText ?? "Crashed",
       stateIcon: "error",
       stateColor: STATUS_COLORS.failed,
     };
@@ -2063,7 +2276,7 @@ function classifyWorkloadInstanceState(
   if (phase === "pending") {
     return {
       stateKey: "pending",
-      stateLabel: "Pending",
+      stateLabel: cleanStatusText ?? "Pending",
       stateIcon: "warning",
       stateColor: STATUS_COLORS.failed,
     };
@@ -2071,7 +2284,7 @@ function classifyWorkloadInstanceState(
   if (phase === "starting") {
     return {
       stateKey: "starting",
-      stateLabel: "Starting",
+      stateLabel: cleanStatusText ?? "Starting",
       stateIcon: "working",
       stateColor: STATUS_COLORS.working,
     };
@@ -2079,7 +2292,7 @@ function classifyWorkloadInstanceState(
   if (phase === "evacuating") {
     return {
       stateKey: "evacuating",
-      stateLabel: "Evacuating",
+      stateLabel: cleanStatusText ?? "Evacuating",
       stateIcon: "evacuate",
       stateColor: "#38bdf8",
     };
@@ -2087,7 +2300,7 @@ function classifyWorkloadInstanceState(
   if (phase === "terminating") {
     return {
       stateKey: "terminating",
-      stateLabel: "Terminating",
+      stateLabel: cleanStatusText ?? "Terminating",
       stateIcon: "power",
       stateColor: STATUS_COLORS.cordoned,
     };
@@ -2095,14 +2308,14 @@ function classifyWorkloadInstanceState(
   if (unreachable) {
     return {
       stateKey: "running",
-      stateLabel: "Unreachable",
+      stateLabel: cleanStatusText ?? "Unreachable",
       stateIcon: "warning",
       stateColor: STATUS_COLORS.failed,
     };
   }
   return {
     stateKey: "running",
-    stateLabel: "Running",
+    stateLabel: cleanStatusText ?? "Running",
     stateIcon: "check",
     stateColor: STATUS_COLORS.newVersion,
   };
@@ -2195,7 +2408,14 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       restartInText = remaining > 0 ? formatDurationSince(remaining) : "restarting…";
     }
 
-    const instState = classifyWorkloadInstanceState(pod.phase, isSuspect, isUnreachable);
+    const statusText = pod.statusText?.trim() || undefined;
+    const lastTerminationReason = pod.lastTerminationReason?.trim() || undefined;
+    const nominatedNodeId = pod.nominatedNodeId || undefined;
+    const nominatedNodeName = nominatedNodeId
+      ? nodeNameById.get(nominatedNodeId) ?? nominatedNodeId
+      : undefined;
+
+    const instState = classifyWorkloadInstanceState(pod.phase, isSuspect, isUnreachable, statusText);
     const instanceVm: WorkloadInstanceViewModel = {
       id: pod.id,
       indexLabel: extractInstanceIndexLabel(pod.id, entry.instances.length),
@@ -2213,6 +2433,10 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       crashCount: pod.crashCount,
       restartInSeconds,
       restartInText,
+      statusText,
+      lastTerminationReason,
+      nominatedNodeId,
+      nominatedNodeName,
     };
     entry.instances.push(instanceVm);
 
@@ -2227,7 +2451,7 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
         id: pod.id,
         nodeName,
         phase: pod.phase,
-        phaseLabel: isSuspect ? "Suspect" : formatPodPhaseLabel(pod.phase),
+        phaseLabel: isSuspect ? "Suspect" : statusText ?? formatPodPhaseLabel(pod.phase),
         unreachable: isUnreachable,
         reason,
       };
@@ -2235,6 +2459,10 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       if (pod.crashCount !== undefined) affected.crashCount = pod.crashCount;
       if (restartInSeconds !== undefined) affected.restartInSeconds = restartInSeconds;
       if (restartInText !== undefined) affected.restartInText = restartInText;
+      if (statusText !== undefined) affected.statusText = statusText;
+      if (lastTerminationReason !== undefined) affected.lastTerminationReason = lastTerminationReason;
+      if (nominatedNodeId !== undefined) affected.nominatedNodeId = nominatedNodeId;
+      if (nominatedNodeName !== undefined) affected.nominatedNodeName = nominatedNodeName;
       entry.affectedPods.push(affected);
     }
   }
@@ -2313,6 +2541,8 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       isVm: Boolean(w.vm),
       memoryPerReplicaGiB: w.memoryPerReplicaGiB,
       storageBlocked,
+      resources: w.resources,
+      hpa: w.hpa,
     };
   });
 }
@@ -4844,9 +5074,10 @@ export function summarizeSelfHealing(
   }
 
   // 2. Physical hypervisor hosts
+  const joinedNodes = snapshot.nodes.filter(isJoinedNode);
   const serverById = new Map(snapshot.datacenter.servers.map((s) => [s.id, s]));
   const vmCountsByHost = new Map<Id, { total: number; unhealthy: number }>();
-  for (const node of snapshot.nodes) {
+  for (const node of joinedNodes) {
     if (!node.hostServerId) continue;
     let entry = vmCountsByHost.get(node.hostServerId);
     if (!entry) {
@@ -4898,7 +5129,7 @@ export function summarizeSelfHealing(
   });
 
   // 3. Compute / worker nodes health & memory/CPU capacity
-  const workerNodes = snapshot.nodes.filter((n) => n.role === "worker");
+  const workerNodes = joinedNodes.filter((n) => n.role === "worker");
   const usesMemoryGiB = workerNodes.some(
     (n) => n.capacityMemoryGiB !== undefined && n.capacityMemoryGiB > 0,
   );
@@ -5099,7 +5330,7 @@ export function summarizeSelfHealing(
 
   // 4. Non-worker nodes currently unhealthy (e.g. control-plane / infra VMs on a dead host or AZ)
   const unhealthyOtherNodes: SelfHealOtherNodeIssueViewModel[] = [];
-  for (const node of snapshot.nodes) {
+  for (const node of joinedNodes) {
     if (node.role === "worker") continue;
     const isDown =
       node.lifecycle === "failed" ||
@@ -5172,6 +5403,596 @@ export function summarizeSelfHealing(
     nodeVocab,
     hostVocab,
     instanceVocab,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Capacity & Scheduling (snapshot.capacity, node usedCpu/pressure, workload resources/hpa)
+// ---------------------------------------------------------------------------
+
+export function formatCpuQuantity(cores: number): string {
+  if (!Number.isFinite(cores) || cores <= 0) return "0";
+  if (cores < 1) {
+    return `${Math.round(cores * 1000)}m`;
+  }
+  const rounded = Math.round(cores * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+export function formatMemoryQuantityGiB(gib: number): string {
+  if (!Number.isFinite(gib) || gib <= 0) return "0";
+  if (gib < 1) {
+    return `${Math.round(gib * 1024)}Mi`;
+  }
+  const rounded = Math.round(gib * 10) / 10;
+  return Number.isInteger(rounded) ? `${rounded}Gi` : `${rounded.toFixed(1)}Gi`;
+}
+
+/**
+ * Produces a concise summary for long scheduling failure strings (e.g. Kubernetes FitError
+ * histograms) in narrow compact cards while preserving short reasons verbatim.
+ */
+export function summarizePendingReason(reason: string): string {
+  const trimmed = reason.trim();
+  if (trimmed.length <= 42) return trimmed;
+
+  const availIdx = trimmed.indexOf("nodes are available:");
+  if (availIdx >= 0) {
+    const preIdx = trimmed.indexOf("preemption:");
+    const body = trimmed.slice(
+      availIdx + "nodes are available:".length,
+      preIdx >= 0 ? preIdx : trimmed.length,
+    );
+    const hasCpu = /Insufficient cpu/i.test(body);
+    const hasMem = /Insufficient memory/i.test(body);
+    const hasPods = /Too many pods/i.test(body);
+    const hasUnsched = /were unschedulable/i.test(body);
+    const hasTaint = /untolerated taint/i.test(body);
+
+    const parts: string[] = [];
+    if (hasCpu && hasMem) {
+      parts.push("Insufficient cpu & memory");
+    } else if (hasCpu) {
+      parts.push("Insufficient cpu");
+    } else if (hasMem) {
+      parts.push("Insufficient memory");
+    }
+    if (hasPods) parts.push("Too many pods");
+    if (hasUnsched && parts.length === 0) parts.push("nodes unschedulable");
+    if (hasTaint && parts.length === 0) parts.push("untolerated taint(s)");
+    if (parts.length > 0) {
+      return parts.join(", ");
+    }
+  }
+
+  return `${trimmed.slice(0, 39).trimEnd()}…`;
+}
+
+function formatResourceRecord(record: Record<string, string> | undefined): string | undefined {
+  if (!record) return undefined;
+  const entries = Object.entries(record).sort(([a], [b]) => a.localeCompare(b));
+  if (entries.length === 0) return undefined;
+  return entries.map(([k, v]) => `${k}=${v}`).join(", ");
+}
+
+function formatPriorityValue(value: number): string {
+  if (!Number.isFinite(value)) return "0";
+  return Math.trunc(value).toLocaleString("en-US");
+}
+
+function classifyPercentTone(pct: number): CapacityTone {
+  if (pct >= 90) return "error";
+  if (pct >= 75) return "warning";
+  return "ok";
+}
+
+export function hasCapacityData(snapshot: ClusterSnapshot): boolean {
+  if (snapshot.capacity !== undefined) return true;
+  if (
+    snapshot.nodes.some(
+      (n) =>
+        isJoinedNode(n) &&
+        (n.usedCpu !== undefined ||
+          n.usedMemoryGiB !== undefined ||
+          (n.pressure !== undefined && n.pressure.length > 0)),
+    )
+  ) {
+    return true;
+  }
+  if (snapshot.workloads.some((w) => w.resources !== undefined || w.hpa !== undefined)) {
+    return true;
+  }
+  return false;
+}
+
+export function summarizeCapacity(snapshot: ClusterSnapshot): CapacitySummaryViewModel | null {
+  if (!hasCapacityData(snapshot)) return null;
+
+  const joinedNodes = snapshot.nodes.filter(isJoinedNode);
+  const nodeNameById = new Map<Id, string>();
+  for (const node of joinedNodes) {
+    nodeNameById.set(node.id, node.name);
+  }
+  for (const srv of snapshot.datacenter.servers) {
+    if (!nodeNameById.has(srv.id)) {
+      nodeNameById.set(srv.id, srv.name ?? srv.id);
+    }
+  }
+
+  const workloadById = new Map<Id, WorkloadState>();
+  for (const w of snapshot.workloads) {
+    workloadById.set(w.id, w);
+  }
+
+  const podCountByNode = new Map<Id, number>();
+  for (const pod of snapshot.pods) {
+    if (pod.nodeId && pod.phase !== "pending") {
+      podCountByNode.set(pod.nodeId, (podCountByNode.get(pod.nodeId) ?? 0) + 1);
+    }
+  }
+
+  let pressureNodeCount = 0;
+  let notReadyNodeCount = 0;
+  let cordonedNodeCount = 0;
+
+  const nodes: CapacityNodeViewModel[] = joinedNodes.map((node) => {
+    const pressure = node.pressure ? [...node.pressure] : [];
+    const taints = node.taints ? [...node.taints] : [];
+    const hasPressure = pressure.length > 0;
+    const isNotReady =
+      node.lifecycle === "not-ready" ||
+      node.lifecycle === "failed" ||
+      node.readyCondition === "False" ||
+      node.readyCondition === "Unknown";
+    const isDraining = node.lifecycle === "draining";
+    const isCordoned =
+      node.lifecycle === "cordoned" || (node.role === "worker" && !node.schedulable);
+
+    if (hasPressure) pressureNodeCount++;
+    if (isNotReady) notReadyNodeCount++;
+    if (isCordoned || isDraining) cordonedNodeCount++;
+
+    let statusLabel = "Ready";
+    let statusTone: CapacityTone = "ok";
+    let statusIcon: StatusIconKind = "check";
+    let statusColor: string = STATUS_COLORS.newVersion;
+
+    if (isNotReady) {
+      statusLabel = node.lifecycle === "failed" ? "Failed" : "NotReady";
+      statusTone = "error";
+      statusIcon = "error";
+      statusColor = STATUS_COLORS.failed;
+    } else if (hasPressure) {
+      statusLabel = pressure[0]!;
+      statusTone = "error";
+      statusIcon = "warning";
+      statusColor = STATUS_COLORS.failed;
+    } else if (isDraining) {
+      statusLabel = formatDrainLabel(snapshot.vocabulary.drain);
+      statusTone = "warning";
+      statusIcon = "evacuate";
+      statusColor = STATUS_COLORS.working;
+    } else if (isCordoned) {
+      statusLabel = "Cordoned";
+      statusTone = "warning";
+      statusIcon = "cordon";
+      statusColor = STATUS_COLORS.cordoned;
+    }
+
+    const cpuCap = Math.max(0, node.capacityCpu);
+    const cpuReq = Math.max(0, node.allocatedCpu);
+    const cpuReqPct = cpuCap > 0 ? Math.max(0, Math.round((cpuReq / cpuCap) * 100)) : 0;
+    const cpuUsed = node.usedCpu !== undefined ? Math.max(0, node.usedCpu) : undefined;
+    const cpuUsedPct =
+      cpuUsed !== undefined && cpuCap > 0 ? Math.max(0, Math.round((cpuUsed / cpuCap) * 100)) : undefined;
+    const cpuGapPct = cpuUsedPct !== undefined ? cpuReqPct - cpuUsedPct : undefined;
+
+    const hasMemory = node.capacityMemoryGiB !== undefined && node.capacityMemoryGiB > 0;
+    const memCap = hasMemory ? Math.max(0, node.capacityMemoryGiB!) : 0;
+    const memReq = hasMemory ? Math.max(0, node.allocatedMemoryGiB ?? 0) : 0;
+    const memReqPct = hasMemory && memCap > 0 ? Math.max(0, Math.round((memReq / memCap) * 100)) : 0;
+    const memUsed = hasMemory && node.usedMemoryGiB !== undefined ? Math.max(0, node.usedMemoryGiB) : undefined;
+    const memUsedPct =
+      memUsed !== undefined && memCap > 0 ? Math.max(0, Math.round((memUsed / memCap) * 100)) : undefined;
+
+    return {
+      id: node.id,
+      name: node.name,
+      role: node.role,
+      lifecycle: node.lifecycle,
+      schedulable: node.schedulable,
+      readyCondition: node.readyCondition,
+      ledColor: getHealthLedColor(node.healthLed),
+      statusLabel,
+      statusTone,
+      statusIcon,
+      statusColor,
+      podCount: podCountByNode.get(node.id) ?? 0,
+      cpuCapacity: cpuCap,
+      cpuRequested: cpuReq,
+      cpuUsed,
+      cpuReqPct,
+      cpuUsedPct,
+      cpuReqText: `${formatCpuQuantity(cpuReq)}/${formatCpuQuantity(cpuCap)}`,
+      cpuUsedText: cpuUsed !== undefined ? formatCpuQuantity(cpuUsed) : undefined,
+      cpuGapPct,
+      cpuReqTone: classifyPercentTone(cpuReqPct),
+      cpuUsedTone: cpuUsedPct !== undefined ? classifyPercentTone(cpuUsedPct) : undefined,
+      hasMemory,
+      memCapacityGiB: memCap,
+      memRequestedGiB: memReq,
+      memUsedGiB: memUsed,
+      memReqPct,
+      memUsedPct,
+      memReqText: hasMemory
+        ? `${formatMemoryQuantityGiB(memReq)}/${formatMemoryQuantityGiB(memCap)}`
+        : undefined,
+      memUsedText: memUsed !== undefined ? formatMemoryQuantityGiB(memUsed) : undefined,
+      memReqTone: classifyPercentTone(memReqPct),
+      memUsedTone: memUsedPct !== undefined ? classifyPercentTone(memUsedPct) : undefined,
+      pressure,
+      taints,
+    };
+  });
+
+  // Sort nodes: workers first (where capacity lives), then control-plane/infra, preserving relative order
+  nodes.sort((a, b) => {
+    const aRank = a.role === "worker" ? 0 : 1;
+    const bRank = b.role === "worker" ? 0 : 1;
+    return aRank - bRank;
+  });
+
+  // Fleet aggregates across joined workers (or all joined nodes if there are no worker nodes)
+  const fleetSource = nodes.some((n) => n.role === "worker")
+    ? nodes.filter((n) => n.role === "worker")
+    : nodes;
+  const workerCount = nodes.filter((n) => n.role === "worker").length;
+
+  let fleetCpuCap = 0;
+  let fleetCpuReq = 0;
+  let fleetCpuUsedSum = 0;
+  let fleetHasCpuUsed = false;
+  let fleetMemCapGiB = 0;
+  let fleetMemReqGiB = 0;
+  let fleetMemUsedSum = 0;
+  let fleetHasMemUsed = false;
+  let fleetHasMemory = false;
+
+  for (const n of fleetSource) {
+    fleetCpuCap += n.cpuCapacity;
+    fleetCpuReq += n.cpuRequested;
+    if (n.cpuUsed !== undefined) {
+      fleetHasCpuUsed = true;
+      fleetCpuUsedSum += n.cpuUsed;
+    }
+    if (n.hasMemory) {
+      fleetHasMemory = true;
+      fleetMemCapGiB += n.memCapacityGiB;
+      fleetMemReqGiB += n.memRequestedGiB;
+      if (n.memUsedGiB !== undefined) {
+        fleetHasMemUsed = true;
+        fleetMemUsedSum += n.memUsedGiB;
+      }
+    }
+  }
+
+  const fleetCpuReqPct =
+    fleetCpuCap > 0 ? Math.max(0, Math.round((fleetCpuReq / fleetCpuCap) * 100)) : 0;
+  const fleetCpuUsed = fleetHasCpuUsed ? fleetCpuUsedSum : undefined;
+  const fleetCpuUsedPct =
+    fleetCpuUsed !== undefined && fleetCpuCap > 0
+      ? Math.max(0, Math.round((fleetCpuUsed / fleetCpuCap) * 100))
+      : undefined;
+  const fleetCpuGapPct = fleetCpuUsedPct !== undefined ? fleetCpuReqPct - fleetCpuUsedPct : undefined;
+  const hasIdleButFullGap =
+    fleetCpuReqPct >= 80 && fleetCpuUsedPct !== undefined && fleetCpuUsedPct <= 40;
+
+  const fleetMemReqPct =
+    fleetHasMemory && fleetMemCapGiB > 0
+      ? Math.max(0, Math.round((fleetMemReqGiB / fleetMemCapGiB) * 100))
+      : 0;
+  const fleetMemUsedGiB = fleetHasMemUsed ? fleetMemUsedSum : undefined;
+  const fleetMemUsedPct =
+    fleetMemUsedGiB !== undefined && fleetMemCapGiB > 0
+      ? Math.max(0, Math.round((fleetMemUsedGiB / fleetMemCapGiB) * 100))
+      : undefined;
+
+  // Pending Pods
+  const pendingPods: CapacityPendingPodViewModel[] = [];
+  for (const pod of snapshot.pods) {
+    if (pod.phase !== "pending") continue;
+    const w = workloadById.get(pod.workloadId);
+    const nominatedNodeId = pod.nominatedNodeId || undefined;
+    const nominatedNodeName = nominatedNodeId
+      ? nodeNameById.get(nominatedNodeId) ?? nominatedNodeId
+      : undefined;
+    pendingPods.push({
+      id: pod.id,
+      workloadId: pod.workloadId,
+      workloadName: w?.name ?? pod.workloadId,
+      namespace: w?.resources?.namespace,
+      color: getWorkloadColor(w?.colorIndex ?? 0),
+      reason: pod.reason?.trim() || undefined,
+      nominatedNodeId,
+      nominatedNodeName,
+      qosClass: w?.resources?.qosClass,
+      priority: w?.resources?.priority,
+      priorityClassName: w?.resources?.priorityClassName,
+    });
+  }
+
+  // HPAs
+  const hpas: CapacityHpaViewModel[] = [];
+  let limitedHpaCount = 0;
+  for (const w of snapshot.workloads) {
+    if (!w.hpa) continue;
+    const hpa = w.hpa;
+    const currentCpuPct =
+      hpa.currentCpuUtilizationPercent !== undefined && hpa.currentCpuUtilizationPercent !== null
+        ? Math.round(hpa.currentCpuUtilizationPercent)
+        : null;
+    const targetCpuPct = hpa.targetCpuUtilizationPercent;
+    const targetsText =
+      currentCpuPct === null
+        ? `cpu: <unknown>/${targetCpuPct}%`
+        : `cpu: ${currentCpuPct}%/${targetCpuPct}%`;
+    const limitedReason = hpa.limitedReason?.trim() || undefined;
+    const isLimited = Boolean(limitedReason);
+    if (isLimited) limitedHpaCount++;
+    const currentReplicas = w.replicas;
+    const desiredReplicas = hpa.desiredReplicas ?? w.replicas;
+    const fillPct =
+      hpa.maxReplicas > 0 ? Math.round(clamp01(currentReplicas / hpa.maxReplicas) * 100) : 0;
+    const tone: CapacityTone = isLimited
+      ? "warning"
+      : currentCpuPct !== null && currentCpuPct > targetCpuPct
+        ? "warning"
+        : "ok";
+    const barColor =
+      tone === "warning" ? STATUS_COLORS.working : STATUS_COLORS.newVersion;
+
+    hpas.push({
+      workloadId: w.id,
+      workloadName: w.name,
+      reference: `${w.controller ?? "Deployment"}/${w.name}`,
+      namespace: w.resources?.namespace,
+      color: getWorkloadColor(w.colorIndex),
+      currentReplicas,
+      desiredReplicas,
+      minReplicas: hpa.minReplicas,
+      maxReplicas: hpa.maxReplicas,
+      currentCpuPct,
+      targetCpuPct,
+      targetsText,
+      limitedReason,
+      isLimited,
+      fillPct,
+      tone,
+      barColor,
+    });
+  }
+
+  // Failed (Evicted) Pods
+  const failedPods: CapacityFailedPodViewModel[] = (snapshot.capacity?.failedPods ?? []).map(
+    (fp) => ({
+      id: fp.id,
+      name: fp.name,
+      namespace: fp.namespace,
+      workloadId: fp.workloadId,
+      nodeId: fp.nodeId,
+      nodeName: nodeNameById.get(fp.nodeId) ?? fp.nodeId,
+      reason: fp.reason,
+      message: fp.message,
+      atSimSeconds: fp.atSimSeconds,
+      ageText: formatDurationSince(Math.max(0, snapshot.simSeconds - fp.atSimSeconds)),
+    }),
+  );
+
+  // Quotas
+  let exceededQuotaCount = 0;
+  const quotas: CapacityQuotaViewModel[] = (snapshot.capacity?.quotas ?? []).map((q) => {
+    const keys = Array.from(new Set([...Object.keys(q.hard), ...Object.keys(q.used)])).sort();
+    let anyExceeded = false;
+    let anyHigh = false;
+    const resources: CapacityQuotaResourceViewModel[] = keys.map((res) => {
+      const hard = q.hard[res] ?? "—";
+      const used = q.used[res] ?? "0";
+      const frac = Number.isFinite(q.usedFraction[res]) ? Math.max(0, q.usedFraction[res]!) : 0;
+      const usedPct = Math.round(frac * 100);
+      let tone: CapacityTone = "ok";
+      let barColor = "#38bdf8";
+      if (frac >= 1) {
+        tone = "error";
+        barColor = STATUS_COLORS.failed;
+        anyExceeded = true;
+      } else if (frac >= 0.85) {
+        tone = "warning";
+        barColor = STATUS_COLORS.working;
+        anyHigh = true;
+      }
+      return {
+        resource: res,
+        used,
+        hard,
+        usedFraction: frac,
+        usedPct,
+        tone,
+        barColor,
+      };
+    });
+    if (anyExceeded) exceededQuotaCount++;
+    return {
+      namespace: q.namespace,
+      name: q.name,
+      resources,
+      anyExceeded,
+      anyHigh,
+    };
+  });
+
+  // LimitRanges
+  const limitRanges: CapacityLimitRangeViewModel[] = (snapshot.capacity?.limitRanges ?? []).map(
+    (lr) => ({
+      namespace: lr.namespace,
+      name: lr.name,
+      defaultRequestText: formatResourceRecord(lr.defaultRequest),
+      defaultLimitText: formatResourceRecord(lr.default),
+    }),
+  );
+
+  // PriorityClasses (highest value first)
+  const priorityClasses: CapacityPriorityClassViewModel[] = [
+    ...(snapshot.capacity?.priorityClasses ?? []),
+  ]
+    .sort((a, b) => b.value - a.value || a.name.localeCompare(b.name))
+    .map((pc) => ({
+      name: pc.name,
+      value: pc.value,
+      valueText: formatPriorityValue(pc.value),
+      globalDefault: Boolean(pc.globalDefault),
+      preemptionPolicy: pc.preemptionPolicy ?? "PreemptLowerPriority",
+      builtIn: Boolean(pc.builtIn),
+    }));
+
+  // Join Tokens
+  let activeJoinTokenCount = 0;
+  let expiredJoinTokenCount = 0;
+  let foreverJoinTokenCount = 0;
+  const joinTokens: CapacityJoinTokenViewModel[] = (snapshot.capacity?.joinTokens ?? []).map(
+    (tok) => {
+      const isForever = !tok.expired && tok.expiresAtSimSeconds === null;
+      const remaining =
+        tok.expiresAtSimSeconds !== null
+          ? Math.max(0, tok.expiresAtSimSeconds - snapshot.simSeconds)
+          : null;
+      const isExpired = tok.expired || (remaining !== null && remaining <= 0);
+
+      if (isExpired) {
+        expiredJoinTokenCount++;
+        return {
+          id: tok.id,
+          expired: true,
+          forever: false,
+          ttlText: "expired",
+          statusLabel: "Expired",
+          tone: "error",
+          icon: "error",
+          color: STATUS_COLORS.failed,
+        };
+      }
+      if (isForever) {
+        activeJoinTokenCount++;
+        foreverJoinTokenCount++;
+        return {
+          id: tok.id,
+          expired: false,
+          forever: true,
+          ttlText: "<forever>",
+          statusLabel: "Forever",
+          tone: "warning",
+          icon: "warning",
+          color: STATUS_COLORS.cordoned,
+        };
+      }
+      activeJoinTokenCount++;
+      return {
+        id: tok.id,
+        expired: false,
+        forever: false,
+        ttlText: formatDurationSince(remaining ?? 0),
+        statusLabel: "Active",
+        tone: "ok",
+        icon: "check",
+        color: STATUS_COLORS.newVersion,
+      };
+    },
+  );
+
+  // Overall panel badge
+  let overallLabel = `Req ${fleetCpuReqPct}%`;
+  let overallIcon: StatusIconKind = "check";
+  let overallColor: string = STATUS_COLORS.newVersion;
+  let overallTone: CapacityTone = "ok";
+
+  if (pressureNodeCount > 0) {
+    overallLabel = `${pressureNodeCount} Pressure`;
+    overallIcon = "error";
+    overallColor = STATUS_COLORS.failed;
+    overallTone = "error";
+  } else if (pendingPods.length > 0) {
+    overallLabel = `${pendingPods.length} Pending`;
+    overallIcon = "warning";
+    overallColor = STATUS_COLORS.failed;
+    overallTone = "error";
+  } else if (failedPods.length > 0) {
+    overallLabel = `${failedPods.length} Evicted`;
+    overallIcon = "warning";
+    overallColor = STATUS_COLORS.failed;
+    overallTone = "error";
+  } else if (exceededQuotaCount > 0) {
+    overallLabel = "Quota Full";
+    overallIcon = "warning";
+    overallColor = STATUS_COLORS.failed;
+    overallTone = "error";
+  } else if (limitedHpaCount > 0) {
+    overallLabel = "HPA Limited";
+    overallIcon = "warning";
+    overallColor = STATUS_COLORS.working;
+    overallTone = "warning";
+  } else if (fleetCpuReqPct >= 85) {
+    overallLabel = `Req ${fleetCpuReqPct}%`;
+    overallIcon = "warning";
+    overallColor = STATUS_COLORS.working;
+    overallTone = "warning";
+  }
+
+  return {
+    nodeCount: nodes.length,
+    workerCount,
+    fleetCpuCap,
+    fleetCpuReq,
+    fleetCpuUsed,
+    fleetCpuReqPct,
+    fleetCpuUsedPct,
+    fleetCpuGapPct,
+    fleetCpuReqText: `${formatCpuQuantity(fleetCpuReq)}/${formatCpuQuantity(fleetCpuCap)}`,
+    fleetCpuUsedText: fleetCpuUsed !== undefined ? formatCpuQuantity(fleetCpuUsed) : undefined,
+    hasIdleButFullGap,
+    fleetHasMemory,
+    fleetMemCapGiB,
+    fleetMemReqGiB,
+    fleetMemUsedGiB,
+    fleetMemReqPct,
+    fleetMemUsedPct,
+    fleetMemReqText: fleetHasMemory
+      ? `${formatMemoryQuantityGiB(fleetMemReqGiB)}/${formatMemoryQuantityGiB(fleetMemCapGiB)}`
+      : undefined,
+    fleetMemUsedText:
+      fleetMemUsedGiB !== undefined ? formatMemoryQuantityGiB(fleetMemUsedGiB) : undefined,
+    pressureNodeCount,
+    notReadyNodeCount,
+    cordonedNodeCount,
+    pendingCount: pendingPods.length,
+    failedPodCount: failedPods.length,
+    limitedHpaCount,
+    exceededQuotaCount,
+    activeJoinTokenCount,
+    expiredJoinTokenCount,
+    foreverJoinTokenCount,
+    overallLabel,
+    overallIcon,
+    overallColor,
+    overallTone,
+    nodes,
+    pendingPods,
+    hpas,
+    failedPods,
+    quotas,
+    limitRanges,
+    priorityClasses,
+    joinTokens,
+    nodeVocab: snapshot.vocabulary.node || "Node",
+    instanceVocab: snapshot.vocabulary.workloadInstance || "Pod",
   };
 }
 
