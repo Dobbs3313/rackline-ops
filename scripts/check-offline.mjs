@@ -7,9 +7,18 @@ if (files.length !== 1 || files[0] !== "index.html") {
   process.exit(1);
 }
 const html = readFileSync("dist/index.html", "utf8");
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+// Plain navigation links the player can click are allowed: they load nothing on their own.
+const NAV_LINKS = ["https://github.com/Dobbs3313/rackline-ops"];
+let scanned = html;
+for (const url of NAV_LINKS) {
+  for (const quote of ['"', "'"]) {
+    scanned = scanned.replace(new RegExp(`href\\s*=\\s*${quote}${escapeRegExp(url)}${quote}`, "g"), "");
+  }
+}
 // Remote loads: src/href/url()/import/fetch pointing at http(s) or protocol-relative URLs.
 const pattern = /(?:src|href)\s*=\s*["'](?:https?:)?\/\/|url\(\s*["']?(?:https?:)?\/\/|import\s*\(?\s*["'](?:https?:)?\/\/|fetch\(\s*["'](?:https?:)?\/\//gi;
-const hits = html.match(pattern) ?? [];
+const hits = scanned.match(pattern) ?? [];
 if (hits.length) {
   console.error(`Found ${hits.length} remote reference(s):`, [...new Set(hits)].slice(0, 10));
   process.exit(1);

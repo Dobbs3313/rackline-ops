@@ -59,6 +59,9 @@ interface EventLogEntry {
   summary: string;
 }
 
+/** The game's public source repository (a plain link; the game itself never loads anything remote). */
+const SOURCE_URL = "https://github.com/Dobbs3313/rackline-ops";
+
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   className?: string,
@@ -814,7 +817,19 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       blurOnMouseClick(fsBtnTitle, ev);
       void toggleFullscreen();
     });
-    header.append(headerLeft, fsBtnTitle);
+    const sourceLink = el("a", "ui-btn title-source-link");
+    sourceLink.href = SOURCE_URL;
+    sourceLink.target = "_blank";
+    sourceLink.rel = "noopener noreferrer";
+    sourceLink.title = "Open source under the MIT License (opens GitHub in a new tab)";
+    sourceLink.append(
+      createIcon("link"),
+      el("span", undefined, "Source on GitHub"),
+      el("span", "title-source-license", "MIT"),
+    );
+    const headerActions = el("div", "title-header-actions");
+    headerActions.append(sourceLink, fsBtnTitle);
+    header.append(headerLeft, headerActions);
     container.appendChild(header);
 
     // Lessons section

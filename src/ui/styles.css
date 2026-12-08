@@ -244,6 +244,27 @@
   line-height: 1.12;
 }
 
+.title-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+a.ui-btn {
+  text-decoration: none;
+}
+
+.title-source-license {
+  padding: 0.05em 0.42em;
+  font-size: 0.78em;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--ui-text-secondary);
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+}
+
 .title-subtitle {
   margin: 3px 0 0;
   font-size: clamp(13px, 0.88vw, 17px);
