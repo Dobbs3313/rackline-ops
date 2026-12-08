@@ -239,3 +239,46 @@ Lesson example (9 nodes, all Pods priority 0, workers short of CPU):
   right-sized to 500m / 2Gi. postgres is Guaranteed (4 CPU / 16Gi requests = limits). image-resizer starts BestEffort.
 - Timings (lesson defaults, UNCONFIRMED): Deployment rollout ~30–60 s; join ~1 min after the command; node Ready ~30 s
   later; memory leak fills a node in ~4 min of sim time; HPA steps every 15 s.
+
+## 11. Output details verified during the review (2026-12-08, [K8S] v1.37.3)
+
+- **Event tables** (`kubectl describe pod|node|rs|hpa`) [describe.go DescribeEvents]: `Events:` then
+  `  Type    Reason   Age   From   Message` and `  ----    ------   ----  ----   -------` (tab-aligned), rows
+  `<Type>  <Reason>  <Age>  <From>  <Message>`. **Age is always there.** Repeated events print
+  `<age> (x<count> over <first-age>)`. With no events: `Events:  <none>`.
+  - Age = `duration.HumanDuration`: under 2 min `45s`, `119s`; under 10 min `3m20s` or `3m` (whole minutes);
+    under 3 h `47m`; under 8 h `2h15m`; under 48 h `30h`; under 8 days `3d4h`; then `12d` (also used for the AGE
+    columns of `get pods` / `get nodes`).
+  - From (event source component): `default-scheduler`, `kubelet`, **`replicaset-controller`** (replica_set.go —
+    no longer UNCONFIRMED), `horizontal-pod-autoscaler` (horizontal.go).
+  - If the event's object has a field path, the message is printed as `<fieldPath>: <message>`. Kubelet container
+    events (e.g. `BackOff`) reference the container, so describe shows
+    `spec.containers{resizer}: Back-off restarting failed container resizer in pod <pod>_<ns>(<uid>)`
+    [kubelet container/ref.go `spec.containers{%s}`, kuberuntime_manager.go].
+- **Pod names** [controller_utils.go ComputeHash, util/rand, apiserver storage/names]:
+  - Deployment Pods: `<deployment>-<pod-template-hash>-<5 random>`, e.g. `web-frontend-7c9f6d5b8-q2x7k`. The hash is
+    the template's 32-bit FNV hash printed in decimal, each digit mapped to a character of `bcdfghjklmnpqrstvwxz2456789`
+    (so 8–10 characters); the 5-character suffix uses the same alphabet. Changing the Pod template (e.g.
+    `kubectl set resources`) creates a new ReplicaSet → **new hash** for the new Pods.
+  - DaemonSet Pods: `<daemonset>-<5 random>` (e.g. `cni-agent-x7k2p`). StatefulSet Pods: `<name>-<ordinal>`
+    (`postgres-0`). The generated name exists before quota admission, so quota errors name the full Pod
+    (`pods "reports-export-6d8f9c7b4-x7k2p" is forbidden: …`) [derived: names are generated before validating
+    admission].
+- **`kubectl get pods` RESTARTS** [printers.go]: `0`, or once a container restarted `<n> (<age> ago)`, e.g.
+  `1 (20s ago)`.
+- **`kubectl get nodes`** [printers.go]: columns `NAME  STATUS  ROLES  AGE  VERSION`. `-o wide` adds
+  `INTERNAL-IP  EXTERNAL-IP  OS-IMAGE  KERNEL-VERSION  CONTAINER-RUNTIME` — the game shows no IP addresses, so don't
+  use `-o wide`; mention OS image / runtime in a `#` comment instead (as lesson 7 does).
+- **`kubectl describe node` Conditions** [describe.go]: header `  Type  Status  LastHeartbeatTime  LastTransitionTime  Reason  Message`,
+  then `  ----  ------  -----------------  ------------------  ------  -------`; timestamps in Go `RFC1123Z`,
+  e.g. `Tue, 08 Dec 2026 14:02:11 +0000`.
+- **`kubectl describe hpa`** [describe.go describeHorizontalPodAutoscalerV2]: `Name:`, `Namespace:`,
+  `CreationTimestamp:` (RFC1123Z), `Reference:  Deployment/web-frontend`, `Metrics:  ( current / target )`,
+  `  resource cpu on pods  (as a percentage of request):  149% (2980m) / 70%`, `Min replicas:  3`,
+  `Max replicas:  10`, `Deployment pods:  10 current / 10 desired`, `Conditions:` with `Type  Status  Reason  Message`
+  / `----  ------  ------  -------`, then events.
+- **Quantities**: a zero quantity prints `0` (never `0Ki`). In an eviction message `available:` is the observed
+  value just under the threshold, e.g. `available: 87432Ki` (100Mi = 102400Ki).
+- **Alerts:** a kubeadm cluster has no alerting of its own (no monitoring stack in this lesson). HUD alerts must use
+  plain words, not identifiers that look like real alert names (e.g. "Drain blocked by a PodDisruptionBudget",
+  "BMC: correctable memory errors on worker-4"). `MemoryPressure` may stay: it is the real node condition type.
