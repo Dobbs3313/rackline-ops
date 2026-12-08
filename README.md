@@ -4,8 +4,9 @@ A 3D browser game that teaches DevOps engineers and platform admins how real pla
 play out on a rack of bare-metal servers: upgrades, failures, disaster recovery, certificate
 rotation and live migration. You can watch a lesson step by step or run it yourself and be scored.
 
-**Play it:** https://rackline-ops-game.web.app. It's also a single offline HTML file; see
-[Running it](#running-it).
+**Play it:** https://rackline-ops-game.web.app, or **download** `rackline-ops.html` from the
+[latest release](https://github.com/Dobbs3313/rackline-ops/releases/latest) and open it in a
+browser. It's one offline file: no install, no internet needed.
 
 ![Lesson 6: VMs live-migrating off a draining OpenShift worker](docs/screenshots/virt/02-happy-path-live-migration-1920.png)
 
@@ -21,6 +22,7 @@ rotation and live migration. You can watch a lesson step by step or run it yours
 | 4 | OpenShift etcd disaster recovery | Backups, replacing a failed control-plane server, quorum restore, restoring to an earlier state |
 | 5 | Certificate rotation on a Tanzu foundation | CA rotation order, trust between components, what breaks when steps are skipped |
 | 6 | VMs and pods on one OpenShift cluster | OpenShift Virtualization: live migration during an upgrade, eviction strategies, migration limits |
+| 7 | Switch maintenance night on bare-metal OpenShift | Bonded NICs, what Kubernetes does with unreachable nodes minute by minute, taint-based eviction, moving virtual IPs, worker latency profiles |
 
 Every lesson has several scenarios: a happy path, the failures admins actually hit, and traps.
 
@@ -58,9 +60,11 @@ tests and project layout.
 If your company network blocks the public site, run your own copy. The whole game is one HTML
 file that never loads anything from the internet, so any of these work:
 
-- **Just the file.** Build it once on any machine that can reach npm (`npm ci && npm run build`),
-  then copy `dist/index.html` anywhere: a laptop, a file share or any internal web server. It
-  opens straight from disk, too.
+- **Just the file.** Download `rackline-ops.html` from the
+  [latest release](https://github.com/Dobbs3313/rackline-ops/releases/latest) (or build it with
+  `npm ci && npm run build`, which writes `dist/index.html`), then copy it anywhere: a laptop, a
+  file share or any internal web server. It opens straight from disk, too. Each release lists the
+  file's SHA-256 so you can check it.
 - **A container**, built from the included [`Dockerfile`](Dockerfile) on Red Hat Universal Base
   Images (Node.js 22 to build, nginx to serve, non-root, port 8080):
 
