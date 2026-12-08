@@ -149,7 +149,27 @@ export interface NodeState {
     trusts: Id[]; // CertificateState ids of the CA versions this node trusts
     leafSignedBy?: Id; // CA version that signed this node's own leaf certificate
   };
+  /**
+   * Capacity lessons: what the node really uses, as `kubectl top node` shows it. (capacityCpu /
+   * capacityMemoryGiB are allocatable; allocatedCpu / allocatedMemoryGiB are the summed requests.)
+   */
+  usedCpu?: number;
+  usedMemoryGiB?: number;
+  /** Pressure conditions that are currently True (besides Ready), e.g. ["MemoryPressure"]. */
+  pressure?: NodePressureCondition[];
+  /**
+   * false: a racked, powered server that is not part of the cluster yet (not in `kubectl get nodes`,
+   * e.g. before `kubeadm join`). The scene draws it as a spare server; node lists, capacity totals and
+   * scheduling skip it. Unset or true: a normal node.
+   */
+  joined?: boolean;
 }
+
+/** Kubernetes node conditions the kubelet sets under resource pressure. */
+export type NodePressureCondition = "MemoryPressure" | "DiskPressure" | "PIDPressure";
+
+/** Kubernetes Pod QoS class (`kubectl describe pod` "QoS Class"). */
+export type QosClass = "Guaranteed" | "Burstable" | "BestEffort";
 
 /**
  * "evacuating": an old copy that keeps serving while its replacement starts elsewhere
@@ -184,6 +204,15 @@ export interface PodState {
    * replacement is running. It isn't serving (its cell is gone).
    */
   suspect?: boolean;
+  /**
+   * Kubernetes: the STATUS column of `kubectl get pods` when it says more than the phase, e.g.
+   * "OOMKilled" or "CrashLoopBackOff" (phase "crashed"; crashCount is then the restart count).
+   */
+  statusText?: string;
+  /** Kubernetes: why the container last stopped, as `kubectl describe pod` shows it, e.g. "OOMKilled". */
+  lastTerminationReason?: string;
+  /** Kubernetes: a pending Pod waiting for preemption victims to leave this node (status.nominatedNodeName). */
+  nominatedNodeId?: Id;
 }
 
 /** Kubernetes PodDisruptionBudget-style rule; other platforms map onto it. */
@@ -214,9 +243,47 @@ export interface WorkloadState {
    * read or write, so it counts as unavailable.
    */
   storageBlocked?: boolean;
+  /** Kubernetes resource settings and use (capacity lessons); see WorkloadResources. */
+  resources?: WorkloadResources;
+  /** Kubernetes HorizontalPodAutoscaler on this workload, if any. */
+  hpa?: HpaState;
 }
 
 export type WorkloadController = "Deployment" | "StatefulSet" | "DaemonSet";
+
+/**
+ * Kubernetes capacity lessons. cpuPerReplica / memoryPerReplicaGiB on the workload are the per-replica
+ * *requests* (what the scheduler counts); these add namespace, limits, real use, QoS and priority.
+ */
+export interface WorkloadResources {
+  namespace: string;
+  /** Per-replica limits; unset = no limit. */
+  cpuLimitPerReplica?: number;
+  memoryLimitPerReplicaGiB?: number;
+  /** Actual per-replica use, as `kubectl top pod` shows it. */
+  cpuUsagePerReplica: number;
+  memoryUsagePerReplicaGiB: number;
+  qosClass: QosClass;
+  /** PriorityClass name (unset = none) and the resulting priority (0 when none, unless a global default). */
+  priorityClassName?: string;
+  priority: number;
+}
+
+export interface HpaSpec {
+  minReplicas: number;
+  maxReplicas: number;
+  /** Target average CPU utilization, percent of the CPU request. */
+  targetCpuUtilizationPercent: number;
+}
+
+/** Live HPA state. The live fields are optional so a WorkloadSpec can be spread into a WorkloadState. */
+export interface HpaState extends HpaSpec {
+  /** null/unset before metrics arrive (`kubectl get hpa` shows `<unknown>`). */
+  currentCpuUtilizationPercent?: number | null;
+  desiredReplicas?: number;
+  /** Reason while the ScalingLimited condition is True, e.g. "TooManyReplicas" or "ScaleUpLimit". */
+  limitedReason?: string;
+}
 
 /**
  * A guest VM that runs inside a pod on a Kubernetes node (OpenShift Virtualization / KubeVirt).
@@ -388,6 +455,63 @@ export interface ClusterSnapshot {
   hostStates?: HostState[];
   /** The platform's automatic VM repair (e.g. the BOSH Resurrector), when the lesson shows it. */
   selfHealing?: SelfHealingState;
+  /** Kubernetes capacity lessons: evicted Pods, priority classes, quotas, limit ranges and join tokens. */
+  capacity?: CapacityState;
+}
+
+export interface CapacityState {
+  /** Pods the kubelet evicted (phase Failed, STATUS "Evicted"). Kept until deleted; they use no resources. */
+  failedPods: FailedPodInfo[];
+  priorityClasses: PriorityClassInfo[];
+  quotas: NamespaceQuotaInfo[];
+  limitRanges: LimitRangeInfo[];
+  /** kubeadm bootstrap tokens (`kubeadm token list` lists only the unexpired ones). */
+  joinTokens: JoinTokenInfo[];
+}
+
+export interface FailedPodInfo {
+  id: Id;
+  name: string; // Pod name, e.g. "image-resizer-6d8f7c9b5-k2x8p"
+  namespace: string;
+  workloadId: Id;
+  nodeId: Id; // the node it was evicted from
+  reason: string; // "Evicted"
+  message: string; // the kubelet's message, verbatim format from the facts file
+  atSimSeconds: number;
+}
+
+export interface PriorityClassInfo {
+  name: string;
+  value: number;
+  globalDefault?: boolean;
+  preemptionPolicy?: "PreemptLowerPriority" | "Never";
+  /** system-cluster-critical / system-node-critical. */
+  builtIn?: boolean;
+}
+
+/** Kubernetes quantities are strings exactly as kubectl prints them, keyed by resource name. */
+export interface NamespaceQuotaInfo {
+  namespace: string;
+  name: string; // ResourceQuota name
+  hard: Record<string, string>; // e.g. { "requests.cpu": "8", "requests.memory": "32Gi" }
+  used: Record<string, string>; // e.g. { "requests.cpu": "6500m", "requests.memory": "26Gi" }
+  /** 0..1 per resource name, for gauges. */
+  usedFraction: Record<string, number>;
+}
+
+export interface LimitRangeInfo {
+  namespace: string;
+  name: string;
+  /** Container defaults, e.g. { cpu: "250m", memory: "512Mi" }. */
+  defaultRequest?: Record<string, string>;
+  default?: Record<string, string>;
+}
+
+export interface JoinTokenInfo {
+  id: string; // the 6-character token ID
+  /** null: never expires (created with --ttl 0). */
+  expiresAtSimSeconds: number | null;
+  expired: boolean;
 }
 
 export interface HostState {
@@ -592,7 +716,11 @@ export type SimEvent =
   | { type: "component-updated"; at: number; componentId: Id; version: string }
   | { type: "node-lifecycle"; at: number; nodeId: Id; from: NodeLifecycle; to: NodeLifecycle }
   | { type: "node-version"; at: number; nodeId: Id; version: string }
-  | { type: "pod-evicted"; at: number; podId: Id; fromNodeId: Id }
+  /**
+   * A pod was removed from its node: by a drain (default), by the kubelet under node pressure
+   * (it then appears in capacity.failedPods), or by the scheduler to make room for a higher-priority pod.
+   */
+  | { type: "pod-evicted"; at: number; podId: Id; fromNodeId: Id; reason?: "drain" | "node-pressure" | "preemption" }
   | { type: "pod-scheduled"; at: number; podId: Id; toNodeId: Id }
   | { type: "pod-pending"; at: number; podId: Id }
   | { type: "pod-evacuating"; at: number; podId: Id; nodeId: Id }
@@ -613,7 +741,7 @@ export type SimEvent =
   /** Storage lessons: a disk failed, was removed, or a new one was inserted. */
   | { type: "disk-status"; at: number; diskId: Id; health: DiskState["health"] }
   /** An app instance crashed (it may be restarted after a backoff). */
-  | { type: "pod-crashed"; at: number; podId: Id; nodeId: Id | null; crashCount: number }
+  | { type: "pod-crashed"; at: number; podId: Id; nodeId: Id | null; crashCount: number; reason?: string } // reason e.g. "OOMKilled"
   /** Storage lessons: a Ceph OSD went up/down or in/out. */
   | { type: "osd-status"; at: number; osdId: number; up: boolean; in: boolean }
   | { type: "finished"; at: number; success: boolean };
@@ -689,6 +817,8 @@ export interface MachineSpec {
   capacityMemoryGiB?: number;
   hostServerId?: Id; // the HostSpec this VM runs on
   zone?: string;
+  /** false: racked but not part of the cluster when the lesson starts (see NodeState.joined). */
+  joined?: boolean;
 }
 
 /** A physical hypervisor host (e.g. a vSphere host on a Gen11-class server). */
@@ -715,6 +845,9 @@ export interface WorkloadSpec {
   /** A guest VM (OpenShift Virtualization): replicas must be 1. */
   vm?: VirtualMachineInfo;
   controller?: WorkloadController;
+  /** Kubernetes capacity lessons: namespace, limits, real use, QoS, priority. */
+  resources?: WorkloadResources;
+  hpa?: HpaSpec;
 }
 
 export interface ClusterSpec {
