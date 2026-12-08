@@ -131,19 +131,22 @@ export function buildSelfHealPanelContent(
     nameWrap.append(light, nameEl);
 
     const badgesWrap = el("div", "selfheal-system-badges");
-    const enabledBadge = makeBadge(
-      sys.enabled ? "check" : "pause",
-      sys.enabledLabel,
-      sys.enabled ? STATUS_COLORS.newVersion : "#94a3b8",
-      `selfheal-enabled-badge${sys.enabled ? " selfheal-enabled-on" : " selfheal-enabled-off"}`,
-    );
+    if (sys.enabled || sys.state !== "disabled") {
+      const enabledBadge = makeBadge(
+        sys.enabled ? "check" : "pause",
+        sys.enabledLabel,
+        sys.enabled ? STATUS_COLORS.newVersion : "#94a3b8",
+        `selfheal-enabled-badge${sys.enabled ? " selfheal-enabled-on" : " selfheal-enabled-off"}`,
+      );
+      badgesWrap.appendChild(enabledBadge);
+    }
     const stateBadge = makeBadge(
       sys.stateIcon,
       sys.stateLabel,
       sys.stateColor,
       `selfheal-state-badge selfheal-state-badge-${sys.state}`,
     );
-    badgesWrap.append(enabledBadge, stateBadge);
+    badgesWrap.appendChild(stateBadge);
     head.append(nameWrap, badgesWrap);
     card.appendChild(head);
 
@@ -385,20 +388,23 @@ export function buildSelfHealPanelContent(
 
         // INSTANCES
         const instTd = el("td", "selfheal-cell-inst ui-mono");
+        const instWrap = el("div", "selfheal-inst-wrap");
         if (w.isEmptyHealthy) {
           const emptyTag = el("span", "selfheal-empty-tag", "0 · empty");
           emptyTag.title = "Healthy with 0 instances running";
-          instTd.appendChild(emptyTag);
+          instWrap.appendChild(emptyTag);
         } else {
-          const instParts: string[] = [String(w.instanceCount)];
-          if (w.suspectInstanceCount > 0) instParts.push(`${w.suspectInstanceCount} susp`);
-          if (w.crashedInstanceCount > 0) instParts.push(`${w.crashedInstanceCount} crash`);
-          const instText = el("span", undefined, instParts.join(" · "));
-          if (w.suspectInstanceCount > 0 || w.crashedInstanceCount > 0) {
-            instText.style.color = STATUS_COLORS.cordoned;
+          instWrap.appendChild(el("span", "selfheal-inst-count", String(w.instanceCount)));
+          if (w.suspectInstanceCount > 0) {
+            const suspSub = el("span", "selfheal-inst-sub selfheal-inst-sub-warn", `${w.suspectInstanceCount} susp`);
+            instWrap.appendChild(suspSub);
           }
-          instTd.appendChild(instText);
+          if (w.crashedInstanceCount > 0) {
+            const crashSub = el("span", "selfheal-inst-sub selfheal-inst-sub-err", `${w.crashedInstanceCount} crash`);
+            instWrap.appendChild(crashSub);
+          }
         }
+        instTd.appendChild(instWrap);
 
         tr.append(nameTd, zoneTd, stateTd, capTd, instTd);
         tbody.appendChild(tr);

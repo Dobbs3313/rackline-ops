@@ -939,11 +939,16 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     topModeBadge.style.borderColor = currentMode === "challenge" ? STATUS_COLORS.cordoned : STATUS_COLORS.oldVersion;
     const opLabel = snapshot.vocabulary.operation;
     topOperationBadge.textContent = opLabel ?? "";
-    topOperationBadge.classList.toggle("ui-hidden", !opLabel);
+    topOperationBadge.classList.toggle("ui-hidden", !opLabel || Boolean(snapshot.selfHealing));
 
     versionValue.textContent = `${snapshot.fromVersion} → ${snapshot.toVersion}`;
     const reportedComplete =
       normalizeVersion(snapshot.clusterVersion) === normalizeVersion(snapshot.toVersion);
+    const hideRedundantVersion =
+      Boolean(snapshot.selfHealing) &&
+      normalizeVersion(snapshot.fromVersion) === normalizeVersion(snapshot.toVersion) &&
+      reportedComplete;
+    versionMetric.classList.toggle("ui-hidden", hideRedundantVersion);
     reportedBadge.replaceChildren(
       createIcon(reportedComplete ? "check" : "info"),
       el("span", undefined, `Reported ${snapshot.clusterVersion}`),
@@ -2901,7 +2906,12 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   function renderGroups(snapshot: ClusterSnapshot): void {
     const groupPlural = pluralize(snapshot.vocabulary.group);
     const nodeSingular = snapshot.vocabulary.node;
-    rightTitle.textContent = groupPlural;
+    rightTitle.textContent =
+      snapshot.selfHealing !== undefined
+        ? snapshot.vocabulary.workloadInstance
+          ? pluralize(snapshot.vocabulary.workloadInstance)
+          : "Workloads"
+        : groupPlural;
     groupsHeadingText.textContent = `${groupPlural} (${pluralize(nodeSingular)})`;
 
     const groups = summarizeGroups(snapshot);
@@ -4885,6 +4895,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       selfHealPanelWrap.classList.add("ui-hidden");
       leftSelfHealBadge.classList.add("ui-hidden");
       topSelfHealBadge.classList.add("ui-hidden");
+      versionMetric.classList.remove("ui-hidden");
       healthHeadingText.textContent = "Update Health";
       vmsSection.classList.add("ui-hidden");
       migrationsSection.classList.add("ui-hidden");

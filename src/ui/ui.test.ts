@@ -3189,12 +3189,31 @@ describe("createUI", () => {
     expect(topSelfHealBadge.getAttribute("data-selfheal-state")).toBe("meltdown");
 
     const leftTitle = root.findAll((n) => n.classList.contains("hud-panel-title"))[0]!;
+    const rightTitle = root.findAll((n) => n.classList.contains("hud-panel-title"))[1]!;
     expect(leftTitle.textContent).toBe("Self-Healing");
+    expect(rightTitle.textContent).toBe("App instances");
+    // Redundant Version metric is hidden when fromVersion === toVersion === clusterVersion under selfHealing
+    const versionMetricEl = root.findAll((n) => n.classList.contains("hud-metric"))[0]!;
+    expect(versionMetricEl.classList.contains("ui-hidden")).toBe(true);
     expect(selfHealPanel.textContent).toContain("Auto-Resurrector");
     expect(selfHealPanel.textContent).toContain("Enabled");
     expect(selfHealPanel.textContent).toContain("Meltdown");
     expect(selfHealPanel.textContent).toContain("6 / 22 unhealthy (27%)");
     expect(selfHealPanel.textContent).toContain("We are in meltdown: 6 of 22 agents unhealthy (27%)");
+
+    // Disabled state renders a single Disabled badge (never duplicate Disabled + Disabled)
+    ui.update(
+      {
+        ...shSnap,
+        selfHealing: { name: "Auto-Resurrector", enabled: false, state: "disabled" },
+      },
+      playback,
+    );
+    const disabledBadges = selfHealPanel.findAll((n) => n.classList.contains("selfheal-system-badges"))[0]!;
+    expect(disabledBadges.children).toHaveLength(1);
+    expect(disabledBadges.textContent).toBe("Disabled");
+    // Restore meltdown snapshot for remaining assertions
+    ui.update(shSnap, playback);
 
     // Alerts surfaced inside self-healing panel
     expect(selfHealPanel.textContent).toContain("agent-4 has timed out");
