@@ -24,9 +24,11 @@ import {
   summarizeControlPlane,
   summarizeDatastore,
   summarizeGroups,
+  summarizeMigrations,
   summarizeOperationLog,
   summarizeTerminalSessions,
   summarizeTrustLinks,
+  summarizeVirtualMachines,
   summarizeWorkloads,
   toggleFollowState,
   turnFollowOffOnManualCamera,
@@ -1337,5 +1339,397 @@ describe("datastore quorum, backup markers, and per-host shell sessions", () => 
     const w0Row = worker.nodes.find((n) => n.node.id === "w-0")!;
     expect(w0Row.trust!.trustedCAs.map((c) => c.shortLabel)).toEqual(["Old CA", "New (trans.)"]);
     expect(w0Row.trust!.leafSignedBy?.shortLabel).toBe("Old CA");
+  });
+
+  it("summarizes virtual machines, live-migratable details, blocking drains, and outdated launchers", () => {
+    // Lessons 1-5 snapshots without workload.vm return null
+    expect(summarizeVirtualMachines(makeSnapshot())).toBeNull();
+
+    const base = makeSnapshot();
+    const snap = makeSnapshot({
+      simSeconds: 900,
+      nodes: [
+        { ...base.nodes[0]! },
+        { ...base.nodes[1]!, id: "w-0", name: "worker-0", lifecycle: "ready", schedulable: true, capacityMemoryGiB: 512, allocatedMemoryGiB: 128 },
+        { ...base.nodes[2]!, id: "w-1", name: "worker-1", lifecycle: "draining", schedulable: false, capacityMemoryGiB: 512, allocatedMemoryGiB: 160 },
+      ],
+      workloads: [
+        ...base.workloads,
+        {
+          id: "vm-sql",
+          name: "sql-01",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 4,
+          colorIndex: 1,
+          availableReplicas: 1,
+          memoryPerReplicaGiB: 64,
+          vm: {
+            evictionStrategy: "LiveMigrate",
+            liveMigratable: true,
+            status: "Migrating",
+            runStrategy: "Always",
+            launcherOutdated: true,
+            guestOs: "Windows Server 2022",
+            storageAccessMode: "ReadWriteMany",
+            migrationsLast24h: 2,
+          },
+        },
+        {
+          id: "vm-legacy",
+          name: "legacy-erp-db",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 4,
+          colorIndex: 5,
+          availableReplicas: 1,
+          memoryPerReplicaGiB: 32,
+          vm: {
+            evictionStrategy: "LiveMigrate",
+            liveMigratable: false,
+            notMigratableReason: "DisksNotLiveMigratable",
+            notMigratableMessage:
+              "cannot migrate VMI: PVC legacy-erp-db-disk is not shared, live migration requires that all PVCs must be shared (using ReadWriteMany access mode)",
+            status: "Running",
+            runStrategy: "Always",
+            launcherOutdated: false,
+            guestOs: "RHEL 9",
+            storageAccessMode: "ReadWriteOnce",
+            migrationsLast24h: 0,
+          },
+        },
+        {
+          id: "vm-gpu",
+          name: "ml-gpu-01",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 4,
+          colorIndex: 6,
+          availableReplicas: 0,
+          memoryPerReplicaGiB: 32,
+          vm: {
+            evictionStrategy: "None",
+            liveMigratable: false,
+            notMigratableReason: "HostDeviceNotLiveMigratable",
+            notMigratableMessage: "VMI uses a PCI host devices",
+            status: "Stopped",
+            runStrategy: "Always",
+            launcherOutdated: false,
+            guestOs: "RHEL 9",
+            storageAccessMode: "ReadWriteMany",
+            migrationsLast24h: 12,
+          },
+        },
+      ],
+      pods: [
+        ...base.pods,
+        { id: "virt-launcher-sql-01", workloadId: "vm-sql", nodeId: "w-1", phase: "running", migrationId: "mig-1" },
+        { id: "virt-launcher-legacy", workloadId: "vm-legacy", nodeId: "w-1", phase: "running" },
+      ],
+      migrations: [
+        {
+          id: "mig-1",
+          name: "kubevirt-evacuation-7x2kq",
+          workloadId: "vm-sql",
+          podId: "virt-launcher-sql-01",
+          sourceNodeId: "w-1",
+          targetNodeId: "w-0",
+          phase: "Running",
+          progress: 0.64,
+          trigger: "evacuation",
+          startedAtSimSeconds: 840,
+        },
+      ],
+    });
+
+    const summary = summarizeVirtualMachines(snap);
+    expect(summary).not.toBeNull();
+    expect(summary!.totalCount).toBe(3);
+    expect(summary!.migratingCount).toBe(1);
+    expect(summary!.runningCount).toBe(1);
+    expect(summary!.stoppedCount).toBe(1);
+    expect(summary!.notMigratableCount).toBe(2);
+    expect(summary!.blockingCount).toBe(1);
+    expect(summary!.outdatedCount).toBe(1);
+    expect(summary!.totalMemoryGiB).toBe(128);
+
+    const sql = summary!.rows.find((r) => r.workloadId === "vm-sql")!;
+    expect(sql.nodeName).toBe("worker-1");
+    expect(sql.targetNodeName).toBe("worker-0");
+    expect(sql.activeMigrationProgressPct).toBe(64);
+    expect(sql.liveMigratableText).toBe("True");
+    expect(sql.outdatedText).toBe("Yes");
+    expect(sql.storageShortLabel).toBe("RWX");
+    expect(sql.excessiveMigrations).toBe(false);
+
+    const legacy = summary!.rows.find((r) => r.workloadId === "vm-legacy")!;
+    expect(legacy.liveMigratableText).toBe("False");
+    expect(legacy.evictionBlocksDrain).toBe(true);
+    expect(legacy.isBlockingDrain).toBe(true);
+    expect(legacy.notMigratableReason).toBe("DisksNotLiveMigratable");
+    expect(legacy.storageShortLabel).toBe("RWO");
+
+    const gpu = summary!.rows.find((r) => r.workloadId === "vm-gpu")!;
+    expect(gpu.nodeName).toBe("—");
+    expect(gpu.evictionBlocksDrain).toBe(false);
+    expect(gpu.isBlockingDrain).toBe(false);
+    expect(gpu.excessiveMigrations).toBe(true);
+  });
+
+  it("summarizes live migrations sorted active-first then most-recently-finished with routes and failures", () => {
+    // Lessons 1-5 snapshots with undefined migrations return null
+    expect(summarizeMigrations(makeSnapshot())).toBeNull();
+
+    // Empty migrations array still returns a valid summary for Lesson 6 idle state
+    const empty = summarizeMigrations(makeSnapshot({ migrations: [] }));
+    expect(empty).not.toBeNull();
+    expect(empty!.totalCount).toBe(0);
+
+    const base = makeSnapshot();
+    const snap = makeSnapshot({
+      simSeconds: 1000,
+      workloads: [
+        {
+          id: "vm-a",
+          name: "erp-app-01",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 2,
+          colorIndex: 0,
+          availableReplicas: 1,
+          memoryPerReplicaGiB: 16,
+          vm: { evictionStrategy: "LiveMigrate", liveMigratable: true, status: "Migrating" },
+        },
+        {
+          id: "vm-b",
+          name: "sql-01",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 4,
+          colorIndex: 1,
+          availableReplicas: 1,
+          memoryPerReplicaGiB: 64,
+          vm: { evictionStrategy: "LiveMigrate", liveMigratable: true, status: "Running" },
+        },
+        {
+          id: "vm-c",
+          name: "ci-runner-01",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 2,
+          colorIndex: 2,
+          availableReplicas: 1,
+          memoryPerReplicaGiB: 8,
+          vm: { evictionStrategy: "LiveMigrate", liveMigratable: true, status: "Migrating" },
+        },
+      ],
+      migrations: [
+        {
+          id: "m-done",
+          name: "kubevirt-evacuation-old01",
+          workloadId: "vm-b",
+          podId: "p-b",
+          sourceNodeId: "w-1",
+          targetNodeId: "w-0",
+          phase: "Succeeded",
+          progress: 1,
+          trigger: "evacuation",
+          startedAtSimSeconds: 700,
+          finishedAtSimSeconds: 760,
+        },
+        {
+          id: "m-pending",
+          name: "kubevirt-workload-update-q2x9a",
+          workloadId: "vm-c",
+          podId: "p-c",
+          sourceNodeId: "w-1",
+          phase: "Pending",
+          progress: 0,
+          trigger: "workload-update",
+          startedAtSimSeconds: 980,
+        },
+        {
+          id: "m-failed",
+          name: "kubevirt-migrate-vm-f4k2p",
+          workloadId: "vm-b",
+          podId: "p-b",
+          sourceNodeId: "w-1",
+          targetNodeId: "w-0",
+          phase: "Failed",
+          progress: 0.42,
+          trigger: "manual",
+          startedAtSimSeconds: 800,
+          finishedAtSimSeconds: 950,
+          failureReason: "Live migration stuck for 150 seconds and has been aborted",
+        },
+        {
+          id: "m-running",
+          name: "kubevirt-evacuation-7x2kq",
+          workloadId: "vm-a",
+          podId: "p-a",
+          sourceNodeId: "w-1",
+          targetNodeId: "w-0",
+          phase: "Running",
+          progress: 0.72,
+          trigger: "evacuation",
+          startedAtSimSeconds: 960,
+        },
+      ],
+    });
+
+    const summary = summarizeMigrations(snap)!;
+    expect(summary.totalCount).toBe(4);
+    expect(summary.activeCount).toBe(2);
+    expect(summary.runningCount).toBe(1);
+    expect(summary.queuedCount).toBe(1);
+    expect(summary.succeededCount).toBe(1);
+    expect(summary.failedCount).toBe(1);
+
+    // Running first, then Pending, then most-recently-finished Failed (950), then Succeeded (760)
+    expect(summary.rows.map((r) => r.id)).toEqual(["m-running", "m-pending", "m-failed", "m-done"]);
+    expect(summary.rows[0]!.vmiName).toBe("erp-app-01");
+    expect(summary.rows[0]!.routeText).toBe("worker-1 → worker-0");
+    expect(summary.rows[0]!.progressPct).toBe(72);
+    expect(summary.rows[0]!.triggerLabel).toBe("Evacuation");
+
+    expect(summary.rows[1]!.routeText).toBe("worker-1 → scheduling…");
+    expect(summary.rows[1]!.triggerLabel).toBe("Workload update");
+
+    expect(summary.rows[2]!.failureReason).toBe("Live migration stuck for 150 seconds and has been aborted");
+    expect(summary.rows[2]!.triggerLabel).toBe("Manual");
+    expect(summary.rows[2]!.durationText).toBe("2m 30s");
+  });
+
+  it("computes per-worker memory headroom bars and spare-memory formula only when capacityMemoryGiB is set", () => {
+    // Lessons 1-5 without capacityMemoryGiB -> strictly undefined
+    const plainGroups = summarizeGroups(makeSnapshot());
+    expect(plainGroups.every((g) => g.memoryHeadroom === undefined)).toBe(true);
+    expect(plainGroups.flatMap((g) => g.nodes).every((n) => n.memory === undefined)).toBe(true);
+
+    const base = makeSnapshot();
+    const packed = makeSnapshot({
+      nodes: [
+        { ...base.nodes[0]!, capacityMemoryGiB: 128, allocatedMemoryGiB: 32 },
+        { ...base.nodes[1]!, id: "w-0", name: "worker-0", lifecycle: "ready", schedulable: true, capacityMemoryGiB: 512, allocatedMemoryGiB: 448 },
+        { ...base.nodes[2]!, id: "w-1", name: "worker-1", lifecycle: "ready", schedulable: true, capacityMemoryGiB: 512, allocatedMemoryGiB: 448 },
+        { ...base.nodes[1]!, id: "w-2", name: "worker-2", lifecycle: "ready", schedulable: true, capacityMemoryGiB: 512, allocatedMemoryGiB: 448 },
+      ],
+      groups: [
+        { ...base.groups[0]!, id: "master", nodeIds: ["cp-0"] },
+        { ...base.groups[1]!, id: "worker", nodeIds: ["w-0", "w-1", "w-2"], maxUnavailable: 2, updatedCount: 0, updatingCount: 0 },
+      ],
+    });
+
+    const groups = summarizeGroups(packed);
+    // Control-plane-only group skips worker drain spare-memory summary
+    const master = groups.find((g) => g.id === "master")!;
+    expect(master.memoryHeadroom).toBeUndefined();
+    expect(master.nodes[0]!.memory?.text).toBe("32/128 GiB");
+
+    const worker = groups.find((g) => g.id === "worker")!;
+    expect(worker.memoryHeadroom).toBeDefined();
+    expect(worker.memoryHeadroom!.highestNodeAllocatedGiB).toBe(448);
+    expect(worker.memoryHeadroom!.requiredSpareGiB).toBe(896);
+    expect(worker.memoryHeadroom!.landingFreeGiB).toBe(64);
+    expect(worker.memoryHeadroom!.hasEnoughSpare).toBe(false);
+    expect(worker.nodes[0]!.memory).toMatchObject({
+      allocatedGiB: 448,
+      capacityGiB: 512,
+      freeGiB: 64,
+      pct: 88,
+      text: "448/512 GiB",
+      freeText: "64 GiB free",
+    });
+
+    // When guest VMs are present, peak uses VM memory allocations per node (excluding container pods)
+    const withVmPods = makeSnapshot({
+      nodes: [
+        { ...base.nodes[1]!, id: "w-0", name: "worker-0", lifecycle: "ready", schedulable: true, capacityMemoryGiB: 256, allocatedMemoryGiB: 120 },
+        { ...base.nodes[2]!, id: "w-1", name: "worker-1", lifecycle: "ready", schedulable: true, capacityMemoryGiB: 256, allocatedMemoryGiB: 80 },
+        { ...base.nodes[1]!, id: "w-2", name: "worker-2", lifecycle: "ready", schedulable: true, capacityMemoryGiB: 256, allocatedMemoryGiB: 100 },
+      ],
+      groups: [
+        { ...base.groups[1]!, id: "worker", nodeIds: ["w-0", "w-1", "w-2"], maxUnavailable: 2, updatedCount: 0, updatingCount: 0 },
+      ],
+      workloads: [
+        { id: "container-app", name: "web-frontend", kind: "app", replicas: 1, cpuPerReplica: 2, colorIndex: 0, availableReplicas: 1, memoryPerReplicaGiB: 24 },
+        {
+          id: "vm-sql",
+          name: "sql-01",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 4,
+          colorIndex: 1,
+          availableReplicas: 1,
+          memoryPerReplicaGiB: 64,
+          vm: { evictionStrategy: "LiveMigrate", liveMigratable: true, status: "Running" },
+        },
+        {
+          id: "vm-db",
+          name: "legacy-erp-db",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 4,
+          colorIndex: 2,
+          availableReplicas: 1,
+          memoryPerReplicaGiB: 32,
+          vm: { evictionStrategy: "LiveMigrate", liveMigratable: true, status: "Running" },
+        },
+      ],
+      pods: [
+        { id: "p-web", workloadId: "container-app", nodeId: "w-0", phase: "running" },
+        { id: "p-sql", workloadId: "vm-sql", nodeId: "w-0", phase: "running" },
+        { id: "p-db", workloadId: "vm-db", nodeId: "w-0", phase: "running" },
+      ],
+    });
+    const vmWorker = summarizeGroups(withVmPods).find((g) => g.id === "worker")!;
+    // Peak VM memory on w-0 is 64 + 32 = 96 GiB (excluding 24 GiB container pod -> 120 GiB total)
+    expect(vmWorker.memoryHeadroom!.highestNodeAllocatedGiB).toBe(96);
+    expect(vmWorker.memoryHeadroom!.requiredSpareGiB).toBe(192);
+    expect(vmWorker.memoryHeadroom!.formulaText).toContain("192 GiB needed (2 × 96 GiB VM peak)");
+  });
+
+  it("carries VM metadata onto debrief availability rows without altering non-VM workloads", () => {
+    const report: ScoreReport = {
+      availabilityByWorkload: { pg: 1, "vm-sql": 1, "vm-gpu": 0.96 },
+      sloMet: { pg: true, "vm-sql": true, "vm-gpu": false },
+      durationSimSeconds: 4200,
+      mistakes: [],
+      total: 88,
+      debrief: [{ title: "VM Migrations", body: "sql-01: 2 migrations\nml-gpu-01: 0 migrations (shut down)" }],
+    };
+    const vm = buildDebriefViewModel(report, [
+      { id: "pg", name: "postgres", kind: "app", colorIndex: 5, sloTarget: 0.995 },
+      {
+        id: "vm-sql",
+        name: "sql-01",
+        kind: "app",
+        colorIndex: 1,
+        sloTarget: 0.999,
+        vm: { evictionStrategy: "LiveMigrate", liveMigratable: true, status: "Running", launcherOutdated: false, migrationsLast24h: 2 },
+      },
+      {
+        id: "vm-gpu",
+        name: "ml-gpu-01",
+        kind: "app",
+        colorIndex: 6,
+        sloTarget: 0.99,
+        vm: { evictionStrategy: "None", liveMigratable: false, status: "Running", launcherOutdated: true, migrationsLast24h: 0 },
+      },
+    ]);
+    expect(vm.availabilityRows[0]!.isVm).toBeUndefined();
+    expect(vm.availabilityRows[1]).toMatchObject({
+      name: "sql-01",
+      isVm: true,
+      launcherOutdated: false,
+      migrationsLast24h: 2,
+      sloMet: true,
+    });
+    expect(vm.availabilityRows[2]).toMatchObject({
+      name: "ml-gpu-01",
+      isVm: true,
+      launcherOutdated: true,
+      sloMet: false,
+    });
   });
 });
