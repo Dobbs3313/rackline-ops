@@ -18,6 +18,7 @@ const ALL_ACTIVITIES: readonly LessonActivity[] = [
   "virtualization",
   "networking",
   "storage",
+  "self-healing",
   "operations",
 ];
 
@@ -137,6 +138,19 @@ const CURRENT_LESSONS: Pick<LessonDefinition, "id" | "title" | "platformId" | "c
       skills: [],
     },
   },
+  {
+    id: "cloudfoundry-cell-failure",
+    title: "When a Diego Cell Dies",
+    platformId: "cloudfoundry",
+    catalog: {
+      platform: "Cloud Foundry",
+      activity: "self-healing",
+      level: "Intermediate",
+      minutes: 22,
+      objectives: [],
+      skills: [],
+    },
+  },
 ];
 
 function extractDefIds(svg: string): string[] {
@@ -194,22 +208,36 @@ describe("Lesson artwork generator", () => {
     const genericUpgrade = stripIds(renderActivityArtwork("unknown", "upgrade"));
     expect(new Set([osUpgrade, cfUpgrade, k8sUpgrade, genericUpgrade]).size).toBe(4);
 
-    // Distinct across all 7 activities for the same platform (including storage vs operations)
+    // Distinct across all 8 activities for the same platform (including storage & self-healing vs operations)
     const byActivity = ALL_ACTIVITIES.map((act) =>
       stripIds(renderActivityArtwork("openshift", act)),
     );
     expect(new Set(byActivity).size).toBe(ALL_ACTIVITIES.length);
 
-    // Storage renders its own motif across every platform (never falling back to operations)
+    const cfByActivity = ALL_ACTIVITIES.map((act) =>
+      stripIds(renderActivityArtwork("cloudfoundry", act)),
+    );
+    expect(new Set(cfByActivity).size).toBe(ALL_ACTIVITIES.length);
+
+    // Storage and self-healing each render their own motif across every platform (never falling back to operations)
     for (const platformId of ["openshift", "cloudfoundry", "kubernetes", "unknown"]) {
       const storageSvg = stripIds(renderActivityArtwork(platformId, "storage"));
+      const selfHealSvg = stripIds(renderActivityArtwork(platformId, "self-healing"));
       const opsSvg = stripIds(renderActivityArtwork(platformId, "operations"));
       expect(storageSvg).not.toBe(opsSvg);
+      expect(selfHealSvg).not.toBe(opsSvg);
+      expect(selfHealSvg).not.toBe(storageSvg);
+      // No text/vendor labels or external references inside the artwork SVG
+      expect(selfHealSvg).not.toMatch(/<text\b|vmware|broadcom|tanzu|redhat|openshift|cloudfoundry|bosh|diego/i);
     }
     const storageByPlatform = ["openshift", "cloudfoundry", "kubernetes", "unknown"].map((pid) =>
       stripIds(renderActivityArtwork(pid, "storage")),
     );
     expect(new Set(storageByPlatform).size).toBe(4);
+    const selfHealByPlatform = ["openshift", "cloudfoundry", "kubernetes", "unknown"].map((pid) =>
+      stripIds(renderActivityArtwork(pid, "self-healing")),
+    );
+    expect(new Set(selfHealByPlatform).size).toBe(4);
   });
 
   it("renders every current lesson id cleanly at both card and header variants", () => {

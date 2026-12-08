@@ -1,9 +1,5 @@
 import type { LessonActivity, LessonDefinition } from "../../core/contracts";
-import {
-  formatPlatformLabel,
-  normalizePlatformFamily,
-  PLATFORM_PALETTES,
-} from "./palette";
+import { formatPlatformLabel, normalizePlatformFamily, PLATFORM_PALETTES } from "./palette";
 import { escapeAttr } from "./primitives";
 import { ACTIVITY_ALT_DESCRIPTIONS, composeSceneSvg } from "./scenes";
 
@@ -19,30 +15,20 @@ const VALID_ACTIVITIES: ReadonlySet<LessonActivity> = new Set([
   "virtualization",
   "networking",
   "storage",
+  "self-healing",
   "operations",
 ]);
 
 let nextArtUid = 0;
 
-function sanitizeSlug(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return cleaned || "scene";
-}
+const sanitizeSlug = (raw: string): string =>
+  raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "scene";
 
-function resolveActivity(activity?: LessonActivity): LessonActivity {
-  if (activity && VALID_ACTIVITIES.has(activity)) {
-    return activity;
-  }
-  return "operations";
-}
+const resolveActivity = (activity?: LessonActivity): LessonActivity =>
+  activity && VALID_ACTIVITIES.has(activity) ? activity : "operations";
 
-function makeUniquePrefix(scope: string, variant: "card" | "header"): string {
-  nextArtUid += 1;
-  return `art-${sanitizeSlug(scope)}-${variant}-${nextArtUid}`;
-}
+const makeUniquePrefix = (scope: string, variant: "card" | "header"): string =>
+  `art-${sanitizeSlug(scope)}-${variant}-${++nextArtUid}`;
 
 export function renderActivityArtwork(
   platformId: string,
@@ -52,17 +38,9 @@ export function renderActivityArtwork(
   const variant = options?.variant ?? "card";
   const family = normalizePlatformFamily(platformId);
   const resolvedActivity = resolveActivity(activity);
-  const palette = PLATFORM_PALETTES[family];
-  const idPrefix = makeUniquePrefix(`${family}-${resolvedActivity}`, variant);
   const safeClass = options?.className ? escapeAttr(options.className.trim()) : undefined;
-
   return composeSceneSvg(
-    {
-      palette,
-      activity: resolvedActivity,
-      variant,
-      idPrefix,
-    },
+    { palette: PLATFORM_PALETTES[family], activity: resolvedActivity, variant, idPrefix: makeUniquePrefix(`${family}-${resolvedActivity}`, variant) },
     safeClass,
   );
 }
@@ -74,17 +52,9 @@ export function renderLessonArtwork(
   const variant = options?.variant ?? "card";
   const family = normalizePlatformFamily(lesson.platformId, lesson.catalog?.platform);
   const activity = resolveActivity(lesson.catalog?.activity);
-  const palette = PLATFORM_PALETTES[family];
-  const idPrefix = makeUniquePrefix(`${lesson.id}-${family}-${activity}`, variant);
   const safeClass = options?.className ? escapeAttr(options.className.trim()) : undefined;
-
   return composeSceneSvg(
-    {
-      palette,
-      activity,
-      variant,
-      idPrefix,
-    },
+    { palette: PLATFORM_PALETTES[family], activity, variant, idPrefix: makeUniquePrefix(`${lesson.id}-${family}-${activity}`, variant) },
     safeClass,
   );
 }
@@ -96,8 +66,6 @@ export function getLessonArtworkAlt(
   const palette = PLATFORM_PALETTES[family];
   const activity = resolveActivity(lesson.catalog?.activity);
   const platformLabel = formatPlatformLabel(lesson.platformId, lesson.catalog?.platform);
-  const activityDesc = ACTIVITY_ALT_DESCRIPTIONS[activity];
   const titlePart = lesson.title.trim() ? ` for ${lesson.title.trim()}` : "";
-
-  return `Isometric illustration of ${platformLabel} ${palette.motifDescription} ${activityDesc}${titlePart}.`;
+  return `Isometric illustration of ${platformLabel} ${palette.motifDescription} ${ACTIVITY_ALT_DESCRIPTIONS[activity]}${titlePart}.`;
 }
