@@ -14,8 +14,8 @@ const SIM_SOURCES = import.meta.glob(
 ) as Record<string, string>;
 
 describe("lessons registry and module isolation", () => {
-  it("lists Lessons 1–7 as available with verified topologies and versions", () => {
-    expect(LESSONS.length).toBeGreaterThanOrEqual(7);
+  it("lists Lessons 1–8 as available with verified topologies and versions", () => {
+    expect(LESSONS.length).toBeGreaterThanOrEqual(8);
 
     const openshift = LESSONS.find((l) => l.id === "openshift-upgrade");
     expect(openshift?.available).toBe(true);
@@ -87,6 +87,18 @@ describe("lessons registry and module isolation", () => {
     expect(net?.cluster.machines).toHaveLength(9);
     expect(net?.cluster.networkDevices).toHaveLength(13);
     expect(net?.cluster.workloads.every((w) => w.controller !== undefined)).toBe(true);
+
+    const storage = LESSONS.find((l) => l.id === "storage-disk-failure");
+    expect(storage).toBeDefined();
+    expect(storage?.available).toBe(true);
+    expect(storage?.platformId).toBe("openshift-storage");
+    expect(storage?.scenarios.map((s) => s.hotkey)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    expect(storage?.cluster.fromVersion).toBe("4.22.24");
+    expect(storage?.cluster.toVersion).toBe("4.22.24");
+    expect(storage?.cluster.machines).toHaveLength(9);
+    expect(storage?.cluster.disks).toHaveLength(12);
+    expect(storage?.cluster.networkDevices).toHaveLength(13);
+    expect(storage?.catalog?.activity).toBe("storage");
   });
 
   it("throws clean errors for unknown lessons and scenarios", () => {
@@ -109,8 +121,14 @@ describe("lessons registry and module isolation", () => {
     expect(() =>
       createSimulation("network-maintenance", "missing-scenario", "walkthrough", 1),
     ).toThrow();
+    expect(() =>
+      createSimulation("storage-disk-failure", "missing-scenario", "walkthrough", 1),
+    ).toThrow();
     expect(
       createSimulation("network-maintenance", "happy-path", "walkthrough", 1).snapshot().network,
+    ).toBeDefined();
+    expect(
+      createSimulation("storage-disk-failure", "one-disk-dies", "walkthrough", 1).snapshot().storage,
     ).toBeDefined();
   });
 
@@ -125,13 +143,14 @@ describe("lessons registry and module isolation", () => {
     }
   });
 
-  it("provides valid catalog metadata for all 6 lessons while keeping catalog optional in the contract", () => {
+  it("provides valid catalog metadata for all 8 lessons while keeping catalog optional in the contract", () => {
     const validActivities = new Set<LessonActivity>([
       "upgrade",
       "disaster-recovery",
       "certificates",
       "virtualization",
       "networking",
+      "storage",
       "operations",
     ]);
     const validLevels = new Set<LessonCatalogInfo["level"]>([
@@ -173,6 +192,16 @@ describe("lessons registry and module isolation", () => {
       "openshift-virt": {
         platform: "OpenShift",
         activity: "virtualization",
+        level: "Intermediate",
+      },
+      "network-maintenance": {
+        platform: "OpenShift",
+        activity: "networking",
+        level: "Intermediate",
+      },
+      "storage-disk-failure": {
+        platform: "OpenShift",
+        activity: "storage",
         level: "Intermediate",
       },
     };
