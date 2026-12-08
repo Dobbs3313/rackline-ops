@@ -5,6 +5,7 @@ import {
   type ClusterSnapshot,
   type DatastoreState,
   type Id,
+  type NetworkDeviceLayout,
   type NodeLifecycle,
   type NodeState,
   type PodState,
@@ -134,7 +135,7 @@ const STEADY_ACTIVITIES: ReadonlySet<string> = new Set([
  * render their own VM activity pill and never trigger bare-metal admin focus.
  */
 export function isNodeActiveFocus(node: NodeState): boolean {
-  if (isVmNode(node)) {
+  if (isVmNode(node) || node.unreachable) {
     return false;
   }
   const act = node.activity?.trim();
@@ -404,7 +405,7 @@ const ACTIVE_FOLLOW_LIFECYCLES: ReadonlySet<NodeLifecycle> = new Set([
 ]);
 
 export function isNodeUpdatingOrFaulted(node: NodeState): boolean {
-  return ACTIVE_FOLLOW_LIFECYCLES.has(node.lifecycle);
+  return ACTIVE_FOLLOW_LIFECYCLES.has(node.lifecycle) || Boolean(node.unreachable);
 }
 
 /**
@@ -514,6 +515,19 @@ export interface ServerPlacement {
   shelfCenterZ: number;
 }
 
+export interface NetworkDevicePlacement {
+  device: NetworkDeviceLayout;
+  rackId: Id;
+  centerX: number;
+  centerY: number;
+  bottomY: number;
+  topY: number;
+  chassisHeight: number;
+  frontZ: number;
+  /** Effective 1-based U slot after any VM-rack vertical compaction. */
+  visualSlotU: number;
+}
+
 export interface BlankingPanelPlacement {
   rackId: Id;
   startU: number;
@@ -527,6 +541,8 @@ export interface DatacenterLayout {
   rackById: Map<Id, RackPlacement>;
   servers: ServerPlacement[];
   serverById: Map<Id, ServerPlacement>;
+  networkDevices: NetworkDevicePlacement[];
+  networkDeviceById: Map<Id, NetworkDevicePlacement>;
   blankingPanels: BlankingPanelPlacement[];
   pendingOrigin: THREE.Vector3;
   pendingPadWidth: number;
@@ -545,6 +561,7 @@ export function computeRackBlankingPanels(
   startU = 1,
   endU?: number,
   uHeight = U_HEIGHT,
+  extraOccupied?: readonly { slotU: number; spanU: number }[],
 ): BlankingPanelPlacement[] {
   const fullHeightU = Math.max(4, rack.heightU || 42);
   const minU = clamp(Math.round(startU), 1, fullHeightU);
@@ -556,6 +573,15 @@ export function computeRackBlankingPanels(
     const sStart = clamp(Math.round(s.slotU), 1, Math.max(1, fullHeightU - spanU + 1));
     for (let u = sStart; u < sStart + spanU && u <= fullHeightU; u++) {
       occupied[u] = 1;
+    }
+  }
+  if (extraOccupied) {
+    for (const item of extraOccupied) {
+      const spanU = Math.max(1, Math.round(item.spanU));
+      const dStart = clamp(Math.round(item.slotU), 1, Math.max(1, fullHeightU - spanU + 1));
+      for (let u = dStart; u < dStart + spanU && u <= fullHeightU; u++) {
+        occupied[u] = 1;
+      }
     }
   }
 
@@ -593,6 +619,7 @@ export function computeRackBlankingPanels(
 
 export interface DatacenterLayoutOptions {
   hasVms?: boolean;
+  networkDevices?: readonly NetworkDeviceLayout[];
 }
 
 export function computeDatacenterLayout(
@@ -601,6 +628,7 @@ export function computeDatacenterLayout(
   options?: DatacenterLayoutOptions,
 ): DatacenterLayout {
   const hasVms = Boolean(options?.hasVms);
+  const rawNetworkDevices = options?.networkDevices ?? [];
   const rackSpacing = hasVms ? VM_RACK_SPACING : RACK_SPACING;
   const uHeight = hasVms ? VM_U_HEIGHT : U_HEIGHT;
   const pendingOffsetX = hasVms ? VM_PENDING_OFFSET_X : PENDING_OFFSET_X;
@@ -633,6 +661,26 @@ export function computeDatacenterLayout(
     }
   }
 
+  // In VM-trimmed racks, compact the empty gap between the highest hypervisor host
+  // and the rack-top network gear while preserving exact relative U ordering across all racks.
+  let minNetU = Infinity;
+  let maxNetU = -Infinity;
+  for (const d of rawNetworkDevices) {
+    const maxRackU = rackHeightById.get(d.rackId) ?? 42;
+    const spanU = d.heightU === 2 ? 2 : 1;
+    const startSlot = clamp(Math.round(d.slotU), 1, Math.max(1, maxRackU - spanU + 1));
+    minNetU = Math.min(minNetU, startSlot);
+    maxNetU = Math.max(maxNetU, startSlot + spanU - 1);
+  }
+  const vmNetSlotShift =
+    hasVms &&
+    Number.isFinite(globalMaxOccupiedU) &&
+    Number.isFinite(minNetU) &&
+    minNetU > globalMaxOccupiedU + 2
+      ? minNetU - (globalMaxOccupiedU + 2)
+      : 0;
+  const effectiveMaxNetU = Number.isFinite(maxNetU) ? maxNetU - vmNetSlotShift : -Infinity;
+
   // Center the racks + pending zone cleanly around x = 0
   const rackSpan =
     sortedRacks.length > 0 ? (sortedRacks.length - 1) * rackSpacing : 0;
@@ -650,9 +698,13 @@ export function computeDatacenterLayout(
       hasVms && Number.isFinite(globalMinOccupiedU)
         ? clamp(globalMinOccupiedU - 4, 1, heightU)
         : 1;
+    const rawVmEndU =
+      hasVms && Number.isFinite(globalMaxOccupiedU)
+        ? Math.max(globalMaxOccupiedU + 1, effectiveMaxNetU)
+        : heightU;
     const endU =
       hasVms && Number.isFinite(globalMaxOccupiedU)
-        ? clamp(globalMaxOccupiedU + 1, startU, heightU)
+        ? clamp(rawVmEndU, startU, heightU)
         : heightU;
     const displayHeightU = Math.max(4, endU - startU + 1);
     const centerX = firstRackX + i * rackSpacing;
@@ -718,10 +770,53 @@ export function computeDatacenterLayout(
     serverById.set(server.id, placement);
   }
 
+  // Place rack-mounted network devices (switches & routers)
+  const networkDevicePlacements: NetworkDevicePlacement[] = [];
+  const networkDeviceById = new Map<Id, NetworkDevicePlacement>();
+  for (const device of rawNetworkDevices) {
+    const rackPlacement = rackById.get(device.rackId);
+    if (!rackPlacement) {
+      continue;
+    }
+    const heightU = Math.max(4, rackPlacement.rack.heightU || 42);
+    const spanU = device.heightU === 2 ? 2 : 1;
+    const rawClamped = clamp(
+      Math.round(device.slotU),
+      1,
+      Math.max(1, heightU - spanU + 1),
+    );
+    const visualSlotU = clamp(
+      rawClamped - vmNetSlotShift,
+      rackPlacement.startU,
+      Math.max(rackPlacement.startU, rackPlacement.startU + rackPlacement.displayHeightU - spanU),
+    );
+    const relSlot = visualSlotU - rackPlacement.startU;
+    const bottomY = rackPlacement.innerBottomY + relSlot * rackPlacement.uHeight;
+    const slotHeight = spanU * rackPlacement.uHeight;
+    const topY = bottomY + slotHeight;
+    const chassisHeight = slotHeight * 0.90;
+    const centerY = bottomY + slotHeight * 0.5;
+
+    const placement: NetworkDevicePlacement = {
+      device,
+      rackId: rackPlacement.rack.id,
+      centerX: rackPlacement.centerX,
+      centerY,
+      bottomY,
+      topY,
+      chassisHeight,
+      frontZ: SERVER_FRONT_Z,
+      visualSlotU,
+    };
+    networkDevicePlacements.push(placement);
+    networkDeviceById.set(device.id, placement);
+  }
+
   // Record per-rack occupied vertical bounds and generate blanking panels
   const blankingPanels: BlankingPanelPlacement[] = [];
   for (const rp of rackPlacements) {
     const rackServers = serverPlacements.filter((sp) => sp.rackId === rp.rack.id);
+    const rackDevices = networkDevicePlacements.filter((nd) => nd.rackId === rp.rack.id);
     if (rackServers.length > 0) {
       let minY = Infinity;
       let maxY = -Infinity;
@@ -732,8 +827,23 @@ export function computeDatacenterLayout(
         minY = Math.min(minY, bottomExtent);
         maxY = Math.max(maxY, hasVms ? sp.topY + 0.12 : sp.topY + 0.34);
       }
+      if (rackDevices.length > 0) {
+        for (const nd of rackDevices) {
+          maxY = Math.max(maxY, nd.topY + HEADER_HEIGHT);
+        }
+      }
       rp.occupiedMinY = Math.max(0.1, minY);
-      rp.occupiedMaxY = hasVms ? rp.totalHeight : Math.min(rp.totalHeight, maxY);
+      rp.occupiedMaxY =
+        hasVms || rackDevices.length > 0
+          ? rp.totalHeight
+          : Math.min(rp.totalHeight, maxY);
+    } else if (rackDevices.length > 0) {
+      let minY = Infinity;
+      for (const nd of rackDevices) {
+        minY = Math.min(minY, nd.bottomY - 0.45);
+      }
+      rp.occupiedMinY = Math.max(PLINTH_HEIGHT, minY);
+      rp.occupiedMaxY = rp.totalHeight;
     }
     blankingPanels.push(
       ...computeRackBlankingPanels(
@@ -742,6 +852,10 @@ export function computeDatacenterLayout(
         rp.startU,
         rp.startU + rp.displayHeightU - 1,
         rp.uHeight,
+        rackDevices.map((nd) => ({
+          slotU: nd.visualSlotU,
+          spanU: nd.device.heightU === 2 ? 2 : 1,
+        })),
       ),
     );
   }
@@ -800,6 +914,8 @@ export function computeDatacenterLayout(
     rackById,
     servers: serverPlacements,
     serverById,
+    networkDevices: networkDevicePlacements,
+    networkDeviceById,
     blankingPanels,
     pendingOrigin,
     pendingPadWidth,
@@ -1444,6 +1560,69 @@ export function computePresetCameraFraming(
     return frameBoxInSafeViewport(box, aspect, insets, 4, 7, hasVms ? 1.02 : 1.04);
   }
 
+  if (preset === "network") {
+    const box = new THREE.Box3();
+    const rackHalfW = RACK_WIDTH * 0.5;
+    if (layout.networkDevices.length > 0) {
+      let minNetY = Infinity;
+      let maxNetY = -Infinity;
+      for (const nd of layout.networkDevices) {
+        minNetY = Math.min(minNetY, nd.bottomY);
+        maxNetY = Math.max(maxNetY, nd.topY);
+      }
+      let maxTopServerY = -Infinity;
+      for (const sp of layout.servers) {
+        maxTopServerY = Math.max(maxTopServerY, sp.topY);
+      }
+      const lowerY = Math.max(
+        PLINTH_HEIGHT,
+        Number.isFinite(maxTopServerY)
+          ? Math.min(minNetY - 0.42, maxTopServerY - 0.32)
+          : minNetY - 0.55,
+      );
+      for (const r of layout.racks) {
+        const topY = Math.max(r.totalHeight, maxNetY + HEADER_HEIGHT) + 0.68;
+        box.expandByPoint(
+          new THREE.Vector3(r.centerX - rackHalfW - 0.12, lowerY, -RACK_DEPTH * 0.35),
+        );
+        box.expandByPoint(
+          new THREE.Vector3(r.centerX + rackHalfW + 0.12, topY, SERVER_FRONT_Z + 0.45),
+        );
+      }
+      const netRack =
+        layout.racks.find((r) => r.rack.kind === "network") ??
+        layout.racks[layout.racks.length - 1];
+      if (netRack) {
+        // Include the "Upstream network" wall termination to the right of the network rack
+        box.expandByPoint(
+          new THREE.Vector3(
+            netRack.centerX + rackHalfW + 1.18,
+            lowerY,
+            SERVER_FRONT_Z + 0.35,
+          ),
+        );
+      }
+    } else {
+      for (const r of layout.racks) {
+        box.expandByPoint(
+          new THREE.Vector3(
+            r.centerX - rackHalfW,
+            Math.max(PLINTH_HEIGHT, r.totalHeight * 0.55),
+            -RACK_DEPTH * 0.35,
+          ),
+        );
+        box.expandByPoint(
+          new THREE.Vector3(
+            r.centerX + rackHalfW,
+            r.totalHeight + 0.45,
+            SERVER_FRONT_Z + 0.35,
+          ),
+        );
+      }
+    }
+    return frameBoxInSafeViewport(box, aspect, insets, 2, 10, 1.06);
+  }
+
   const targetRoles =
     preset === "control-plane"
       ? new Set(["control-plane"])
@@ -1470,7 +1649,9 @@ export function computePresetCameraFraming(
       matchingRackIds.add(layout.racks[0].rack.id);
     } else if (preset === "workers" && layout.racks.length > 1) {
       for (let i = 1; i < layout.racks.length; i++) {
-        matchingRackIds.add(layout.racks[i]!.rack.id);
+        if (layout.racks[i]!.rack.kind !== "network") {
+          matchingRackIds.add(layout.racks[i]!.rack.id);
+        }
       }
     } else {
       return frameBoxInSafeViewport(layout.bounds.clone(), aspect, insets, 4, 7, 1.05);

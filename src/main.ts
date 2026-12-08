@@ -9,17 +9,21 @@ import type {
   SceneController,
   SimEvent,
   Simulation,
-  UICallbacks,
 } from "./core/contracts";
 import { LESSONS, createSimulation } from "./lessons";
 import { createScene } from "./scene";
-import { createUI } from "./ui";
+import { createUI, type ExtendedUICallbacks } from "./ui";
 import {
   resolveFollowForRun,
+  resolveNetworkOverlayDefault,
   toggleFollowState,
   turnFollowOffOnManualCamera,
   type FollowState,
 } from "./ui/viewModel";
+
+type SceneWithNetworkOverlay = SceneController & {
+  setNetworkOverlay?: (on: boolean) => void;
+};
 
 const DEFAULT_SEED = 20261207;
 const DEFAULT_SPEED = 60;
@@ -51,10 +55,12 @@ let activeScenarioId: Id = "";
 let activeCameraPreset: CameraPreset = "room";
 let sim: Simulation | null = null;
 let latestSnapshot: ClusterSnapshot | null = null;
-let scene: SceneController | null = null;
+let scene: SceneWithNetworkOverlay | null = null;
 let debriefShown = false;
 let lastFrameMs = performance.now();
 let followState: FollowState = { autoFollow: true, hasUserPreference: false };
+let networkOverlayOn = false;
+let networkOverlayUserSet = false;
 
 const playback: PlaybackState = {
   playing: false,
@@ -123,9 +129,18 @@ function startOrResetRun(
   const snapshot = sim.snapshot();
   lastFrameMs = performance.now();
 
+  if (fromTitle) {
+    networkOverlayUserSet = false;
+    networkOverlayOn = resolveNetworkOverlayDefault(snapshot);
+  } else if (!networkOverlayUserSet) {
+    networkOverlayOn = resolveNetworkOverlayDefault(snapshot);
+  }
+
   ui.startRun(lesson, mode, scenarioId);
+  ui.setNetworkOverlay(networkOverlayOn);
   if (scene) {
     scene.setPlaybackSpeed(playback.speed);
+    scene.setNetworkOverlay?.(networkOverlayOn);
   }
   syncSnapshotAndDebrief(snapshot);
   if (scene) {
@@ -133,10 +148,11 @@ function startOrResetRun(
       scene.setCameraPreset(activeCameraPreset);
     }
     scene.setAutoFollow(playback.autoFollow);
+    scene.setNetworkOverlay?.(networkOverlayOn);
   }
 }
 
-const callbacks: UICallbacks = {
+const callbacks: ExtendedUICallbacks = {
   onStartLesson(lessonId: Id, mode: Mode, scenarioId: Id): void {
     const lesson = LESSONS.find((l) => l.id === lessonId);
     if (!lesson || !lesson.available) return;
@@ -225,6 +241,13 @@ const callbacks: UICallbacks = {
     if (latestSnapshot) {
       ui.update(latestSnapshot, { ...playback });
     }
+  },
+
+  onToggleNetworkOverlay(): void {
+    networkOverlayUserSet = true;
+    networkOverlayOn = !networkOverlayOn;
+    scene?.setNetworkOverlay?.(networkOverlayOn);
+    ui.setNetworkOverlay(networkOverlayOn);
   },
 
   onToggleCaptions(): void {

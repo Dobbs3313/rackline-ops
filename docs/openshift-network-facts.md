@@ -178,6 +178,10 @@ When the grace period passes with no heartbeat [K8S node_lifecycle_controller.go
 - Node event: reason `NodeNotReady`, message `Node worker-4 status is now: NodeNotReady` (format
   `Node %s status is now: %s`). Each pod on it gets Ready=False (event `NodeNotReady` / `Node is not
   ready`) — so it drops out of its Service's endpoints [derived: not-ready pods aren't endpoints].
+- When the node's kubelet reports again, the **kubelet** (not the controller) records the node event
+  `NodeReady`, message `Node worker-4 status is now: NodeReady` (same format), because the Ready status it
+  posts (True) differs from the one on the Node object (Unknown) [K8S pkg/kubelet/nodestatus/setters.go,
+  kubelet_node_status.go].
 
 Taint-based eviction [K8S taint_eviction.go, defaulttolerationseconds admission]:
 - Every pod gets tolerations for `node.kubernetes.io/not-ready` and `node.kubernetes.io/unreachable`
@@ -260,7 +264,9 @@ API unreachable [K8S kubectl cmd/util/helpers.go, same in oc]:
   — e.g. `rejected update from "Default" to "LowUpdateSlowReaction" latency profile as extreme profile transition is unsupported, please set nodes.config.openshift.io/cluster object to workerLatencyProfile "Default" (or any other profile apart from rejected "LowUpdateSlowReaction") in order to recover from this error`.
 - "Scheduling on each compute node is disabled as the change is being applied." Only the default worker
   pool. Rollout duration: **UNCONFIRMED** — [lesson setting], shown as a rolling worker update.
-- Check: `oc get KubeControllerManager -o yaml | grep -i workerlatency -A 5 -B 5` → conditions
+- Check: `oc get KubeControllerManager -o yaml | grep -i workerlatency -A 5 -B 5` → the docs' example
+  output lists each condition as `- lastTransitionTime: "…"`, then `message:` (only when set — empty
+  messages are omitted), `reason:`, `status:`, `type:`, between `# ...` lines → conditions
   `WorkerLatencyProfileProgressing` `False` `ProfileUpdated`; `WorkerLatencyProfileComplete` `True`
   `ProfileUpdated` message `all static pod revision(s) have updated latency profile`;
   `WorkerLatencyProfileDegraded` `False` `AsExpected`. While rolling: message `one or more static pod

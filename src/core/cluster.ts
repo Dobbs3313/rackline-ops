@@ -4,6 +4,8 @@ import type {
   HealthLed,
   Id,
   MachineRole,
+  NetworkDeviceLayout,
+  NetworkLinkLayout,
   NodeLifecycle,
   NodeState,
   PodPhase,
@@ -14,6 +16,7 @@ import type {
   UpdateGroupState,
   WorkloadState,
 } from "./contracts";
+import { cloneNetworkDevices, cloneNetworkLinks } from "./network";
 
 export interface InternalPod extends PodState {
   remainingSeconds: number;
@@ -31,6 +34,8 @@ export interface InternalGroup {
 export interface CoreCluster {
   racks: RackLayout[];
   servers: ServerLayout[];
+  networkDevices?: NetworkDeviceLayout[];
+  networkLinks?: NetworkLinkLayout[];
   nodes: NodeState[];
   workloads: WorkloadState[];
   pods: InternalPod[];
@@ -147,6 +152,9 @@ export function buildCoreCluster(spec: ClusterSpec): CoreCluster {
     if (w.vm !== undefined) {
       workload.vm = { ...w.vm };
     }
+    if (w.controller !== undefined) {
+      workload.controller = w.controller;
+    }
     return workload;
   });
 
@@ -163,7 +171,7 @@ export function buildCoreCluster(spec: ClusterSpec): CoreCluster {
     groupTargetVersions.set(g.id, spec.toVersion);
   }
 
-  return {
+  const coreCluster: CoreCluster = {
     racks,
     servers,
     nodes,
@@ -175,6 +183,13 @@ export function buildCoreCluster(spec: ClusterSpec): CoreCluster {
     degradedNodeIds: new Set(),
     groupTargetVersions,
   };
+  if (spec.networkDevices !== undefined) {
+    coreCluster.networkDevices = cloneNetworkDevices(spec.networkDevices);
+  }
+  if (spec.networkLinks !== undefined) {
+    coreCluster.networkLinks = cloneNetworkLinks(spec.networkLinks);
+  }
+  return coreCluster;
 }
 
 export interface ExtraResourceReservations {
@@ -382,6 +397,9 @@ export function clonePods(pods: readonly InternalPod[]): PodState[] {
     if (p.migrationId !== undefined) {
       cloned.migrationId = p.migrationId;
     }
+    if (p.unreachable !== undefined) {
+      cloned.unreachable = p.unreachable;
+    }
     return cloned;
   });
 }
@@ -389,6 +407,7 @@ export function clonePods(pods: readonly InternalPod[]): PodState[] {
 export function cloneNodes(nodes: readonly NodeState[]): NodeState[] {
   return nodes.map((n) => ({
     ...n,
+    ...(n.taints !== undefined ? { taints: [...n.taints] } : {}),
     ...(n.trust
       ? {
           trust: {
@@ -416,9 +435,23 @@ export function cloneWorkloads(workloads: readonly WorkloadState[]): WorkloadSta
 export function cloneDatacenter(cluster: CoreCluster): {
   racks: RackLayout[];
   servers: ServerLayout[];
+  networkDevices?: NetworkDeviceLayout[];
+  networkLinks?: NetworkLinkLayout[];
 } {
-  return {
+  const dc: {
+    racks: RackLayout[];
+    servers: ServerLayout[];
+    networkDevices?: NetworkDeviceLayout[];
+    networkLinks?: NetworkLinkLayout[];
+  } = {
     racks: cluster.racks.map((r) => ({ ...r })),
     servers: cluster.servers.map((s) => ({ ...s })),
   };
+  if (cluster.networkDevices !== undefined) {
+    dc.networkDevices = cloneNetworkDevices(cluster.networkDevices);
+  }
+  if (cluster.networkLinks !== undefined) {
+    dc.networkLinks = cloneNetworkLinks(cluster.networkLinks);
+  }
+  return dc;
 }

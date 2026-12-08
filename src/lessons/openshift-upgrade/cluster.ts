@@ -1,4 +1,5 @@
 import type { ClusterSpec } from "../../core/contracts";
+import { withRackNetwork } from "../../core/network";
 
 /**
  * Editable defaults for Lesson 1 (OpenShift 4.x bare-metal upgrade).
@@ -9,7 +10,7 @@ export const OPENSHIFT_LESSON_TIMING_SETTINGS = {
   bareMetalPostSeconds: 600,
 } as const;
 
-export const OPENSHIFT_UPGRADE_CLUSTER: ClusterSpec = {
+export const OPENSHIFT_UPGRADE_CLUSTER: ClusterSpec = withRackNetwork({
   fromVersion: "4.21.0",
   toVersion: "4.22.24",
   channel: "stable-4.22",
@@ -215,4 +216,4 @@ export const OPENSHIFT_UPGRADE_CLUSTER: ClusterSpec = {
       sloTarget: 0.99,
     },
   ],
-};
+});

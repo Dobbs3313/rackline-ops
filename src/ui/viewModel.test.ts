@@ -18,13 +18,16 @@ import {
   pluralize,
   resolveFollowForRun,
   resolveKeyAction,
+  resolveNetworkOverlayDefault,
   summarizeAlerts,
   summarizeBackups,
   summarizeCertificates,
+  summarizeChangeWindow,
   summarizeControlPlane,
   summarizeDatastore,
   summarizeGroups,
   summarizeMigrations,
+  summarizeNetwork,
   summarizeOperationLog,
   summarizeTerminalSessions,
   summarizeTrustLinks,
@@ -1730,6 +1733,282 @@ describe("datastore quorum, backup markers, and per-host shell sessions", () => 
       isVm: true,
       launcherOutdated: true,
       sloMet: false,
+    });
+  });
+});
+
+describe("network overlay toggle and keyboard shortcut", () => {
+  it("resolves N / n shortcut on run screen and defaults overlay from snapshot.network", () => {
+    const scenarios = [{ id: "happy", hotkey: "1", title: "Happy path", summary: "" }];
+    expect(
+      resolveKeyAction({
+        key: "n",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "run",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toEqual({ type: "toggle-network-overlay" });
+    expect(
+      resolveKeyAction({
+        key: "N",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "run",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toEqual({ type: "toggle-network-overlay" });
+    expect(
+      resolveKeyAction({
+        key: "n",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "title",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toBeNull();
+
+    expect(resolveNetworkOverlayDefault(makeSnapshot())).toBe(false);
+    expect(
+      resolveNetworkOverlayDefault(
+        makeSnapshot({
+          network: { devices: [], links: [] },
+        }),
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("network maintenance view models (Goal 2)", () => {
+  it("partitions change-window steps out of cluster components and summarizes step states", () => {
+    const components = [
+      {
+        id: "kcm",
+        name: "kube-controller-manager",
+        group: "ClusterOperators",
+        version: "4.22.24",
+        available: true,
+        progressing: false,
+        degraded: false,
+      },
+      {
+        id: "cw-0",
+        name: "leaf-a1",
+        group: "change-window",
+        version: "10.6.1",
+        available: true,
+        progressing: false,
+        degraded: false,
+        message: "complete",
+      },
+      {
+        id: "cw-1",
+        name: "leaf-b1",
+        group: "change-window",
+        version: "10.4.2",
+        available: false,
+        progressing: true,
+        degraded: false,
+        message: "reloading",
+      },
+      {
+        id: "cw-2",
+        name: "leaf-c1",
+        group: "change-window",
+        version: "10.4.2",
+        available: false,
+        progressing: false,
+        degraded: true,
+        message: "held",
+      },
+    ];
+
+    const part = partitionComponents(components, []);
+    expect(part.clusterComponents.map((c) => c.id)).toEqual(["kcm"]);
+    expect(part.changeWindowComponents.map((c) => c.id)).toEqual(["cw-0", "cw-1", "cw-2"]);
+
+    const cw = summarizeChangeWindow(components)!;
+    expect(cw.totalSteps).toBe(3);
+    expect(cw.completedCount).toBe(1);
+    expect(cw.activeStepLabel).toBe("leaf-b1");
+    expect(cw.hasWarning).toBe(true);
+    expect(cw.hasFailed).toBe(false);
+    expect(cw.steps[0]).toMatchObject({ index: 1, isComplete: true, isCurrent: false, statusTone: "done" });
+    expect(cw.steps[1]).toMatchObject({ index: 2, isComplete: false, isCurrent: true, statusTone: "active", statusText: "reloading" });
+    expect(cw.steps[2]).toMatchObject({ index: 3, isComplete: false, isCurrent: false, statusTone: "warning", statusText: "held" });
+  });
+
+  it("summarizes devices, bonds with explicit up/down/flapping text, VIPs, and zone-mode notices", () => {
+    expect(summarizeNetwork(makeSnapshot())).toBeNull();
+
+    const snap = makeSnapshot({
+      fromVersion: "10.4.2",
+      toVersion: "10.6.1",
+      clusterVersion: "4.22.24",
+      datacenter: {
+        racks: [],
+        servers: [],
+        networkDevices: [
+          { id: "leaf-a1", name: "leaf-a1", kind: "leaf-switch", rackId: "rack-a", slotU: 42, heightU: 1, model: "1U 48-port 25G leaf switch", portCount: 56 },
+          { id: "leaf-c1", name: "leaf-c1", kind: "leaf-switch", rackId: "rack-c", slotU: 42, heightU: 1, model: "1U 48-port 25G leaf switch", portCount: 56 },
+          { id: "leaf-c2", name: "leaf-c2", kind: "leaf-switch", rackId: "rack-c", slotU: 41, heightU: 1, model: "1U 48-port 25G leaf switch", portCount: 56 },
+          { id: "spine-1", name: "spine-1", kind: "spine-switch", rackId: "rack-net", slotU: 42, heightU: 1, model: "1U 32-port 100G spine switch", portCount: 32 },
+          { id: "router-1", name: "router-1", kind: "router", rackId: "rack-net", slotU: 38, heightU: 2, model: "2U edge router", portCount: 16 },
+        ],
+        networkLinks: [
+          { id: "w4-f0", a: { kind: "server", id: "w-1", port: "ens1f0" }, b: { kind: "device", id: "leaf-c1", port: "2" }, role: "data", bond: "bond0" },
+          { id: "w4-f1", a: { kind: "server", id: "w-1", port: "ens1f1" }, b: { kind: "device", id: "leaf-c2", port: "2" }, role: "data", bond: "bond0" },
+          { id: "w0-f0", a: { kind: "server", id: "w-0", port: "ens1f0" }, b: { kind: "device", id: "leaf-a1", port: "1" }, role: "data", bond: "bond0" },
+        ],
+      },
+      nodes: [
+        { id: "cp-0", name: "cp-0", role: "control-plane", groupId: "master", lifecycle: "ready", schedulable: false, version: "4.22.24", power: "on", healthLed: "green", capacityCpu: 8, allocatedCpu: 4, readyCondition: "True", unreachable: false },
+        { id: "w-0", name: "worker-0", role: "worker", groupId: "worker", lifecycle: "ready", schedulable: true, version: "4.22.24", power: "on", healthLed: "green", capacityCpu: 16, allocatedCpu: 6, readyCondition: "True", unreachable: false },
+        { id: "w-1", name: "worker-4", role: "worker", groupId: "worker", lifecycle: "not-ready", schedulable: true, version: "4.22.24", power: "on", healthLed: "amber", capacityCpu: 16, allocatedCpu: 4, readyCondition: "Unknown", unreachable: true, taints: ["node.kubernetes.io/unreachable:NoSchedule", "node.kubernetes.io/unreachable:NoExecute"], activity: "pods deleted in 4:52" },
+      ],
+      components: [
+        {
+          id: "kube-controller-manager",
+          name: "kube-controller-manager",
+          group: "ClusterOperators",
+          version: "4.22.24",
+          available: true,
+          progressing: false,
+          degraded: false,
+          message: "Zone mode: PartialDisruption — evictions paused",
+        },
+      ],
+      network: {
+        devices: [
+          { id: "leaf-a1", status: "up", firmware: "10.6.1" },
+          { id: "leaf-c1", status: "rebooting", firmware: "10.4.2", activity: "reloading" },
+          { id: "leaf-c2", status: "upgrading", firmware: "10.4.2", progress: 0.5, activity: "installing new image" },
+          { id: "spine-1", status: "down", firmware: "10.4.2" },
+          { id: "router-1", status: "up", firmware: "10.4.2" },
+        ],
+        links: [
+          { id: "w4-f0", status: "down", active: false, failureCount: 1 },
+          { id: "w4-f1", status: "down", active: false, failureCount: 1 },
+          { id: "w0-f0", status: "up", active: true, flapping: true, failureCount: 3 },
+        ],
+        bonds: [
+          { serverId: "w-1", name: "bond0", mode: "fault-tolerance (active-backup)", memberLinkIds: ["w4-f0", "w4-f1"], status: "down" },
+          { serverId: "w-0", name: "bond0", mode: "fault-tolerance (active-backup)", memberLinkIds: ["w0-f0"], activeLinkId: "w0-f0", status: "up" },
+        ],
+        vips: [
+          { id: "api-vip", name: "API VIP", holderNodeId: "cp-0" },
+          { id: "ingress-vip", name: "Ingress VIP", holderNodeId: "w-1" },
+          { id: "offline-vip", name: "Test VIP" },
+        ],
+      },
+    });
+
+    const vm = summarizeNetwork(snap)!;
+    expect(vm.totalDevices).toBe(5);
+    expect(vm.upDevices).toBe(2);
+    expect(vm.upgradingDevices).toBe(1);
+    expect(vm.rebootingDevices).toBe(1);
+    expect(vm.downDevices).toBe(1);
+    expect(vm.devices[0]).toMatchObject({ name: "leaf-a1", kindLabel: "Leaf", statusLabel: "Up", firmware: "10.6.1", isTargetFirmware: true });
+    expect(vm.devices[2]).toMatchObject({ name: "leaf-c2", statusLabel: "Upgrading 50%", activity: "installing new image" });
+    expect(vm.devices[3]).toMatchObject({ name: "spine-1", kindLabel: "Spine", statusLabel: "Down" });
+    expect(vm.devices[4]).toMatchObject({ name: "router-1", kindLabel: "Router", statusLabel: "Up" });
+
+    expect(vm.downBonds).toBe(1);
+    expect(vm.flappingBonds).toBe(1);
+    expect(vm.bonds[0]).toMatchObject({ nodeName: "worker-4", bondName: "bond0", activeInterface: "None", statusLabel: "Down" });
+    expect(vm.bonds[0]!.members.map((m) => `${m.interfaceName} ${m.statusText}`)).toEqual(["ens1f0 down", "ens1f1 down"]);
+    expect(vm.bonds[1]).toMatchObject({ nodeName: "worker-0", activeInterface: "ens1f0", hasFlapping: true, statusLabel: "Flapping" });
+    expect(vm.bonds[1]!.members[0]!.statusText).toBe("up (flapping)");
+
+    expect(vm.vips[0]).toMatchObject({ name: "API VIP", holderNodeName: "cp-0", statusTone: "active", statusLabel: "Active" });
+    expect(vm.vips[1]).toMatchObject({ name: "Ingress VIP", holderNodeName: "worker-4", statusTone: "unreachable", statusLabel: "Unreachable" });
+    expect(vm.vips[2]).toMatchObject({ name: "Test VIP", statusTone: "offline", statusLabel: "Offline / Unassigned" });
+    expect(vm.zoneModeNotice).toEqual({
+      text: "Zone mode: PartialDisruption — evictions paused",
+      isFullDisruption: false,
+    });
+  });
+
+  it("formats oc get nodes STATUS, readyCondition, taints, and unreachable/Terminating pods without altering lessons 1-6", () => {
+    // Lessons 1-6 baseline leaves nodeStatusText undefined
+    const baseGroups = summarizeGroups(makeSnapshot());
+    expect(baseGroups[0]!.nodes[0]!.nodeStatusText).toBeUndefined();
+
+    const netSnap = makeSnapshot({
+      fromVersion: "10.4.2",
+      toVersion: "10.6.1",
+      clusterVersion: "4.22.24",
+      network: { devices: [], links: [] },
+      nodes: [
+        { id: "cp-0", name: "cp-0", role: "control-plane", groupId: "master", lifecycle: "ready", schedulable: false, version: "4.22.24", power: "on", healthLed: "green", capacityCpu: 8, allocatedCpu: 4, readyCondition: "True", unreachable: false },
+        { id: "cp-1", name: "cp-1", role: "control-plane", groupId: "master", lifecycle: "not-ready", schedulable: false, version: "4.22.24", power: "on", healthLed: "amber", capacityCpu: 8, allocatedCpu: 4, readyCondition: "Unknown", unreachable: true },
+        { id: "w-0", name: "worker-0", role: "worker", groupId: "worker", lifecycle: "cordoned", schedulable: false, version: "4.22.24", power: "on", healthLed: "amber", capacityCpu: 16, allocatedCpu: 4, readyCondition: "True", unreachable: false },
+        { id: "w-1", name: "worker-4", role: "worker", groupId: "worker", lifecycle: "not-ready", schedulable: true, version: "4.22.24", power: "on", healthLed: "amber", capacityCpu: 16, allocatedCpu: 4, readyCondition: "Unknown", unreachable: true, taints: ["node.kubernetes.io/unreachable:NoSchedule", "node.kubernetes.io/unreachable:NoExecute"] },
+        { id: "w-2", name: "worker-5", role: "worker", groupId: "worker", lifecycle: "not-ready", schedulable: false, version: "4.22.24", power: "on", healthLed: "amber", capacityCpu: 16, allocatedCpu: 0, readyCondition: "Unknown", unreachable: true },
+      ],
+      groups: [
+        { id: "master", name: "master", nodeIds: ["cp-0", "cp-1"], paused: false, maxUnavailable: 1, updatedCount: 1, updatingCount: 0, degradedCount: 1 },
+        { id: "worker", name: "worker", nodeIds: ["w-0", "w-1", "w-2"], paused: false, maxUnavailable: 1, updatedCount: 1, updatingCount: 0, degradedCount: 2 },
+      ],
+      workloads: [
+        { id: "pg", name: "postgres", kind: "app", controller: "StatefulSet", replicas: 1, cpuPerReplica: 2, colorIndex: 5, availableReplicas: 0 },
+        { id: "web", name: "web-frontend", kind: "app", controller: "Deployment", replicas: 2, cpuPerReplica: 1, colorIndex: 0, availableReplicas: 1 },
+      ],
+      pods: [
+        { id: "postgres-0", workloadId: "pg", nodeId: "w-1", phase: "terminating", unreachable: true },
+        { id: "web-0", workloadId: "web", nodeId: "w-0", phase: "running", unreachable: false },
+        { id: "web-1", workloadId: "web", nodeId: "w-1", phase: "running", unreachable: true },
+      ],
+    });
+
+    const groups = summarizeGroups(netSnap);
+    const master = groups.find((g) => g.id === "master")!;
+    const worker = groups.find((g) => g.id === "worker")!;
+
+    expect(master.nodes[0]!.nodeStatusText).toBe("Ready");
+    expect(master.nodes[0]!.readyCondition).toBe("True");
+    expect(master.nodes[1]!.nodeStatusText).toBe("NotReady");
+    expect(master.nodes[1]!.readyCondition).toBe("Unknown");
+
+    expect(worker.nodes[0]!.nodeStatusText).toBe("Ready,SchedulingDisabled");
+    expect(worker.nodes[1]!.nodeStatusText).toBe("NotReady");
+    expect(worker.nodes[1]!.taints).toEqual([
+      "node.kubernetes.io/unreachable:NoSchedule",
+      "node.kubernetes.io/unreachable:NoExecute",
+    ]);
+    expect(worker.nodes[2]!.nodeStatusText).toBe("NotReady,SchedulingDisabled");
+
+    const workloads = summarizeWorkloads(netSnap);
+    expect(workloads[0]).toMatchObject({
+      name: "postgres",
+      controller: "StatefulSet",
+      terminatingCount: 1,
+      unreachableCount: 1,
+    });
+    expect(workloads[0]!.affectedPods[0]).toMatchObject({
+      id: "postgres-0",
+      nodeName: "worker-4",
+      phaseLabel: "Terminating",
+      unreachable: true,
+    });
+    expect(workloads[1]).toMatchObject({
+      name: "web-frontend",
+      controller: "Deployment",
+      unreachableCount: 1,
+      terminatingCount: 0,
     });
   });
 });

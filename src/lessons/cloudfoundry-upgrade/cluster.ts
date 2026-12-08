@@ -1,4 +1,5 @@
 import type { ClusterSpec, FormFactor, HostSpec, Id, MachineRole, MachineSpec } from "../../core/contracts";
+import { withRackNetwork } from "../../core/network";
 
 /**
  * Editable configuration and defaults for Lesson 2:
@@ -127,7 +128,7 @@ export const CLOUDFOUNDRY_GROUP_CONFIGS: readonly BoshGroupDeployConfig[] = [
   { id: "credhub", name: "credhub", order: 20, canaries: 1, maxInFlight: 1, serial: true, inEarDeploy: true },
 ];
 
-export const CLOUDFOUNDRY_UPGRADE_CLUSTER: ClusterSpec = {
+export const CLOUDFOUNDRY_UPGRADE_CLUSTER: ClusterSpec = withRackNetwork({
   fromVersion: CLOUDFOUNDRY_LESSON_CONFIG.earFromVersion,
   toVersion: CLOUDFOUNDRY_LESSON_CONFIG.earToVersion,
   racks: [
@@ -218,4 +219,4 @@ export const CLOUDFOUNDRY_UPGRADE_CLUSTER: ClusterSpec = {
     { id: "search", name: "search", kind: "app", replicas: 2, cpuPerReplica: 2, colorIndex: 6, sloTarget: 0.99 },
     { id: "legacy-billing", name: "legacy-billing", kind: "app", replicas: 1, cpuPerReplica: 4, colorIndex: 7, sloTarget: 0.995 },
   ],
-};
+});

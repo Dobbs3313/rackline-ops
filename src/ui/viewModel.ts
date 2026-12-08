@@ -11,9 +11,15 @@ import {
   type LogLine,
   type MigrationState,
   type Mode,
+  type NetworkDeviceKind,
+  type NetworkDeviceLayout,
+  type NetworkDeviceStatus,
+  type NetworkLinkLayout,
+  type NetworkLinkState,
   type NodeLifecycle,
   type NodeState,
   type PlatformVocabulary,
+  type PodPhase,
   type ScenarioDefinition,
   type ScoreReport,
   type Severity,
@@ -97,6 +103,7 @@ export interface NodeComponentViewModel {
 export interface PartitionedComponents {
   clusterComponents: ComponentState[];
   componentsByNodeId: Map<Id, ComponentState[]>;
+  changeWindowComponents: ComponentState[];
 }
 
 export interface NodeMemoryViewModel {
@@ -148,6 +155,14 @@ export interface NodeRowViewModel {
   memory?: NodeMemoryViewModel;
   components: NodeComponentViewModel[];
   trust?: NodeTrustViewModel;
+  /** Present when node network/readiness fields or snapshot.network are active. */
+  nodeStatusText?: string;
+  nodeStatusIcon?: StatusIconKind;
+  nodeStatusColor?: string;
+  readyCondition?: NodeState["readyCondition"];
+  readyConditionColor?: string;
+  taints?: string[];
+  unreachable?: boolean;
 }
 
 export interface GroupViewModel {
@@ -192,10 +207,20 @@ export interface AlertViewModel {
   nodeId?: Id;
 }
 
+export interface WorkloadAffectedPodViewModel {
+  id: Id;
+  nodeName?: string;
+  phase: PodPhase;
+  phaseLabel: string;
+  unreachable: boolean;
+  reason?: string;
+}
+
 export interface WorkloadViewModel {
   id: Id;
   name: string;
   kind: "app" | "platform";
+  controller?: WorkloadState["controller"];
   color: string;
   availableReplicas: number;
   replicas: number;
@@ -203,8 +228,10 @@ export interface WorkloadViewModel {
   startingCount: number;
   evacuatingCount: number;
   terminatingCount: number;
+  unreachableCount: number;
   pendingCount: number;
   pendingReasons: string[];
+  affectedPods: WorkloadAffectedPodViewModel[];
   readyIcon: StatusIconKind;
   readyColor: string;
   disruptionText?: string;
@@ -543,6 +570,112 @@ export interface TrustLinksSummaryViewModel {
   groups: TrustLinkGroupViewModel[];
 }
 
+export interface ChangeWindowStepViewModel {
+  id: Id;
+  index: number;
+  label: string;
+  version: string;
+  statusText: string;
+  statusTone: "done" | "active" | "warning" | "error" | "queued";
+  statusIcon: StatusIconKind;
+  statusColor: string;
+  isCurrent: boolean;
+  isComplete: boolean;
+  isDegraded: boolean;
+}
+
+export interface ChangeWindowViewModel {
+  totalSteps: number;
+  completedCount: number;
+  activeStepLabel?: string;
+  hasWarning: boolean;
+  hasFailed: boolean;
+  steps: ChangeWindowStepViewModel[];
+}
+
+export interface NetworkDeviceRowViewModel {
+  id: Id;
+  name: string;
+  kind: NetworkDeviceKind | "device";
+  kindLabel: string;
+  model?: string;
+  status: NetworkDeviceStatus;
+  statusLabel: string;
+  statusIcon: StatusIconKind;
+  statusColor: string;
+  firmware: string;
+  isTargetFirmware: boolean;
+  progressPct?: number;
+  activity?: string;
+}
+
+export interface BondMemberViewModel {
+  linkId: Id;
+  interfaceName: string;
+  peerName?: string;
+  status: "up" | "down";
+  statusText: string;
+  active: boolean;
+  flapping: boolean;
+  failureCount?: number;
+}
+
+export interface BondRowViewModel {
+  serverId: Id;
+  nodeName: string;
+  bondName: string;
+  mode: string;
+  status: "up" | "degraded" | "down";
+  statusLabel: string;
+  statusIcon: StatusIconKind;
+  statusColor: string;
+  activeInterface: string;
+  hasFlapping: boolean;
+  members: BondMemberViewModel[];
+}
+
+export interface VirtualIpRowViewModel {
+  id: Id;
+  name: string;
+  holderNodeId?: Id;
+  holderNodeName?: string;
+  holderUnreachable: boolean;
+  statusTone: "active" | "unreachable" | "offline";
+  statusLabel: string;
+  statusIcon: StatusIconKind;
+  statusColor: string;
+}
+
+export interface NetworkStatusNoticeViewModel {
+  componentName: string;
+  text: string;
+  tone: "error" | "warning" | "working" | "info";
+  icon: StatusIconKind;
+  color: string;
+}
+
+export interface NetworkSummaryViewModel {
+  totalDevices: number;
+  upDevices: number;
+  upgradingDevices: number;
+  rebootingDevices: number;
+  downDevices: number;
+  totalBonds: number;
+  degradedBonds: number;
+  downBonds: number;
+  flappingBonds: number;
+  offlineVips: number;
+  overallIcon: StatusIconKind;
+  overallColor: string;
+  overallLabel: string;
+  zoneModeNotice?: { text: string; isFullDisruption: boolean };
+  statusNotices: NetworkStatusNoticeViewModel[];
+  devices: NetworkDeviceRowViewModel[];
+  bonds: BondRowViewModel[];
+  vips: VirtualIpRowViewModel[];
+  changeWindow: ChangeWindowViewModel | null;
+}
+
 export interface DebriefAvailabilityRow {
   workloadId: Id;
   name: string;
@@ -581,6 +714,7 @@ export type KeyAction =
   | { type: "next-step" }
   | { type: "restart" }
   | { type: "toggle-auto-follow" }
+  | { type: "toggle-network-overlay" }
   | { type: "toggle-captions" }
   | { type: "toggle-fullscreen" }
   | { type: "toggle-left-panel" }
@@ -620,6 +754,10 @@ export function turnFollowOffOnManualCamera(state: FollowState): {
     next: { autoFollow: false, hasUserPreference: true },
     becameOff: true,
   };
+}
+
+export function resolveNetworkOverlayDefault(snapshot: Pick<ClusterSnapshot, "network">): boolean {
+  return Boolean(snapshot.network);
 }
 
 export interface KeyContext {
@@ -738,10 +876,15 @@ export function partitionComponents(
 
   const clusterComponents: ComponentState[] = [];
   const componentsByNodeId = new Map<Id, ComponentState[]>();
+  const changeWindowComponents: ComponentState[] = [];
 
   for (const comp of components) {
     const rawGroup = comp.group?.trim();
     if (rawGroup) {
+      if (rawGroup.toLowerCase() === "change-window") {
+        changeWindowComponents.push(comp);
+        continue;
+      }
       let matchedNodeId: Id | undefined;
       const isExplicitNodeGroup = /^node:/i.test(rawGroup);
       if (isExplicitNodeGroup) {
@@ -767,7 +910,7 @@ export function partitionComponents(
     clusterComponents.push(comp);
   }
 
-  return { clusterComponents, componentsByNodeId };
+  return { clusterComponents, componentsByNodeId, changeWindowComponents };
 }
 
 export function groupComponents(
@@ -999,28 +1142,64 @@ function summarizeNodeRow(
   nodeComponents: readonly ComponentState[],
   caBadgeById: ReadonlyMap<Id, CaBadgeViewModel>,
 ): NodeRowViewModel {
+  const hasNetworkNodeFields =
+    snapshot.network !== undefined ||
+    node.readyCondition !== undefined ||
+    (node.taints !== undefined && node.taints.length > 0) ||
+    node.unreachable !== undefined;
+
   const isTargetVersion = node.targetVersion
     ? normalizeVersion(node.version) === normalizeVersion(node.targetVersion)
-    : normalizeVersion(node.version) === normalizeVersion(snapshot.toVersion);
+    : snapshot.network !== undefined
+      ? normalizeVersion(node.version) === normalizeVersion(snapshot.clusterVersion) ||
+        normalizeVersion(node.version) === normalizeVersion(snapshot.toVersion)
+      : normalizeVersion(node.version) === normalizeVersion(snapshot.toVersion);
+
   const isFailed =
     node.lifecycle === "failed" ||
     node.power === "faulted" ||
     Boolean(node.activity && /\bfail/i.test(node.activity));
-  const isCordoned =
-    node.role === "worker" ? !node.schedulable : node.lifecycle !== "ready";
-  const isCompleted = isTargetVersion && node.lifecycle === "ready" && !isCordoned && !isFailed;
-  const isProgressing = !isFailed && !isCompleted && (node.lifecycle !== "ready" || isCordoned);
+
+  const isNotReadyCondition =
+    node.readyCondition === "Unknown" ||
+    node.readyCondition === "False" ||
+    node.lifecycle === "not-ready";
+
+  const isCordoned = hasNetworkNodeFields
+    ? node.role === "worker"
+      ? !node.schedulable || node.lifecycle === "cordoned" || node.lifecycle === "draining"
+      : node.lifecycle === "cordoned" || node.lifecycle === "draining"
+    : node.role === "worker"
+      ? !node.schedulable
+      : node.lifecycle !== "ready";
+
+  const isCompleted =
+    isTargetVersion &&
+    node.lifecycle === "ready" &&
+    !isCordoned &&
+    !isFailed &&
+    !isNotReadyCondition &&
+    !node.unreachable;
+  const isProgressing =
+    !isFailed &&
+    !isCompleted &&
+    (node.lifecycle !== "ready" || isCordoned || Boolean(node.unreachable));
 
   let assessmentKey: NodeRowViewModel["assessmentKey"] = "outdated";
   let assessmentLabel = "Outdated";
   let assessmentIcon: StatusIconKind = "info";
   let assessmentColor: string = STATUS_COLORS.oldVersion;
 
-  if (isFailed) {
+  if (isFailed || (hasNetworkNodeFields && isNotReadyCondition)) {
     assessmentKey = "degraded";
-    assessmentLabel = "Degraded";
+    assessmentLabel = isFailed ? "Degraded" : "NotReady";
     assessmentIcon = "error";
     assessmentColor = STATUS_COLORS.failed;
+  } else if (hasNetworkNodeFields && node.unreachable) {
+    assessmentKey = "progressing";
+    assessmentLabel = "Unreachable";
+    assessmentIcon = "warning";
+    assessmentColor = STATUS_COLORS.cordoned;
   } else if (isCompleted) {
     assessmentKey = "completed";
     assessmentLabel = "Completed";
@@ -1034,14 +1213,57 @@ function summarizeNodeRow(
   }
 
   let phaseColor: string = isTargetVersion ? STATUS_COLORS.newVersion : STATUS_COLORS.oldVersion;
-  if (isFailed) {
+  if (isFailed || (hasNetworkNodeFields && isNotReadyCondition)) {
     phaseColor = STATUS_COLORS.failed;
+  } else if (hasNetworkNodeFields && node.unreachable) {
+    phaseColor = STATUS_COLORS.cordoned;
   } else if (node.lifecycle === "cordoned") {
     phaseColor = STATUS_COLORS.cordoned;
   } else if (node.lifecycle === "rebooting") {
     phaseColor = STATUS_COLORS.off;
   } else if (node.lifecycle !== "ready" || (node.role === "worker" && !node.schedulable)) {
     phaseColor = STATUS_COLORS.working;
+  }
+
+  let nodeStatusText: string | undefined;
+  let nodeStatusIcon: StatusIconKind | undefined;
+  let nodeStatusColor: string | undefined;
+  let readyCondition: NodeState["readyCondition"];
+  let readyConditionColor: string | undefined;
+  let taints: string[] | undefined;
+  let unreachable: boolean | undefined;
+
+  if (hasNetworkNodeFields) {
+    const isReadyForStatus = !isNotReadyCondition && !isFailed;
+    const baseStatus = isReadyForStatus ? "Ready" : "NotReady";
+    nodeStatusText = isCordoned ? `${baseStatus},SchedulingDisabled` : baseStatus;
+    if (!isReadyForStatus) {
+      nodeStatusIcon = "error";
+      nodeStatusColor = STATUS_COLORS.failed;
+    } else if (isCordoned) {
+      nodeStatusIcon = "cordon";
+      nodeStatusColor = STATUS_COLORS.cordoned;
+    } else if (node.unreachable) {
+      nodeStatusIcon = "warning";
+      nodeStatusColor = STATUS_COLORS.cordoned;
+    } else {
+      nodeStatusIcon = "check";
+      nodeStatusColor = STATUS_COLORS.newVersion;
+    }
+
+    readyCondition = node.readyCondition;
+    if (readyCondition === "True") {
+      readyConditionColor = STATUS_COLORS.newVersion;
+    } else if (readyCondition === "Unknown") {
+      readyConditionColor = STATUS_COLORS.failed;
+    } else if (readyCondition === "False") {
+      readyConditionColor = STATUS_COLORS.failed;
+    }
+
+    if (node.taints && node.taints.length > 0) {
+      taints = [...node.taints];
+    }
+    unreachable = Boolean(node.unreachable);
   }
 
   const progressPct =
@@ -1124,6 +1346,13 @@ function summarizeNodeRow(
     memory,
     components,
     trust,
+    nodeStatusText,
+    nodeStatusIcon,
+    nodeStatusColor,
+    readyCondition,
+    readyConditionColor,
+    taints,
+    unreachable,
   };
 }
 
@@ -1456,16 +1685,58 @@ export function summarizeAlerts(snapshot: ClusterSnapshot): AlertViewModel[] {
     });
 }
 
+function formatPodPhaseLabel(phase: PodPhase): string {
+  switch (phase) {
+    case "running":
+      return "Running";
+    case "terminating":
+      return "Terminating";
+    case "pending":
+      return "Pending";
+    case "starting":
+      return "Starting";
+    case "evacuating":
+      return "Evacuating";
+  }
+}
+
 export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel[] {
+  const nodeNameById = new Map<Id, string>();
+  for (const node of snapshot.nodes) {
+    nodeNameById.set(node.id, node.name);
+  }
+
   const countsByWorkload = new Map<
     Id,
-    { running: number; starting: number; evacuating: number; terminating: number; pending: number; reasons: Set<string> }
+    {
+      running: number;
+      starting: number;
+      evacuating: number;
+      terminating: number;
+      unreachable: number;
+      pending: number;
+      reasons: Set<string>;
+      affectedPods: WorkloadAffectedPodViewModel[];
+    }
   >();
   for (const pod of snapshot.pods) {
     let entry = countsByWorkload.get(pod.workloadId);
     if (!entry) {
-      entry = { running: 0, starting: 0, evacuating: 0, terminating: 0, pending: 0, reasons: new Set() };
+      entry = {
+        running: 0,
+        starting: 0,
+        evacuating: 0,
+        terminating: 0,
+        unreachable: 0,
+        pending: 0,
+        reasons: new Set(),
+        affectedPods: [],
+      };
       countsByWorkload.set(pod.workloadId, entry);
+    }
+    const isUnreachable = Boolean(pod.unreachable);
+    if (isUnreachable) {
+      entry.unreachable++;
     }
     switch (pod.phase) {
       case "running":
@@ -1487,6 +1758,16 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
         }
         break;
     }
+    if (pod.phase === "terminating" || isUnreachable || pod.phase === "pending") {
+      entry.affectedPods.push({
+        id: pod.id,
+        nodeName: pod.nodeId ? nodeNameById.get(pod.nodeId) ?? pod.nodeId : undefined,
+        phase: pod.phase,
+        phaseLabel: formatPodPhaseLabel(pod.phase),
+        unreachable: isUnreachable,
+        reason: pod.reason?.trim() || undefined,
+      });
+    }
   }
 
   return snapshot.workloads.map((w: WorkloadState) => {
@@ -1495,8 +1776,10 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       starting: 0,
       evacuating: 0,
       terminating: 0,
+      unreachable: 0,
       pending: 0,
       reasons: new Set<string>(),
+      affectedPods: [],
     };
 
     let disruptionText: string | undefined;
@@ -1512,7 +1795,7 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
     if (w.availableReplicas === 0 && w.replicas > 0) {
       readyIcon = "error";
       readyColor = STATUS_COLORS.failed;
-    } else if (w.availableReplicas < w.replicas || counts.pending > 0) {
+    } else if (w.availableReplicas < w.replicas || counts.pending > 0 || counts.unreachable > 0) {
       readyIcon = "warning";
       readyColor = STATUS_COLORS.cordoned;
     } else if (counts.evacuating > 0 || counts.starting > 0 || counts.terminating > 0) {
@@ -1524,6 +1807,7 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       id: w.id,
       name: w.name,
       kind: w.kind,
+      controller: w.controller,
       color: getWorkloadColor(w.colorIndex),
       availableReplicas: w.availableReplicas,
       replicas: w.replicas,
@@ -1531,8 +1815,10 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       startingCount: counts.starting,
       evacuatingCount: counts.evacuating,
       terminatingCount: counts.terminating,
+      unreachableCount: counts.unreachable,
       pendingCount: counts.pending,
       pendingReasons: [...counts.reasons],
+      affectedPods: counts.affectedPods,
       readyIcon,
       readyColor,
       disruptionText,
@@ -3041,6 +3327,428 @@ export function summarizeTrustLinks(
   };
 }
 
+function formatNetworkDeviceKind(kind: NetworkDeviceKind | undefined): string {
+  switch (kind) {
+    case "leaf-switch":
+      return "Leaf";
+    case "mgmt-switch":
+      return "Mgmt";
+    case "spine-switch":
+      return "Spine";
+    case "router":
+      return "Router";
+    default:
+      return "Device";
+  }
+}
+
+export function summarizeChangeWindow(
+  components: readonly ComponentState[],
+): ChangeWindowViewModel | null {
+  const cwSteps = components.filter(
+    (c) => c.group?.trim().toLowerCase() === "change-window",
+  );
+  if (cwSteps.length === 0) return null;
+
+  const explicitActiveIdx = cwSteps.findIndex((s) => s.progressing);
+  const firstIncompleteIdx = cwSteps.findIndex((s) => !(s.available && !s.progressing));
+  const currentIdx = explicitActiveIdx >= 0 ? explicitActiveIdx : firstIncompleteIdx;
+
+  let completedCount = 0;
+  let hasWarning = false;
+  let hasFailed = false;
+  let activeStepLabel: string | undefined;
+
+  const steps: ChangeWindowStepViewModel[] = cwSteps.map((step, idx) => {
+    const isComplete = step.available && !step.progressing;
+    if (isComplete) completedCount++;
+
+    const statusText =
+      step.message?.trim() ||
+      (isComplete ? "complete" : step.progressing ? "in progress" : "queued");
+    const lower = statusText.toLowerCase();
+    const isFailed = step.degraded && (lower.includes("fail") || lower.includes("error"));
+    const isWarning = step.degraded && !isFailed;
+    const isActive = step.progressing;
+    const isCurrent = idx === currentIdx && !isComplete;
+
+    if (isFailed) hasFailed = true;
+    else if (isWarning) hasWarning = true;
+    if (isCurrent) activeStepLabel = step.name;
+
+    let statusTone: ChangeWindowStepViewModel["statusTone"] = "queued";
+    let statusIcon: StatusIconKind = "clock";
+    let statusColor = "#94a3b8";
+
+    if (isFailed) {
+      statusTone = "error";
+      statusIcon = "error";
+      statusColor = STATUS_COLORS.failed;
+    } else if (isActive) {
+      statusTone = "active";
+      statusIcon = "working";
+      statusColor = STATUS_COLORS.working;
+    } else if (isComplete) {
+      statusTone = "done";
+      statusIcon = "check";
+      statusColor = STATUS_COLORS.newVersion;
+    } else if (isWarning) {
+      statusTone = "warning";
+      statusIcon = "warning";
+      statusColor = STATUS_COLORS.cordoned;
+    }
+
+    return {
+      id: step.id,
+      index: idx + 1,
+      label: step.name,
+      version: step.version,
+      statusText,
+      statusTone,
+      statusIcon,
+      statusColor,
+      isCurrent,
+      isComplete,
+      isDegraded: step.degraded,
+    };
+  });
+
+  return {
+    totalSteps: steps.length,
+    completedCount,
+    activeStepLabel,
+    hasWarning,
+    hasFailed,
+    steps,
+  };
+}
+
+export function summarizeNetwork(
+  snapshot: ClusterSnapshot,
+): NetworkSummaryViewModel | null {
+  const net = snapshot.network;
+  if (!net) return null;
+
+  const deviceLayoutById = new Map<Id, NetworkDeviceLayout>();
+  for (const d of snapshot.datacenter.networkDevices ?? []) {
+    deviceLayoutById.set(d.id, d);
+  }
+
+  const linkLayoutById = new Map<Id, NetworkLinkLayout>();
+  for (const l of snapshot.datacenter.networkLinks ?? []) {
+    linkLayoutById.set(l.id, l);
+  }
+
+  const linkStateById = new Map<Id, NetworkLinkState>();
+  for (const l of net.links) {
+    linkStateById.set(l.id, l);
+  }
+
+  const nodeById = new Map<Id, NodeState>();
+  for (const n of snapshot.nodes) {
+    nodeById.set(n.id, n);
+  }
+
+  let upDevices = 0;
+  let upgradingDevices = 0;
+  let rebootingDevices = 0;
+  let downDevices = 0;
+
+  const devices: NetworkDeviceRowViewModel[] = net.devices.map((dev) => {
+    const layout = deviceLayoutById.get(dev.id);
+    const progressPct =
+      dev.progress !== undefined &&
+      (dev.status === "upgrading" || dev.status === "rebooting")
+        ? Math.round(clamp01(dev.progress) * 100)
+        : undefined;
+
+    let statusLabel = "Up";
+    let statusIcon: StatusIconKind = "check";
+    let statusColor: string = STATUS_COLORS.newVersion;
+
+    switch (dev.status) {
+      case "up":
+        upDevices++;
+        break;
+      case "upgrading":
+        upgradingDevices++;
+        statusLabel = progressPct !== undefined ? `Upgrading ${progressPct}%` : "Upgrading";
+        statusIcon = "working";
+        statusColor = STATUS_COLORS.working;
+        break;
+      case "rebooting":
+        rebootingDevices++;
+        statusLabel = "Rebooting";
+        statusIcon = "power";
+        statusColor = STATUS_COLORS.cordoned;
+        break;
+      case "down":
+        downDevices++;
+        statusLabel = "Down";
+        statusIcon = "error";
+        statusColor = STATUS_COLORS.failed;
+        break;
+    }
+
+    const firmware = dev.firmware?.trim() || "—";
+    const isTargetFirmware = Boolean(
+      dev.firmware &&
+        snapshot.toVersion &&
+        normalizeVersion(dev.firmware) === normalizeVersion(snapshot.toVersion) &&
+        normalizeVersion(snapshot.fromVersion) !== normalizeVersion(snapshot.toVersion),
+    );
+
+    return {
+      id: dev.id,
+      name: layout?.name ?? dev.id,
+      kind: layout?.kind ?? "device",
+      kindLabel: formatNetworkDeviceKind(layout?.kind),
+      model: layout?.model,
+      status: dev.status,
+      statusLabel,
+      statusIcon,
+      statusColor,
+      firmware,
+      isTargetFirmware,
+      progressPct,
+      activity: dev.activity?.trim() || undefined,
+    };
+  });
+
+  let degradedBonds = 0;
+  let downBonds = 0;
+  let flappingBonds = 0;
+
+  const bonds: BondRowViewModel[] = (net.bonds ?? []).map((bond) => {
+    const node = nodeById.get(bond.serverId);
+    const nodeName = node?.name ?? bond.serverId;
+
+    let hasFlapping = false;
+    const members: BondMemberViewModel[] = bond.memberLinkIds.map((linkId) => {
+      const linkLayout = linkLayoutById.get(linkId);
+      const linkState = linkStateById.get(linkId);
+      let interfaceName = linkId;
+      let peerName: string | undefined;
+
+      if (linkLayout) {
+        if (linkLayout.a.kind === "server") {
+          interfaceName = linkLayout.a.port;
+          if (linkLayout.b.kind === "device") {
+            peerName = deviceLayoutById.get(linkLayout.b.id)?.name ?? linkLayout.b.id;
+          }
+        } else if (linkLayout.b.kind === "server") {
+          interfaceName = linkLayout.b.port;
+          if (linkLayout.a.kind === "device") {
+            peerName = deviceLayoutById.get(linkLayout.a.id)?.name ?? linkLayout.a.id;
+          }
+        }
+      }
+
+      const status: "up" | "down" = linkState?.status ?? "up";
+      const flapping = Boolean(linkState?.flapping);
+      if (flapping) hasFlapping = true;
+      const active = bond.activeLinkId === linkId || Boolean(linkState?.active);
+      const statusText = flapping ? `${status} (flapping)` : status;
+
+      return {
+        linkId,
+        interfaceName,
+        peerName,
+        status,
+        statusText,
+        active,
+        flapping,
+        failureCount: linkState?.failureCount,
+      };
+    });
+
+    if (bond.status === "down") downBonds++;
+    else if (bond.status === "degraded") degradedBonds++;
+    if (hasFlapping) flappingBonds++;
+
+    const activeMember = members.find((m) => m.linkId === bond.activeLinkId) ?? members.find((m) => m.active);
+    const activeInterface = bond.activeLinkId ? activeMember?.interfaceName ?? bond.activeLinkId : "None";
+
+    let statusLabel = "Up";
+    let statusIcon: StatusIconKind = "check";
+    let statusColor: string = STATUS_COLORS.newVersion;
+    if (bond.status === "down") {
+      statusLabel = "Down";
+      statusIcon = "error";
+      statusColor = STATUS_COLORS.failed;
+    } else if (bond.status === "degraded") {
+      statusLabel = "Degraded";
+      statusIcon = "warning";
+      statusColor = STATUS_COLORS.cordoned;
+    } else if (hasFlapping) {
+      statusLabel = "Flapping";
+      statusIcon = "warning";
+      statusColor = STATUS_COLORS.cordoned;
+    }
+
+    return {
+      serverId: bond.serverId,
+      nodeName,
+      bondName: bond.name,
+      mode: bond.mode,
+      status: bond.status,
+      statusLabel,
+      statusIcon,
+      statusColor,
+      activeInterface,
+      hasFlapping,
+      members,
+    };
+  });
+
+  let offlineVips = 0;
+  const vips: VirtualIpRowViewModel[] = (net.vips ?? []).map((vip) => {
+    if (!vip.holderNodeId) {
+      offlineVips++;
+      return {
+        id: vip.id,
+        name: vip.name,
+        holderUnreachable: false,
+        statusTone: "offline",
+        statusLabel: "Offline / Unassigned",
+        statusIcon: "error",
+        statusColor: STATUS_COLORS.failed,
+      };
+    }
+
+    const holder = nodeById.get(vip.holderNodeId);
+    const holderNodeName = holder?.name ?? vip.holderNodeId;
+    const holderUnreachable = Boolean(holder?.unreachable);
+    if (holderUnreachable) {
+      offlineVips++;
+      return {
+        id: vip.id,
+        name: vip.name,
+        holderNodeId: vip.holderNodeId,
+        holderNodeName,
+        holderUnreachable: true,
+        statusTone: "unreachable",
+        statusLabel: "Unreachable",
+        statusIcon: "warning",
+        statusColor: STATUS_COLORS.cordoned,
+      };
+    }
+
+    return {
+      id: vip.id,
+      name: vip.name,
+      holderNodeId: vip.holderNodeId,
+      holderNodeName,
+      holderUnreachable: false,
+      statusTone: "active",
+      statusLabel: "Active",
+      statusIcon: "check",
+      statusColor: STATUS_COLORS.newVersion,
+    };
+  });
+
+  const { clusterComponents, changeWindowComponents } = partitionComponents(
+    snapshot.components,
+    snapshot.nodes,
+  );
+  const changeWindow = summarizeChangeWindow(changeWindowComponents);
+
+  let zoneModeNotice: NetworkSummaryViewModel["zoneModeNotice"];
+  const statusNotices: NetworkStatusNoticeViewModel[] = [];
+
+  for (const comp of clusterComponents) {
+    const msg = comp.message?.trim();
+    if (msg && /evictions paused/i.test(msg)) {
+      zoneModeNotice = {
+        text: msg,
+        isFullDisruption: /full\s*disruption|master disruption/i.test(msg),
+      };
+      continue;
+    }
+    if (msg || comp.degraded || !comp.available || comp.progressing) {
+      const text =
+        msg ||
+        (!comp.available
+          ? "Unavailable"
+          : comp.degraded
+            ? "Degraded"
+            : "Progressing");
+      let tone: NetworkStatusNoticeViewModel["tone"] = "info";
+      let icon: StatusIconKind = "info";
+      let color: string = STATUS_COLORS.oldVersion;
+      if (comp.degraded || !comp.available) {
+        tone = "error";
+        icon = "error";
+        color = STATUS_COLORS.failed;
+      } else if (comp.progressing) {
+        tone = "working";
+        icon = "working";
+        color = STATUS_COLORS.working;
+      }
+      statusNotices.push({
+        componentName: comp.name,
+        text,
+        tone,
+        icon,
+        color,
+      });
+    }
+  }
+
+  let overallIcon: StatusIconKind = "check";
+  let overallColor: string = STATUS_COLORS.newVersion;
+  let overallLabel = "All Up";
+
+  if (downDevices > 0 || downBonds > 0 || offlineVips > 0) {
+    overallIcon = "error";
+    overallColor = STATUS_COLORS.failed;
+    if (downDevices > 0) {
+      overallLabel = `${downDevices} Down`;
+    } else if (downBonds > 0) {
+      overallLabel = `${downBonds} Bond Down`;
+    } else {
+      overallLabel = "VIP Unreachable";
+    }
+  } else if (rebootingDevices > 0) {
+    overallIcon = "power";
+    overallColor = STATUS_COLORS.cordoned;
+    overallLabel = `${rebootingDevices} Reloading`;
+  } else if (degradedBonds > 0 || flappingBonds > 0) {
+    overallIcon = "warning";
+    overallColor = STATUS_COLORS.cordoned;
+    overallLabel =
+      degradedBonds > 0
+        ? `${degradedBonds} Bond Degraded`
+        : `${flappingBonds} Link Flapping`;
+  } else if (upgradingDevices > 0) {
+    overallIcon = "working";
+    overallColor = STATUS_COLORS.working;
+    overallLabel = `${upgradingDevices} Upgrading`;
+  }
+
+  return {
+    totalDevices: devices.length,
+    upDevices,
+    upgradingDevices,
+    rebootingDevices,
+    downDevices,
+    totalBonds: bonds.length,
+    degradedBonds,
+    downBonds,
+    flappingBonds,
+    offlineVips,
+    overallIcon,
+    overallColor,
+    overallLabel,
+    zoneModeNotice,
+    statusNotices,
+    devices,
+    bonds,
+    vips,
+    changeWindow,
+  };
+}
+
 export function buildDebriefViewModel(
   report: ScoreReport,
   workloads: readonly {
@@ -3210,6 +3918,9 @@ export function resolveKeyAction(ctx: KeyContext): KeyAction | null {
   }
   if (ctx.key === "a" || ctx.key === "A") {
     return { type: "toggle-auto-follow" };
+  }
+  if (ctx.key === "n" || ctx.key === "N") {
+    return { type: "toggle-network-overlay" };
   }
   if (ctx.key === "c" || ctx.key === "C") {
     return { type: "toggle-captions" };

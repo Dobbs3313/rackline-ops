@@ -2,6 +2,8 @@ import {
   AvailabilityTracker,
   buildCoreCluster,
   cloneDatacenter,
+  cloneNetworkDevices,
+  cloneNetworkLinks,
   cloneNodes,
   clonePods,
   cloneWorkloads,
@@ -116,6 +118,12 @@ function cloneClusterSpec(spec: ClusterSpec): ClusterSpec {
     channel: spec.channel,
     racks: spec.racks.map((r) => ({ ...r })),
     hosts: spec.hosts ? spec.hosts.map((h) => ({ ...h })) : undefined,
+    ...(spec.networkDevices !== undefined
+      ? { networkDevices: cloneNetworkDevices(spec.networkDevices) }
+      : {}),
+    ...(spec.networkLinks !== undefined
+      ? { networkLinks: cloneNetworkLinks(spec.networkLinks) }
+      : {}),
     machines: spec.machines.map((m) => ({ ...m })),
     groups: spec.groups.map((g) => ({ ...g })),
     workloads: spec.workloads.map((w) => ({

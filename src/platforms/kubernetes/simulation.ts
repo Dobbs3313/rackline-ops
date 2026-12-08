@@ -3,6 +3,8 @@ import {
   buildCoreCluster,
   buildGroupStates,
   cloneDatacenter,
+  cloneNetworkDevices,
+  cloneNetworkLinks,
   cloneNodes,
   clonePods,
   cloneWorkloads,
@@ -211,6 +213,12 @@ function cloneSpec(spec: ClusterSpec): ClusterSpec {
     toVersion: spec.toVersion,
     channel: spec.channel,
     racks: spec.racks.map((r) => ({ ...r })),
+    ...(spec.networkDevices !== undefined
+      ? { networkDevices: cloneNetworkDevices(spec.networkDevices) }
+      : {}),
+    ...(spec.networkLinks !== undefined
+      ? { networkLinks: cloneNetworkLinks(spec.networkLinks) }
+      : {}),
     machines: spec.machines.map((m) => ({ ...m })),
     groups: spec.groups.map((g) => ({ ...g })),
     workloads: spec.workloads.map((w) => ({

@@ -1,4 +1,5 @@
 import type { ClusterSpec } from "../../core/contracts";
+import { withRackNetwork } from "../../core/network";
 import {
   CLOUDFOUNDRY_GROUP_CONFIGS,
   CLOUDFOUNDRY_UPGRADE_CLUSTER,
@@ -88,7 +89,7 @@ export const CERT_ROTATION_GROUP_CONFIGS: readonly BoshGroupDeployConfig[] = [
  * plus 2 generic service-instance VMs on the two 4-VM hosts (`esxi-b2` and `esxi-c3`)
  * so `/services/tls_ca` disruption is visible in the 3D scene and trust links.
  */
-export const CERT_ROTATION_CLUSTER: ClusterSpec = {
+export const CERT_ROTATION_CLUSTER: ClusterSpec = withRackNetwork({
   fromVersion: CERT_ROTATION_LESSON_CONFIG.earVersion,
   toVersion: CERT_ROTATION_LESSON_CONFIG.earVersion,
   racks: CLOUDFOUNDRY_UPGRADE_CLUSTER.racks.map((r) => ({ ...r })),
@@ -119,4 +120,4 @@ export const CERT_ROTATION_CLUSTER: ClusterSpec = {
     ...w,
     disruption: w.disruption ? { ...w.disruption } : undefined,
   })),
-};
+});

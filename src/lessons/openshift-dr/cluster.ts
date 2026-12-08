@@ -1,4 +1,5 @@
 import type { ClusterSpec, Id, WorkloadSpec } from "../../core/contracts";
+import { withRackNetwork } from "../../core/network";
 import { OPENSHIFT_UPGRADE_CLUSTER } from "../openshift-upgrade/cluster";
 
 /**
@@ -97,7 +98,7 @@ export const POST_BACKUP_WORKLOADS: readonly PostBackupWorkloadSpec[] = [
 /** Workloads in the production namespace accidentally deleted in Scenario 4. */
 export const SCENARIO4_DELETED_WORKLOAD_IDS: readonly Id[] = ["payments-api", "orders-api"];
 
-export const OPENSHIFT_DR_CLUSTER: ClusterSpec = {
+export const OPENSHIFT_DR_CLUSTER: ClusterSpec = withRackNetwork({
   fromVersion: OPENSHIFT_DR_VERSIONS.cluster,
   toVersion: OPENSHIFT_DR_VERSIONS.cluster,
   channel: "stable-4.22",
@@ -119,4 +120,4 @@ export const OPENSHIFT_DR_CLUSTER: ClusterSpec = {
         : undefined,
     },
   ],
-};
+});

@@ -31,6 +31,7 @@ import {
   summarizeDatastore,
   summarizeGroups,
   summarizeMigrations,
+  summarizeNetwork,
   summarizeOperationLog,
   summarizeTerminalSessions,
   summarizeTrustLinks,
@@ -43,15 +44,21 @@ import {
 
 const SPEED_OPTIONS = [1, 10, 60, 300] as const;
 
+export interface ExtendedUICallbacks extends UICallbacks {
+  onToggleNetworkOverlay?: () => void;
+}
+
 export interface ExtendedUIController extends UIController {
   showFollowNotice(message: string): void;
   clearFollowNotice(): void;
+  setNetworkOverlay(on: boolean): void;
 }
 
 const CAMERA_PRESETS: readonly { id: CameraPreset; label: string }[] = [
   { id: "room", label: "Whole room" },
   { id: "control-plane", label: "Control plane" },
   { id: "workers", label: "Workers" },
+  { id: "network", label: "Network" },
 ];
 
 interface EventLogEntry {
@@ -141,7 +148,7 @@ function formatSimEventSummary(event: SimEvent, vocab?: PlatformVocabulary): str
   }
 }
 
-export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIController {
+export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUIController {
   const shell = el("div", "ui-shell");
   root.replaceChildren(shell);
 
@@ -156,6 +163,8 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   let currentMode: Mode = "walkthrough";
   let currentScenarioId: Id = "";
   let activeCameraPreset: CameraPreset = "room";
+  let networkOverlayOn = false;
+  let networkOverlayExplicit = false;
   let lastSnapshot: ClusterSnapshot | null = null;
   let lastPlayback: PlaybackState = { playing: false, speed: 1, captionsOn: true, autoFollow: true };
 
@@ -170,6 +179,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   let vmsCollapsed = false;
   let vmFilter: "all" | "migrating" | "not-migratable" | "outdated" = "all";
   let migrationsCollapsed = false;
+  let cwCollapsed = false;
+  let netDevicesCollapsed = false;
+  let netBondsCollapsed = false;
   let eventLogCollapsed = true;
   let decisionMinimized = false;
   let commandDecisionId: Id = "";
@@ -186,6 +198,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   // Render memo keys to keep 60fps updates light and preserve DOM interactions
   let lastComponentsKey = "";
   let lastCertsKey = "";
+  let lastNetworkKey = "";
   let lastVmsKey = "";
   let lastMigrationsKey = "";
   let lastTrustLinksKey = "";
@@ -273,8 +286,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   const leftTitleGroup = el("div", "hud-panel-title-group");
   const leftTitle = el("h2", "hud-panel-title", "Control Plane");
   const leftCertsBadge = el("span", "ui-badge ui-mono ui-hidden");
+  const leftNetBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftVocabBadge = el("span", "ui-badge");
-  leftTitleGroup.append(leftTitle, leftCertsBadge);
+  leftTitleGroup.append(leftTitle, leftCertsBadge, leftNetBadge);
 
   const leftHeaderActions = el("div", "hud-panel-actions");
   const leftExpandBtn = el("button", "ui-btn ui-btn-compact");
@@ -295,12 +309,22 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   const cpSummaryBox = el("div", "cp-summary-card");
   const datastoreCard = el("section", "datastore-card ui-hidden");
   datastoreCard.setAttribute("aria-label", "Consensus Datastore Quorum");
+  const networkPanelWrap = el("div", "network-panel ui-hidden");
+  networkPanelWrap.setAttribute("aria-label", "Network");
   const vmsSection = el("section", "section-block vms-section ui-hidden");
   vmsSection.setAttribute("aria-label", "Virtual Machines");
   const compGroupsContainer = el("div", "section-block hud-left-details");
   const certsPanelWrap = el("div", "certs-panel ui-hidden");
   certsPanelWrap.setAttribute("aria-label", "Certificates");
-  leftBody.append(leftSubHeader, cpSummaryBox, datastoreCard, vmsSection, compGroupsContainer, certsPanelWrap);
+  leftBody.append(
+    leftSubHeader,
+    cpSummaryBox,
+    datastoreCard,
+    networkPanelWrap,
+    vmsSection,
+    compGroupsContainer,
+    certsPanelWrap,
+  );
   leftPanel.append(leftHeader, leftBody);
 
   function syncLeftPanelMode(): void {
@@ -714,6 +738,15 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     cb.onToggleAutoFollow();
   });
 
+  const networkOverlayBtn = el("button", "ui-btn ui-btn-compact");
+  networkOverlayBtn.type = "button";
+  networkOverlayBtn.title = "Toggle network cable overlay (N)";
+  networkOverlayBtn.setAttribute("data-control", "network-overlay");
+  networkOverlayBtn.addEventListener("click", (ev) => {
+    blurOnMouseClick(networkOverlayBtn, ev);
+    handleToggleNetworkOverlay();
+  });
+
   const captionsBtn = el("button", "ui-btn ui-btn-compact");
   captionsBtn.type = "button";
   captionsBtn.title = "Toggle captions (C)";
@@ -737,6 +770,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     cameraGroup,
     autoFollowBtn,
     el("span", "controls-divider"),
+    networkOverlayBtn,
     captionsBtn,
     fullscreenBtn,
   );
@@ -762,6 +796,32 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     for (const [id, btn] of cameraButtons.entries()) {
       btn.classList.toggle("ui-btn-active", id === activeCameraPreset);
       btn.setAttribute("aria-pressed", String(id === activeCameraPreset));
+    }
+  }
+
+  function syncNetworkOverlayButton(): void {
+    networkOverlayBtn.replaceChildren(
+      createIcon("network"),
+      el("span", undefined, `Network: ${networkOverlayOn ? "On" : "Off"}`),
+      el("kbd", "ui-kbd", "N"),
+    );
+    networkOverlayBtn.classList.toggle("ui-btn-success-active", networkOverlayOn);
+    networkOverlayBtn.setAttribute("aria-pressed", String(networkOverlayOn));
+  }
+
+  function setNetworkOverlay(on: boolean): void {
+    networkOverlayExplicit = true;
+    networkOverlayOn = Boolean(on);
+    syncNetworkOverlayButton();
+  }
+
+  function handleToggleNetworkOverlay(): void {
+    if (cb.onToggleNetworkOverlay) {
+      cb.onToggleNetworkOverlay();
+    } else {
+      networkOverlayExplicit = true;
+      networkOverlayOn = !networkOverlayOn;
+      syncNetworkOverlayButton();
     }
   }
 
@@ -975,6 +1035,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       ["1-9", "Scenario"],
       ["R", "Restart"],
       ["A", "Follow"],
+      ["N", "Network"],
       ["C", "Captions"],
       ["F", "Fullscreen"],
       ["Esc", "Title"],
@@ -1087,7 +1148,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     leftVocabBadge.textContent = compVocabPlural;
 
     const summary = summarizeControlPlane(snapshot);
-    const groups = groupComponents(snapshot.components, snapshot.toVersion, snapshot.nodes);
+    const compTargetVersion =
+      snapshot.network !== undefined &&
+      normalizeVersion(snapshot.clusterVersion) !== normalizeVersion(snapshot.fromVersion) &&
+      normalizeVersion(snapshot.clusterVersion) !== normalizeVersion(snapshot.toVersion)
+        ? snapshot.clusterVersion
+        : snapshot.toVersion;
+    const groups = groupComponents(snapshot.components, compTargetVersion, snapshot.nodes);
     const key = JSON.stringify([
       summary.assessmentLabel,
       summary.reportedVersion,
@@ -1336,6 +1403,407 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
     fragments.appendChild(membersList);
     datastoreCard.replaceChildren(fragments);
+  }
+
+  function renderNetworkPanel(snapshot: ClusterSnapshot): void {
+    const hasCerts = Boolean(snapshot.certificates && snapshot.certificates.length > 0);
+    const vm = hasCerts ? null : summarizeNetwork(snapshot);
+    if (!vm) {
+      hudLayer.classList.remove("hud-has-network");
+      leftPanel.classList.remove("hud-panel-network");
+      networkPanelWrap.classList.add("ui-hidden");
+      leftNetBadge.classList.add("ui-hidden");
+      lastNetworkKey = "";
+      return;
+    }
+
+    hudLayer.classList.add("hud-has-network");
+    leftPanel.classList.add("hud-panel-network");
+    networkPanelWrap.classList.remove("ui-hidden");
+    leftNetBadge.classList.remove("ui-hidden");
+    leftSubHeader.classList.add("ui-hidden");
+    cpSummaryBox.classList.add("ui-hidden");
+    leftTitle.textContent = "Network";
+    leftExpandBtn.title = "Expand or compact network panel ([)";
+    leftCollapseBtn.title = "Collapse or restore network panel";
+
+    const key = JSON.stringify([
+      cwCollapsed,
+      netDevicesCollapsed,
+      netBondsCollapsed,
+      vm.overallLabel,
+      vm.zoneModeNotice?.text ?? "",
+      vm.zoneModeNotice?.isFullDisruption ?? false,
+      ...vm.statusNotices.map((n) => [n.componentName, n.text, n.tone]),
+      ...vm.vips.map((v) => [v.id, v.name, v.holderNodeName ?? "", v.statusTone, v.statusLabel]),
+      vm.changeWindow
+        ? [
+            vm.changeWindow.completedCount,
+            vm.changeWindow.totalSteps,
+            ...vm.changeWindow.steps.map((s) => [
+              s.id,
+              s.label,
+              s.statusText,
+              s.statusTone,
+              s.isCurrent,
+              s.version,
+            ]),
+          ]
+        : null,
+      ...vm.devices.map((d) => [
+        d.id,
+        d.name,
+        d.kindLabel,
+        d.statusLabel,
+        d.firmware,
+        d.isTargetFirmware,
+        d.activity ?? "",
+      ]),
+      ...vm.bonds.map((b) => [
+        b.serverId,
+        b.nodeName,
+        b.bondName,
+        b.status,
+        b.activeInterface,
+        b.hasFlapping,
+        ...b.members.map((m) => [m.linkId, m.interfaceName, m.statusText, m.active, m.flapping, m.failureCount ?? 0]),
+      ]),
+    ]);
+    if (key === lastNetworkKey) return;
+    lastNetworkKey = key;
+
+    leftNetBadge.replaceChildren(
+      createIcon(vm.overallIcon),
+      el("span", undefined, vm.overallLabel),
+    );
+    leftNetBadge.style.borderColor = vm.overallColor;
+    leftNetBadge.style.color = vm.overallColor;
+
+    const fragments = document.createDocumentFragment();
+
+    // 1. Zone-mode evictions-paused banner (PartialDisruption / FullDisruption)
+    if (vm.zoneModeNotice) {
+      const banner = el(
+        "div",
+        `network-zone-banner${vm.zoneModeNotice.isFullDisruption ? " network-zone-banner-full" : ""}`,
+      );
+      banner.setAttribute("role", "status");
+      banner.append(
+        createIcon(vm.zoneModeNotice.isFullDisruption ? "error" : "warning"),
+        el("span", "network-zone-banner-text", vm.zoneModeNotice.text),
+      );
+      fragments.appendChild(banner);
+    }
+
+    // 2. Active component status notices (latency profiles, API/etcd status, etc.)
+    if (vm.statusNotices.length > 0) {
+      const noticesWrap = el("div", "network-notices");
+      for (const notice of vm.statusNotices) {
+        const card = el("div", `network-notice-card network-notice-${notice.tone}`);
+        card.style.borderLeftColor = notice.color;
+        const head = el("div", "network-notice-head");
+        const iconSpan = el("span", "network-notice-icon");
+        iconSpan.style.color = notice.color;
+        iconSpan.appendChild(createIcon(notice.icon));
+        head.append(iconSpan, el("span", "network-notice-comp ui-mono", notice.componentName));
+        card.append(head, el("div", "network-notice-text", notice.text));
+        noticesWrap.appendChild(card);
+      }
+      fragments.appendChild(noticesWrap);
+    }
+
+    // 3. Virtual IPs (API VIP -> node, Ingress VIP -> node / offline)
+    if (vm.vips.length > 0) {
+      const vipsCard = el("section", "network-vips-card");
+      vipsCard.setAttribute("aria-label", "Virtual IPs");
+      const vipsHead = el("div", "network-sub-header");
+      vipsHead.append(el("span", "network-sub-title", "Virtual IPs"));
+      const vipsList = el("div", "network-vips-list");
+
+      for (const vip of vm.vips) {
+        const row = el("div", `network-vip-row network-vip-${vip.statusTone}`);
+        row.setAttribute("data-vip-id", vip.id);
+        const nameEl = el("span", "network-vip-name", vip.name);
+        const targetWrap = el("span", "network-vip-target ui-mono");
+        if (vip.holderNodeName) {
+          targetWrap.append(
+            el("span", "network-vip-arrow", "→"),
+            el("span", "network-vip-holder", vip.holderNodeName),
+          );
+        } else {
+          targetWrap.append(el("span", "network-vip-offline", "Unassigned"));
+        }
+        const statusPill = makeBadge(vip.statusIcon, vip.statusLabel, vip.statusColor, "network-vip-badge");
+        row.append(nameEl, targetWrap, statusPill);
+        vipsList.appendChild(row);
+      }
+
+      vipsCard.append(vipsHead, vipsList);
+      fragments.appendChild(vipsCard);
+    }
+
+    // 4. Change Window list (steps, status, current step)
+    if (vm.changeWindow) {
+      const cw = vm.changeWindow;
+      const cwSection = el("section", "net-section cw-section");
+      cwSection.setAttribute("aria-label", "Change Window");
+
+      const cwHeaderBtn = el("button", "comp-group-header net-section-header");
+      cwHeaderBtn.type = "button";
+      cwHeaderBtn.setAttribute("aria-expanded", String(!cwCollapsed));
+      const cwLeft = el("span", "hud-panel-title-group");
+      cwLeft.append(
+        createIcon(cwCollapsed ? "chevron-right" : "chevron-down"),
+        createIcon("clock"),
+        el("span", undefined, "Change Window"),
+      );
+      const cwRight = el("span", "net-header-pills");
+      cwRight.appendChild(
+        el("span", "ui-badge ui-mono", `${cw.completedCount}/${cw.totalSteps}`),
+      );
+      if (cw.hasFailed) {
+        cwRight.appendChild(makeBadge("error", "Fault", STATUS_COLORS.failed, "net-stat-pill"));
+      } else if (cw.hasWarning) {
+        cwRight.appendChild(makeBadge("warning", "Risk", STATUS_COLORS.cordoned, "net-stat-pill"));
+      }
+      cwHeaderBtn.append(cwLeft, cwRight);
+      cwHeaderBtn.addEventListener("click", (ev) => {
+        blurOnMouseClick(cwHeaderBtn, ev);
+        cwCollapsed = !cwCollapsed;
+        lastNetworkKey = "";
+        if (lastSnapshot) renderNetworkPanel(lastSnapshot);
+      });
+      cwSection.appendChild(cwHeaderBtn);
+
+      if (!cwCollapsed) {
+        const stepsList = el("div", "cw-steps-list");
+        for (const step of cw.steps) {
+          const item = el(
+            "div",
+            `cw-step-row cw-step-${step.statusTone}${step.isCurrent ? " cw-step-current" : ""}`,
+          );
+          item.setAttribute("data-cw-step-id", step.id);
+          item.setAttribute("data-cw-current", String(step.isCurrent));
+
+          const leftCol = el("div", "cw-step-left");
+          leftCol.append(
+            el("span", "cw-step-num ui-mono", String(step.index)),
+            el("span", "cw-step-label ui-mono", step.label),
+          );
+          if (step.isCurrent) {
+            leftCol.appendChild(el("span", "cw-current-pill ui-mono", "CURRENT"));
+          }
+
+          const rightCol = el("div", "cw-step-right");
+          const statusBadge = makeBadge(step.statusIcon, step.statusText, step.statusColor, "cw-status-badge");
+          rightCol.append(statusBadge);
+
+          item.append(leftCol, rightCol);
+          stepsList.appendChild(item);
+        }
+        cwSection.appendChild(stepsList);
+      }
+
+      fragments.appendChild(cwSection);
+    }
+
+    // 5. Devices table (NAME, KIND, STATUS, VERSION)
+    if (vm.devices.length > 0) {
+      const devSection = el("section", "net-section net-devices-section");
+      devSection.setAttribute("aria-label", "Network Devices");
+
+      const devHeaderBtn = el("button", "comp-group-header net-section-header");
+      devHeaderBtn.type = "button";
+      devHeaderBtn.setAttribute("aria-expanded", String(!netDevicesCollapsed));
+      const devLeft = el("span", "hud-panel-title-group");
+      devLeft.append(
+        createIcon(netDevicesCollapsed ? "chevron-right" : "chevron-down"),
+        createIcon("network"),
+        el("span", undefined, `Devices (${vm.totalDevices})`),
+      );
+      const devRight = el("span", "net-header-pills");
+      if (vm.downDevices > 0) {
+        devRight.appendChild(makeBadge("error", `${vm.downDevices} down`, STATUS_COLORS.failed, "net-stat-pill"));
+      }
+      if (vm.rebootingDevices > 0) {
+        devRight.appendChild(makeBadge("power", `${vm.rebootingDevices} reload`, STATUS_COLORS.cordoned, "net-stat-pill"));
+      }
+      if (vm.upgradingDevices > 0) {
+        devRight.appendChild(makeBadge("working", `${vm.upgradingDevices} upg`, STATUS_COLORS.working, "net-stat-pill"));
+      }
+      if (vm.downDevices === 0 && vm.rebootingDevices === 0 && vm.upgradingDevices === 0) {
+        devRight.appendChild(makeBadge("check", "All up", STATUS_COLORS.newVersion, "net-stat-pill"));
+      }
+      devHeaderBtn.append(devLeft, devRight);
+      devHeaderBtn.addEventListener("click", (ev) => {
+        blurOnMouseClick(devHeaderBtn, ev);
+        netDevicesCollapsed = !netDevicesCollapsed;
+        lastNetworkKey = "";
+        if (lastSnapshot) renderNetworkPanel(lastSnapshot);
+      });
+      devSection.appendChild(devHeaderBtn);
+
+      if (!netDevicesCollapsed) {
+        const tableWrap = el("div", "net-table-wrap");
+        const table = el("table", "net-table net-devices-table");
+        const thead = el("thead");
+        const hr = el("tr");
+        for (const col of ["NAME", "KIND", "STATUS", "VERSION"]) {
+          hr.appendChild(el("th", undefined, col));
+        }
+        thead.appendChild(hr);
+
+        const tbody = el("tbody");
+        for (const dev of vm.devices) {
+          const tr = el("tr", `net-dev-row net-dev-${dev.status}`);
+          tr.setAttribute("data-device-id", dev.id);
+          tr.setAttribute("data-device-status", dev.status);
+          if (dev.model) {
+            tr.title = `${dev.name} — ${dev.model}`;
+          }
+
+          const nameTd = el("td", "net-cell-name ui-mono", dev.name);
+          const kindTd = el("td", "net-cell-kind", dev.kindLabel);
+
+          const statusTd = el("td", "net-cell-status");
+          const statusWrap = el("div", "net-status-wrap");
+          const pill = el("span", "net-status-pill");
+          pill.style.color = dev.statusColor;
+          pill.style.borderColor = dev.statusColor;
+          pill.append(createIcon(dev.statusIcon), el("span", undefined, dev.statusLabel));
+          statusWrap.appendChild(pill);
+          if (dev.activity && dev.status !== "up") {
+            statusWrap.appendChild(el("div", "net-status-sub", dev.activity));
+          }
+          statusTd.appendChild(statusWrap);
+
+          const verTd = el("td", "net-cell-version ui-mono", dev.firmware);
+          if (dev.isTargetFirmware) {
+            verTd.style.color = STATUS_COLORS.newVersion;
+          }
+
+          tr.append(nameTd, kindTd, statusTd, verTd);
+          tbody.appendChild(tr);
+        }
+
+        table.append(thead, tbody);
+        tableWrap.appendChild(table);
+        devSection.appendChild(tableWrap);
+      }
+
+      fragments.appendChild(devSection);
+    }
+
+    // 6. Bonds per node table (NODE, BOND, ACTIVE, MEMBERS)
+    if (vm.bonds.length > 0) {
+      const bondSection = el("section", "net-section net-bonds-section");
+      bondSection.setAttribute("aria-label", "Node Bonds");
+
+      const bondHeaderBtn = el("button", "comp-group-header net-section-header");
+      bondHeaderBtn.type = "button";
+      bondHeaderBtn.setAttribute("aria-expanded", String(!netBondsCollapsed));
+      const bondLeft = el("span", "hud-panel-title-group");
+      bondLeft.append(
+        createIcon(netBondsCollapsed ? "chevron-right" : "chevron-down"),
+        createIcon(vm.downBonds > 0 ? "unlink" : "link"),
+        el("span", undefined, `Bonds (${vm.totalBonds})`),
+      );
+      const bondRight = el("span", "net-header-pills");
+      if (vm.downBonds > 0) {
+        bondRight.appendChild(makeBadge("error", `${vm.downBonds} down`, STATUS_COLORS.failed, "net-stat-pill"));
+      }
+      if (vm.degradedBonds > 0) {
+        bondRight.appendChild(makeBadge("warning", `${vm.degradedBonds} degraded`, STATUS_COLORS.cordoned, "net-stat-pill"));
+      }
+      if (vm.flappingBonds > 0) {
+        bondRight.appendChild(makeBadge("warning", `${vm.flappingBonds} flapping`, STATUS_COLORS.cordoned, "net-stat-pill"));
+      }
+      if (vm.downBonds === 0 && vm.degradedBonds === 0 && vm.flappingBonds === 0) {
+        bondRight.appendChild(makeBadge("check", "All up", STATUS_COLORS.newVersion, "net-stat-pill"));
+      }
+      bondHeaderBtn.append(bondLeft, bondRight);
+      bondHeaderBtn.addEventListener("click", (ev) => {
+        blurOnMouseClick(bondHeaderBtn, ev);
+        netBondsCollapsed = !netBondsCollapsed;
+        lastNetworkKey = "";
+        if (lastSnapshot) renderNetworkPanel(lastSnapshot);
+      });
+      bondSection.appendChild(bondHeaderBtn);
+
+      if (!netBondsCollapsed) {
+        const tableWrap = el("div", "net-table-wrap");
+        const table = el("table", "net-table net-bonds-table");
+        const thead = el("thead");
+        const hr = el("tr");
+        for (const col of ["NODE", "BOND", "ACTIVE", "MEMBERS"]) {
+          hr.appendChild(el("th", undefined, col));
+        }
+        thead.appendChild(hr);
+
+        const tbody = el("tbody");
+        for (const bond of vm.bonds) {
+          const tr = el(
+            "tr",
+            `net-bond-row net-bond-${bond.status}${bond.hasFlapping ? " net-bond-flapping" : ""}`,
+          );
+          tr.setAttribute("data-bond-node", bond.nodeName);
+          tr.setAttribute("data-bond-status", bond.status);
+          tr.title = `${bond.nodeName} ${bond.bondName} (${bond.mode}): ${bond.statusLabel}`;
+
+          const nodeTd = el("td", "net-cell-name ui-mono", bond.nodeName);
+
+          const bondTd = el("td", "net-cell-bond ui-mono");
+          bondTd.appendChild(el("span", undefined, bond.bondName));
+          if (bond.status !== "up" || bond.hasFlapping) {
+            const stateTag = el("div", "net-bond-state-tag");
+            stateTag.style.color = bond.statusColor;
+            stateTag.append(createIcon(bond.statusIcon), el("span", undefined, bond.statusLabel));
+            bondTd.appendChild(stateTag);
+          }
+
+          const activeTd = el(
+            "td",
+            `net-cell-active ui-mono${bond.activeInterface === "None" ? " net-active-none" : ""}`,
+            bond.activeInterface,
+          );
+
+          const membersTd = el("td", "net-cell-members");
+          const membersWrap = el("div", "bond-members-list ui-mono");
+          for (const m of bond.members) {
+            const mPill = el(
+              "span",
+              `bond-member-pill bond-member-${m.status}${m.active ? " bond-member-active" : ""}${m.flapping ? " bond-member-flapping" : ""}`,
+            );
+            const mIcon: UiIconName =
+              m.status === "down" ? "error" : m.flapping ? "warning" : "check";
+            mPill.title = [
+              `${m.interfaceName}${m.peerName ? ` → ${m.peerName}` : ""}: ${m.statusText}`,
+              m.active ? "active" : "standby",
+              m.failureCount !== undefined ? `failures: ${m.failureCount}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            mPill.append(
+              createIcon(mIcon),
+              el("span", undefined, `${m.interfaceName} ${m.statusText}`),
+            );
+            membersWrap.appendChild(mPill);
+          }
+          membersTd.appendChild(membersWrap);
+
+          tr.append(nodeTd, bondTd, activeTd, membersTd);
+          tbody.appendChild(tr);
+        }
+
+        table.append(thead, tbody);
+        tableWrap.appendChild(table);
+        bondSection.appendChild(tableWrap);
+      }
+
+      fragments.appendChild(bondSection);
+    }
+
+    networkPanelWrap.replaceChildren(fragments);
   }
 
   function renderVirtualMachines(snapshot: ClusterSnapshot): void {
@@ -2456,6 +2924,10 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
           n.phaseIcon,
           n.phaseLabel,
           n.progressPct ?? -1,
+          n.nodeStatusText ?? "",
+          n.readyCondition ?? "",
+          n.unreachable ?? false,
+          ...(n.taints ?? []),
           n.podCount,
           n.cpuText,
           n.cpuPct,
@@ -2693,15 +3165,79 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         card.appendChild(memCompactSummary);
       }
 
+      const nodesWithNetworkStatus = group.nodes.filter((n) => n.nodeStatusText !== undefined);
+      if (nodesWithNetworkStatus.length > 0) {
+        const netCompactSummary = el("div", "node-net-compact-summary");
+        for (const rowVm of nodesWithNetworkStatus) {
+          const item = el(
+            "div",
+            `node-net-compact-item${rowVm.unreachable ? " node-net-compact-unreachable" : rowVm.readyCondition === "Unknown" || rowVm.readyCondition === "False" ? " node-net-compact-notready" : ""}`,
+          );
+          item.setAttribute("data-node-status-id", rowVm.node.id);
+
+          const head = el("div", "node-net-compact-head");
+          const nameCol = el("span", "node-name-cell");
+          const dot = el("span", "node-led-dot");
+          dot.style.backgroundColor = rowVm.ledColor;
+          nameCol.append(dot, el("span", "ui-mono", rowVm.node.name));
+
+          const statusCol = el("span", "node-net-compact-badges");
+          if (rowVm.nodeStatusText && rowVm.nodeStatusIcon && rowVm.nodeStatusColor) {
+            statusCol.appendChild(
+              makeBadge(rowVm.nodeStatusIcon, rowVm.nodeStatusText, rowVm.nodeStatusColor, "node-status-pill ui-mono"),
+            );
+          }
+          if (rowVm.readyCondition) {
+            const condEl = el("span", "node-ready-cond-pill ui-mono", `Ready=${rowVm.readyCondition}`);
+            if (rowVm.readyConditionColor) {
+              condEl.style.color = rowVm.readyConditionColor;
+              condEl.style.borderColor = rowVm.readyConditionColor;
+            }
+            statusCol.appendChild(condEl);
+          }
+          head.append(nameCol, statusCol);
+          item.appendChild(head);
+
+          if (rowVm.unreachable || rowVm.activity || (rowVm.taints && rowVm.taints.length > 0)) {
+            const meta = el("div", "node-net-compact-meta ui-mono");
+            if (rowVm.unreachable) {
+              const unr = el("span", "node-unreachable-tag");
+              unr.append(createIcon("unlink"), el("span", undefined, "Unreachable"));
+              meta.appendChild(unr);
+            }
+            if (rowVm.activity) {
+              meta.appendChild(el("span", "node-net-activity", rowVm.activity));
+            }
+            item.appendChild(meta);
+
+            if (rowVm.taints && rowVm.taints.length > 0) {
+              const taintsWrap = el("div", "node-taints-pills ui-mono");
+              taintsWrap.appendChild(el("span", "node-taints-label", "Taints:"));
+              for (const taint of rowVm.taints) {
+                taintsWrap.appendChild(el("span", "node-taint-pill", taint));
+              }
+              item.appendChild(taintsWrap);
+            }
+          }
+
+          netCompactSummary.appendChild(item);
+        }
+        card.appendChild(netCompactSummary);
+      }
+
       if (!isTableExpanded) {
         card.classList.add("pool-card-minimized");
         return card;
       }
 
+      const hasNodeNetworkStatus = nodesWithNetworkStatus.length > 0;
       const table = el("table", "node-table");
       const thead = el("thead");
       const headRow = el("tr");
-      for (const col of ["Name", "Assessment", "Phase", "Version"]) {
+      const columns = hasNodeNetworkStatus
+        ? ["Name", "Status", "Ready / Phase", "Version"]
+        : ["Name", "Assessment", "Phase", "Version"];
+      for (const col of columns) {
         headRow.appendChild(el("th", undefined, col));
       }
       thead.appendChild(headRow);
@@ -2737,21 +3273,43 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         }
 
         const assessTd = el("td");
-        assessTd.appendChild(makeBadge(rowVm.assessmentIcon, rowVm.assessmentLabel, rowVm.assessmentColor));
+        if (hasNodeNetworkStatus && rowVm.nodeStatusText && rowVm.nodeStatusIcon && rowVm.nodeStatusColor) {
+          assessTd.appendChild(
+            makeBadge(rowVm.nodeStatusIcon, rowVm.nodeStatusText, rowVm.nodeStatusColor, "node-status-badge ui-mono"),
+          );
+        } else {
+          assessTd.appendChild(makeBadge(rowVm.assessmentIcon, rowVm.assessmentLabel, rowVm.assessmentColor));
+        }
 
         const phaseTd = el("td");
         const phaseWrap = el("div", "node-phase-wrap");
-        const phaseBadge = el("span", "node-phase-badge");
-        phaseBadge.style.color = rowVm.phaseColor;
-        phaseBadge.append(
-          createIcon(rowVm.phaseIcon),
-          el(
-            "span",
-            undefined,
-            rowVm.progressPct !== undefined ? `${rowVm.phaseLabel} (${rowVm.progressPct}%)` : rowVm.phaseLabel,
-          ),
-        );
-        phaseWrap.appendChild(phaseBadge);
+        if (hasNodeNetworkStatus && rowVm.readyCondition) {
+          const condRow = el("div", "node-ready-cond-row ui-mono");
+          const condPill = el("span", "node-ready-cond-pill", `Ready=${rowVm.readyCondition}`);
+          if (rowVm.readyConditionColor) {
+            condPill.style.color = rowVm.readyConditionColor;
+            condPill.style.borderColor = rowVm.readyConditionColor;
+          }
+          condRow.appendChild(condPill);
+          if (rowVm.unreachable) {
+            const unrPill = el("span", "node-unreachable-tag");
+            unrPill.append(createIcon("unlink"), el("span", undefined, "Unreachable"));
+            condRow.appendChild(unrPill);
+          }
+          phaseWrap.appendChild(condRow);
+        } else {
+          const phaseBadge = el("span", "node-phase-badge");
+          phaseBadge.style.color = rowVm.phaseColor;
+          phaseBadge.append(
+            createIcon(rowVm.phaseIcon),
+            el(
+              "span",
+              undefined,
+              rowVm.progressPct !== undefined ? `${rowVm.phaseLabel} (${rowVm.progressPct}%)` : rowVm.phaseLabel,
+            ),
+          );
+          phaseWrap.appendChild(phaseBadge);
+        }
         if (rowVm.activity) {
           phaseWrap.appendChild(el("div", "node-submeta ui-mono", rowVm.activity));
         }
@@ -2770,6 +3328,21 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
         tr.append(nameTd, assessTd, phaseTd, verTd);
         tbody.appendChild(tr);
+
+        if (rowVm.taints && rowVm.taints.length > 0) {
+          const taintTr = el("tr", "node-taints-row");
+          taintTr.setAttribute("data-node-taints-id", rowVm.node.id);
+          const taintTd = el("td", "node-taints-cell");
+          taintTd.setAttribute("colspan", "4");
+          const taintsWrap = el("div", "node-taints-pills ui-mono");
+          taintsWrap.appendChild(el("span", "node-taints-label", "Taints:"));
+          for (const taint of rowVm.taints) {
+            taintsWrap.appendChild(el("span", "node-taint-pill", taint));
+          }
+          taintTd.appendChild(taintsWrap);
+          taintTr.appendChild(taintTd);
+          tbody.appendChild(taintTr);
+        }
 
         if (rowVm.memory) {
           const mem = rowVm.memory;
@@ -3015,18 +3588,23 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     }
     workloadsSection.classList.remove("ui-hidden");
 
+    const hasNetwork = snapshot.network !== undefined;
     const key = JSON.stringify([
       hasGuestVms,
+      hasNetwork,
       snapshot.vocabulary.workloadInstance ?? "",
       ...workloads.map((w) => [
         w.id,
+        w.controller ?? "",
         w.availableReplicas,
         w.replicas,
         w.startingCount,
         w.evacuatingCount,
         w.terminatingCount,
+        w.unreachableCount,
         w.pendingCount,
         w.pendingReasons,
+        w.affectedPods.map((p) => [p.id, p.phase, p.unreachable, p.nodeName ?? ""]),
         w.disruptionText ?? "",
       ]),
     ]);
@@ -3034,13 +3612,21 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     lastWorkloadsKey = key;
 
     const totalPending = workloads.reduce((sum, w) => sum + w.pendingCount, 0);
+    const totalUnreachable = workloads.reduce((sum, w) => sum + w.unreachableCount, 0);
+    const totalTerminating = workloads.reduce((sum, w) => sum + w.terminatingCount, 0);
     const baseTitle = hasGuestVms
       ? "Container Workloads"
       : snapshot.vocabulary.workloadInstance
         ? `${pluralize(snapshot.vocabulary.workloadInstance)} & Capacity`
         : "Workloads & Capacity";
+    const summaryParts: string[] = [];
+    if (totalUnreachable > 0) summaryParts.push(`${totalUnreachable} unreachable`);
+    if (totalTerminating > 0 && (hasNetwork || totalUnreachable > 0)) {
+      summaryParts.push(`${totalTerminating} Terminating`);
+    }
+    if (totalPending > 0) summaryParts.push(`${totalPending} Pending`);
     workloadsHeaderText.textContent =
-      totalPending > 0 ? `${baseTitle} (${totalPending} Pending)` : baseTitle;
+      summaryParts.length > 0 ? `${baseTitle} (${summaryParts.join(" · ")})` : baseTitle;
 
     const fragments = document.createDocumentFragment();
     for (const w of workloads) {
@@ -3049,6 +3635,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       const swatch = el("span", "workload-swatch");
       swatch.style.backgroundColor = w.color;
       head.append(swatch, el("span", undefined, w.name));
+      if (w.controller) {
+        head.appendChild(el("span", "workload-controller-tag ui-mono", w.controller));
+      }
 
       const sub = el("div", "workload-chip-sub");
       const repSpan = el("span", "workload-phase-item ui-mono");
@@ -3058,6 +3647,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
       const alertsWrap = el("div", "workload-phase-alerts");
       let hasPhaseAlert = false;
+      if (w.unreachableCount > 0) {
+        hasPhaseAlert = true;
+        const unr = el("span", "workload-phase-item workload-phase-unreachable ui-mono");
+        unr.style.color = STATUS_COLORS.failed;
+        unr.append(createIcon("unlink"), el("span", undefined, `${w.unreachableCount} unreachable`));
+        alertsWrap.appendChild(unr);
+      }
       if (w.evacuatingCount > 0) {
         hasPhaseAlert = true;
         const evac = el("span", "workload-phase-item ui-mono");
@@ -3074,9 +3670,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       }
       if (w.terminatingCount > 0) {
         hasPhaseAlert = true;
-        const term = el("span", "workload-phase-item ui-mono");
+        const term = el("span", "workload-phase-item workload-phase-terminating ui-mono");
         term.style.color = STATUS_COLORS.cordoned;
-        term.append(createIcon("power"), el("span", undefined, `${w.terminatingCount} terminating`));
+        term.append(createIcon("power"), el("span", undefined, `${w.terminatingCount} Terminating`));
         alertsWrap.appendChild(term);
       }
       if (w.pendingCount > 0) {
@@ -3091,6 +3687,24 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       chip.append(head, sub);
       if (hasPhaseAlert) {
         chip.appendChild(alertsWrap);
+      }
+      const notablePods = w.affectedPods.filter((p) => p.phase === "terminating" || p.unreachable);
+      if (notablePods.length > 0 && (hasNetwork || w.unreachableCount > 0)) {
+        const podsList = el("div", "workload-affected-pods ui-mono");
+        const shown = notablePods.slice(0, 3);
+        for (const p of shown) {
+          const stateParts = [p.phaseLabel];
+          if (p.unreachable) stateParts.push("unreachable");
+          const podRow = el("div", "workload-affected-pod");
+          podRow.textContent = `${p.id}: ${stateParts.join(" · ")}${p.nodeName ? ` (${p.nodeName})` : ""}`;
+          podsList.appendChild(podRow);
+        }
+        if (notablePods.length > shown.length) {
+          podsList.appendChild(
+            el("div", "workload-affected-pod", `+${notablePods.length - shown.length} more`),
+          );
+        }
+        chip.appendChild(podsList);
       }
       if (w.disruptionText) {
         chip.title = w.disruptionText;
@@ -3760,16 +4374,22 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     // Debrief sections
     if (vm.sections.length > 0) {
       const sectionsWrap = el("div", "debrief-sections-grid");
-      for (const sec of vm.sections) {
-        const isMultiline = sec.body.includes("\n");
+      const isWideFlags = vm.sections.map(
+        (sec) => sec.body.includes("\n") || sec.body.includes(" → "),
+      );
+      vm.sections.forEach((sec, idx) => {
+        const isPre = isWideFlags[idx] ?? false;
+        const prevWide = idx === 0 || Boolean(isWideFlags[idx - 1]);
+        const nextWide = idx === vm.sections.length - 1 || Boolean(isWideFlags[idx + 1]);
+        const isFullWidth = isPre || (prevWide && nextWide);
         const noteCard = el(
           "article",
-          `debrief-note-card${isMultiline ? " debrief-note-card-multiline" : ""}`,
+          `debrief-note-card${isFullWidth ? " debrief-note-card-multiline" : ""}`,
         );
-        const bodyEl = el("p", isMultiline ? "debrief-note-body-pre ui-mono" : undefined, sec.body);
+        const bodyEl = el("p", isPre ? "debrief-note-body-pre ui-mono" : undefined, sec.body);
         noteCard.append(el("h3", undefined, sec.title), bodyEl);
         sectionsWrap.appendChild(noteCard);
-      }
+      });
       container.appendChild(sectionsWrap);
     }
 
@@ -3861,6 +4481,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       case "toggle-auto-follow":
         cb.onToggleAutoFollow();
         break;
+      case "toggle-network-overlay":
+        handleToggleNetworkOverlay();
+        break;
       case "toggle-captions":
         cb.onToggleCaptions();
         break;
@@ -3919,6 +4542,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   syncRightPanelMode();
   syncOpLogMode();
   syncCameraPresetButtons();
+  syncNetworkOverlayButton();
   syncFullscreenButton();
   renderPlaybackControls(lastPlayback);
 
@@ -3960,9 +4584,12 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         rightPanelMode = mode === "walkthrough" ? "compact" : "expanded";
         opLogMode = mode === "walkthrough" ? "compact" : "expanded";
         opLogUserToggled = false;
+        networkOverlayExplicit = false;
+        networkOverlayOn = false;
         syncLeftPanelMode();
         syncRightPanelMode();
         syncOpLogMode();
+        syncNetworkOverlayButton();
       }
       opLogIsTerminal = false;
       selectedOpLogHost = "all";
@@ -3980,8 +4607,12 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       vmsCollapsed = false;
       vmFilter = "all";
       migrationsCollapsed = false;
+      cwCollapsed = false;
+      netDevicesCollapsed = false;
+      netBondsCollapsed = false;
       lastComponentsKey = "";
       lastCertsKey = "";
+      lastNetworkKey = "";
       lastVmsKey = "";
       lastMigrationsKey = "";
       lastTrustLinksKey = "";
@@ -3995,10 +4626,12 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       lastBackupsKey = "";
       lastDecisionKey = "";
       lastScenarioSelectKey = "";
-      hudLayer.classList.remove("hud-has-certs", "hud-has-virt");
-      leftPanel.classList.remove("hud-panel-certs", "hud-panel-virt");
+      hudLayer.classList.remove("hud-has-certs", "hud-has-virt", "hud-has-network");
+      leftPanel.classList.remove("hud-panel-certs", "hud-panel-virt", "hud-panel-network");
       certsPanelWrap.classList.add("ui-hidden");
       leftCertsBadge.classList.add("ui-hidden");
+      networkPanelWrap.classList.add("ui-hidden");
+      leftNetBadge.classList.add("ui-hidden");
       vmsSection.classList.add("ui-hidden");
       migrationsSection.classList.add("ui-hidden");
       trustLinksSection.classList.add("ui-hidden");
@@ -4033,6 +4666,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         }
       }
 
+      if (!networkOverlayExplicit) {
+        const defaultOn = Boolean(snapshot.network);
+        if (defaultOn !== networkOverlayOn) {
+          networkOverlayOn = defaultOn;
+          syncNetworkOverlayButton();
+        }
+      }
       renderScenarioSelect();
       renderTopBar(snapshot);
       if (snapshot.certificates && snapshot.certificates.length > 0) {
@@ -4042,6 +4682,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         renderComponents(snapshot);
       }
       renderDatastore(snapshot);
+      renderNetworkPanel(snapshot);
       renderVirtualMachines(snapshot);
       renderTrustLinks(snapshot);
       renderGroups(snapshot);
@@ -4097,6 +4738,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
     showFollowNotice,
     clearFollowNotice,
+    setNetworkOverlay,
 
     showDebrief(report: ScoreReport): void {
       setScreen("debrief");

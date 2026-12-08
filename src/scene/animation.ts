@@ -77,6 +77,8 @@ export interface RenderedPodInstance {
   inFlight: boolean;
   highlighted: boolean;
   evacuating: boolean;
+  unreachable: boolean;
+  terminating: boolean;
 }
 
 export interface ActiveFlightArc {
@@ -906,6 +908,9 @@ export class SceneAnimationState {
     // Reconcile pods & active flights
     const currentPodsById = new Map(snapshot.pods.map((p) => [p.id, p]));
     const evacuatingPods = snapshot.pods.filter((p) => p.phase === "evacuating");
+    const terminatingSourcePods = snapshot.pods.filter(
+      (p) => p.phase === "terminating" && p.nodeId !== null,
+    );
 
     // Update destinations for active flights whose pod exists in snapshot
     for (const [podId, flight] of this.flights) {
@@ -988,10 +993,17 @@ export class SceneAnimationState {
         targetPos &&
         !this.flights.has(pod.id)
       ) {
-        // Brand-new pod: if there's a matching evacuating pod of the same workload, fly from it!
-        const evacSource = evacuatingPods.find(
-          (ep) => ep.id !== pod.id && ep.workloadId === pod.workloadId,
-        );
+        // Brand-new pod: if there's a matching evacuating or terminating pod of the same workload, fly from it!
+        const evacSource =
+          evacuatingPods.find(
+            (ep) => ep.id !== pod.id && ep.workloadId === pod.workloadId,
+          ) ??
+          terminatingSourcePods.find(
+            (tp) =>
+              tp.id !== pod.id &&
+              tp.workloadId === pod.workloadId &&
+              tp.nodeId !== pod.nodeId,
+          );
         const sourcePos = evacSource
           ? this.renderedPodPos.get(evacSource.id) ?? targetPositions.get(evacSource.id)
           : undefined;
@@ -1266,6 +1278,8 @@ export class SceneAnimationState {
           inFlight,
           highlighted,
           evacuating,
+          unreachable: Boolean(pod.unreachable),
+          terminating: pod.phase === "terminating",
         });
       }
 
@@ -1288,6 +1302,8 @@ export class SceneAnimationState {
           inFlight: true,
           highlighted: false,
           evacuating: false,
+          unreachable: false,
+          terminating: false,
         });
       }
     }
