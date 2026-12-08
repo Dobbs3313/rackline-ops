@@ -55,6 +55,7 @@ export const ACTIVITY_LABELS: Record<LessonActivity, string> = {
   certificates: "Certificates",
   virtualization: "Virtualization",
   networking: "Networking",
+  storage: "Storage",
   operations: "Operations",
 };
 

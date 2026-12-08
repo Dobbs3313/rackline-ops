@@ -77,6 +77,18 @@ export interface NetworkLinkLayout {
   bond?: string;
 }
 
+/**
+ * A data disk in a server's front drive bay, used by software-defined storage (Ceph via OpenShift
+ * Data Foundation). The scene draws it in the server's bay; nothing else in the server is modelled.
+ */
+export interface DiskLayout {
+  id: Id;
+  serverId: Id; // ServerLayout.id
+  bay: number; // 0-based front bay, left to right
+  sizeTiB: number;
+  model: string; // generic display text, e.g. "3.84 TB NVMe"; never a vendor name
+}
+
 /** Power/firmware state of the physical server. */
 export type PowerState = "on" | "off" | "post" | "faulted";
 export type HealthLed = "green" | "amber" | "red" | "off";
@@ -187,6 +199,12 @@ export interface WorkloadState {
   vm?: VirtualMachineInfo;
   /** The Kubernetes controller that owns its pods, when the lesson cares (they react differently to lost nodes). */
   controller?: WorkloadController;
+  /**
+   * Storage lessons: true while I/O to this workload's persistent volume is blocked (one of its
+   * placement groups has fewer copies than the pool's min_size). Its pods keep running but can't
+   * read or write, so it counts as unavailable.
+   */
+  storageBlocked?: boolean;
 }
 
 export type WorkloadController = "Deployment" | "StatefulSet" | "DaemonSet";
@@ -327,6 +345,8 @@ export interface ClusterSnapshot {
     networkDevices?: NetworkDeviceLayout[];
     /** Cables between servers, switches and routers. */
     networkLinks?: NetworkLinkLayout[];
+    /** Data disks in server drive bays (storage lessons). */
+    disks?: DiskLayout[];
   };
   nodes: NodeState[];
   workloads: WorkloadState[];
@@ -353,6 +373,71 @@ export interface ClusterSnapshot {
    * out, and everything in datacenter.networkDevices / networkLinks is drawn as up.
    */
   network?: NetworkState;
+  /** Software-defined storage on the servers' disks (Ceph via OpenShift Data Foundation). */
+  storage?: StorageClusterState;
+}
+
+/** A Ceph health check as `ceph health detail` shows it. */
+export interface StorageHealthCheck {
+  code: string; // e.g. "OSD_DOWN", "PG_DEGRADED"
+  severity: "HEALTH_WARN" | "HEALTH_ERR";
+  summary: string; // verbatim summary, e.g. "1 osds down"
+  detail?: string[]; // verbatim detail lines, e.g. "osd.7 (root=default,rack=rack-b,host=worker-3) is down"
+}
+
+/** One Ceph OSD: the daemon that stores data on one disk. */
+export interface OsdState {
+  id: number; // 7 → "osd.7"
+  diskId?: Id; // DiskLayout.id; unset once the OSD has been removed
+  nodeId: Id; // the node (server) it runs on
+  up: boolean;
+  in: boolean;
+  status: "up" | "down" | "destroyed";
+  usedFraction: number; // 0..1 of its disk
+  /** CRUSH location as Ceph prints it, root first, e.g. "root=default,rack=rack-b,host=worker-3". */
+  crushLocation: string;
+  pgCount?: number;
+}
+
+export interface DiskState {
+  id: Id; // DiskLayout.id
+  /** ok; failed (dead, LED amber); removed (bay empty); new (replacement inserted, no OSD yet). */
+  health: "ok" | "failed" | "removed" | "new";
+  osdId?: number;
+}
+
+/** Data copying between servers while Ceph recovers or backfills, for the scene to draw. */
+export interface StorageRecoveryFlow {
+  fromNodeId: Id;
+  toNodeId: Id;
+  /** Placement groups being copied along this path. */
+  pgs: number;
+}
+
+export interface StorageClusterState {
+  name: string; // e.g. "ocs-storagecluster-cephcluster"
+  health: "HEALTH_OK" | "HEALTH_WARN" | "HEALTH_ERR";
+  /** Sorted by code, as Ceph prints them. */
+  checks: StorageHealthCheck[];
+  /** CRUSH failure domain of the pools: copies of each placement group go to different ones. */
+  failureDomain: "rack" | "host" | "zone";
+  /** Pool replication: size 3 / min_size 2 in ODF. */
+  replicas: { size: number; minSize: number };
+  osds: OsdState[];
+  disks: DiskState[];
+  monitors: { name: string; nodeId: Id; inQuorum: boolean }[];
+  /** Placement-group state counts, e.g. { state: "active+undersized+degraded", count: 60 }. */
+  pgStates: { state: string; count: number }[];
+  pgTotal: number;
+  degradedObjects?: { degraded: number; total: number };
+  usage: { usedTiB: number; totalTiB: number };
+  /** Full thresholds (ODF: nearfull 0.75, backfillfull 0.80, full 0.85). */
+  ratios: { nearfull: number; backfillfull: number; full: number };
+  /** Cluster-wide OSD map flags, e.g. ["noout"]. */
+  flags: string[];
+  /** Flags on CRUSH buckets, e.g. Rook's drain-time noout: [{ bucket: "rack-b", flags: ["noout"] }]. */
+  bucketFlags?: { bucket: string; flags: string[] }[];
+  recovery?: { bytesPerSec: number; objectsPerSec: number; flows: StorageRecoveryFlow[] };
 }
 
 export type NetworkDeviceStatus = "up" | "upgrading" | "rebooting" | "down";
@@ -489,6 +574,10 @@ export type SimEvent =
   | { type: "network-device"; at: number; deviceId: Id; status: NetworkDeviceStatus }
   /** Network lessons: a virtual IP moved to another node (or to none). */
   | { type: "vip-moved"; at: number; vipId: Id; fromNodeId?: Id; toNodeId?: Id }
+  /** Storage lessons: a disk failed, was removed, or a new one was inserted. */
+  | { type: "disk-status"; at: number; diskId: Id; health: DiskState["health"] }
+  /** Storage lessons: a Ceph OSD went up/down or in/out. */
+  | { type: "osd-status"; at: number; osdId: number; up: boolean; in: boolean }
   | { type: "finished"; at: number; success: boolean };
 
 // ---------------------------------------------------------------------------
@@ -600,6 +689,8 @@ export interface ClusterSpec {
   /** Switches and routers; copied to snapshot.datacenter. */
   networkDevices?: NetworkDeviceLayout[];
   networkLinks?: NetworkLinkLayout[];
+  /** Data disks in server drive bays; copied to snapshot.datacenter. */
+  disks?: DiskLayout[];
   machines: MachineSpec[];
   groups: { id: Id; name: string; maxUnavailable: number; paused?: boolean }[];
   workloads: WorkloadSpec[];
@@ -624,6 +715,7 @@ export type LessonActivity =
   | "certificates"
   | "virtualization"
   | "networking"
+  | "storage"
   | "operations";
 
 export interface LessonCatalogInfo {
@@ -651,7 +743,7 @@ export interface LessonCatalogInfo {
 // The scene and UI import only this file (never src/platforms or src/lessons).
 // ---------------------------------------------------------------------------
 
-export type CameraPreset = "room" | "control-plane" | "workers" | "network";
+export type CameraPreset = "room" | "control-plane" | "workers" | "network" | "storage";
 
 export interface PlaybackState {
   playing: boolean;

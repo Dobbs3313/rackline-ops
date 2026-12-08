@@ -140,6 +140,10 @@ function formatSimEventSummary(event: SimEvent, vocab?: PlatformVocabulary): str
       return `Link ${event.linkId} ${event.status}`;
     case "network-device":
       return `${event.deviceId}: ${event.status}`;
+    case "disk-status":
+      return `Disk ${event.diskId}: ${event.health}`;
+    case "osd-status":
+      return `osd.${event.osdId} ${event.up ? "up" : "down"}, ${event.in ? "in" : "out"}`;
     case "vip-moved":
       return event.toNodeId
         ? `${event.vipId} moved to ${event.toNodeId}`
