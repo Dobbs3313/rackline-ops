@@ -176,6 +176,14 @@ export const NETWORK_CAPTIONS = {
     },
   }),
 
+  spinesEtcdBlindSpot: (): Caption => ({
+    title: "etcdInsufficientMembers fires — but etcd is fine",
+    body:
+      "Prometheus runs on the cut-off workers, so it can't reach any etcd member in Rack A and, after its 3-minute wait, " +
+      "etcdInsufficientMembers fires. etcd itself still has quorum: Rack A can talk to itself. Monitoring can only report " +
+      "what it can reach — check where your alerts are evaluated before you trust them during a network outage.",
+  }),
+
   spinesDrainTrap: (): Caption => ({
     title: "Trap: draining unreachable workers hangs and creates Pending pods",
     body:

@@ -371,6 +371,7 @@ export class OpenShiftNetworkSimulation implements Simulation {
   private scenario2Worker4Drained = false;
   private scenario3PlanPrompted = false;
   private scenario4DrainTrapPrompted = false;
+  private spinesEtcdBlindSpotExplained = false;
   private scenario5FaultTriggered = false;
   private scenario5DecisionPrompted = false;
   private scenario5WaitForAlertElapsed = 0;
@@ -1223,6 +1224,18 @@ export class OpenShiftNetworkSimulation implements Simulation {
           this.openScenario5Decision(at, events);
           return;
         }
+      }
+
+      // Spines reloading together: Prometheus runs on the cut-off workers, so it can't scrape any etcd
+      // member and etcdInsufficientMembers fires although etcd in Rack A is healthy (facts §5, derived).
+      if (
+        step.deviceIds.includes("spine-1") &&
+        step.deviceIds.includes("spine-2") &&
+        !this.spinesEtcdBlindSpotExplained &&
+        this.alertEval.isAlertActive("alert-etcd-insufficient-members")
+      ) {
+        this.spinesEtcdBlindSpotExplained = true;
+        this.setCaption(NETWORK_CAPTIONS.spinesEtcdBlindSpot(), at, events);
       }
 
       // Scenario 4 (and Scenario 8 both-spines): once PartialDisruption triggers, open drain trap decision!
@@ -2909,11 +2922,11 @@ export class OpenShiftNetworkSimulation implements Simulation {
           if (ev.taint === TAINT_UNREACHABLE_NO_EXECUTE && tl.noExecuteAt === undefined) {
             tl.noExecuteAt = at;
           }
-          this.logEvent(`Taint added on ${ev.nodeName}: ${ev.taint}`, "warning");
+          this.logEvent(`[Node lifecycle] ${ev.nodeName} tainted ${ev.taint}`, "warning");
           break;
         }
         case "taint-removed": {
-          this.logEvent(`Taint removed on ${ev.nodeName}: ${ev.taint}`, "info");
+          this.logEvent(`[Node lifecycle] ${ev.nodeName} taint removed: ${ev.taint}`, "info");
           break;
         }
         case "zone-mode-changed": {

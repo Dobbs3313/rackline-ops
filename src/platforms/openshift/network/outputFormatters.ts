@@ -122,7 +122,7 @@ export function formatNodeStatusColumn(node: NodeState, cordoned: boolean): stri
 
 /**
  * Verbatim `oc get nodes` columns: NAME STATUS ROLES AGE VERSION (facts §3).
- * Uses `v1.35` (Kubernetes 1.35; exact patch release not invented).
+ * Uses `v1.35.…` (Kubernetes 1.35; the exact patch release is unconfirmed, so it is elided like the kernel release).
  */
 export function formatOcGetNodesOutput(
   nodes: readonly NodeState[],
@@ -132,7 +132,7 @@ export function formatOcGetNodesOutput(
   const rows = nodes.map((n) => {
     const status = formatNodeStatusColumn(n, cordonedNodeIds.has(n.id));
     const roles = n.role === "control-plane" ? "control-plane,master" : "worker";
-    return `${n.name.padEnd(10)} ${status.padEnd(28)} ${roles.padEnd(22)} 42d   v1.35`;
+    return `${n.name.padEnd(10)} ${status.padEnd(28)} ${roles.padEnd(22)} 42d   v1.35.…`;
   });
   return [header, ...rows];
 }
@@ -290,18 +290,22 @@ export function formatNodesConfigSnippet(profile: WorkerLatencyProfileName): str
   ];
 }
 
+/**
+ * Same shape as the docs' example output (nodes-cluster-worker-latency-profiles-using.adoc):
+ * `- lastTransitionTime`, then `message` only when set (it is omitted when empty), `reason`,
+ * `status`, `type`, between `# ...` elisions. The timestamp is a display value.
+ */
 export function formatLatencyConditionsOutput(
   conditions: readonly LatencyProfileCondition[],
+  lastTransitionTime = "2026-12-08T23:10:00Z",
 ): string[] {
-  const lines: string[] = [];
+  const lines: string[] = ["# ..."];
   for (const c of conditions) {
-    lines.push(
-      `- message: ${c.message ? `"${c.message}"` : '""'}`,
-      `  reason: ${c.reason}`,
-      `  status: "${c.status}"`,
-      `  type: ${c.type}`,
-    );
+    lines.push(`    - lastTransitionTime: "${lastTransitionTime}"`);
+    if (c.message) lines.push(`      message: ${c.message}`);
+    lines.push(`      reason: ${c.reason}`, `      status: "${c.status}"`, `      type: ${c.type}`);
   }
+  lines.push("# ...");
   return lines;
 }
 
