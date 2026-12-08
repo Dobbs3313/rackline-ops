@@ -2614,3 +2614,27 @@ describe("self-healing and host state view models (Lesson 9)", () => {
     });
   });
 });
+
+describe("resolveKeyAction polish hotkeys", () => {
+  it("maps T (text size), D (room style), V (view settings), and ? (help) in run mode without colliding with typing", () => {
+    const base = {
+      code: "",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      repeat: false,
+      screen: "run" as const,
+      hasDecisionFocus: false,
+      isTypingTarget: false,
+      scenarios: [],
+    };
+    expect(resolveKeyAction({ ...base, key: "t" })).toEqual({ type: "cycle-text-size" });
+    expect(resolveKeyAction({ ...base, key: "T" })).toEqual({ type: "cycle-text-size" });
+    expect(resolveKeyAction({ ...base, key: "d" })).toEqual({ type: "cycle-room-style" });
+    expect(resolveKeyAction({ ...base, key: "D" })).toEqual({ type: "cycle-room-style" });
+    expect(resolveKeyAction({ ...base, key: "v" })).toEqual({ type: "toggle-view-settings" });
+    expect(resolveKeyAction({ ...base, key: "?" })).toEqual({ type: "toggle-help" });
+    expect(resolveKeyAction({ ...base, key: "t", isTypingTarget: true })).toBeNull();
+    expect(resolveKeyAction({ ...base, key: "d", ctrlKey: true })).toBeNull();
+  });
+});

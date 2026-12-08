@@ -13,6 +13,14 @@ export type UiIconName =
   | "chevron-left"
   | "chevron-right"
   | "chevron-down"
+  | "chevron-up"
+  | "settings"
+  | "copy"
+  | "search"
+  | "sun"
+  | "moon"
+  | "grid"
+  | "x"
   | "lock"
   | "book"
   | "arrow-left"
@@ -135,6 +143,44 @@ const ICON_SHAPES: Record<UiIconName, SvgShapeSpec[]> = {
   "chevron-left": [{ tag: "polyline", points: "15 18 9 12 15 6" }],
   "chevron-right": [{ tag: "polyline", points: "9 18 15 12 9 6" }],
   "chevron-down": [{ tag: "polyline", points: "6 9 12 15 18 9" }],
+  "chevron-up": [{ tag: "polyline", points: "18 15 12 9 6 15" }],
+  settings: [
+    { tag: "circle", cx: "12", cy: "12", r: "3" },
+    {
+      tag: "path",
+      d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+    },
+  ],
+  copy: [
+    { tag: "rect", x: "9", y: "9", width: "13", height: "13", rx: "2" },
+    { tag: "path", d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" },
+  ],
+  search: [
+    { tag: "circle", cx: "11", cy: "11", r: "7" },
+    { tag: "line", x1: "20", y1: "20", x2: "16.65", y2: "16.65" },
+  ],
+  sun: [
+    { tag: "circle", cx: "12", cy: "12", r: "4" },
+    { tag: "line", x1: "12", y1: "2", x2: "12", y2: "4" },
+    { tag: "line", x1: "12", y1: "20", x2: "12", y2: "22" },
+    { tag: "line", x1: "4.93", y1: "4.93", x2: "6.34", y2: "6.34" },
+    { tag: "line", x1: "17.66", y1: "17.66", x2: "19.07", y2: "19.07" },
+    { tag: "line", x1: "2", y1: "12", x2: "4", y2: "12" },
+    { tag: "line", x1: "20", y1: "12", x2: "22", y2: "12" },
+    { tag: "line", x1: "6.34", y1: "17.66", x2: "4.93", y2: "19.07" },
+    { tag: "line", x1: "19.07", y1: "4.93", x2: "17.66", y2: "6.34" },
+  ],
+  moon: [{ tag: "path", d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }],
+  grid: [
+    { tag: "rect", x: "3", y: "3", width: "7", height: "7", rx: "1" },
+    { tag: "rect", x: "14", y: "3", width: "7", height: "7", rx: "1" },
+    { tag: "rect", x: "3", y: "14", width: "7", height: "7", rx: "1" },
+    { tag: "rect", x: "14", y: "14", width: "7", height: "7", rx: "1" },
+  ],
+  x: [
+    { tag: "line", x1: "18", y1: "6", x2: "6", y2: "18" },
+    { tag: "line", x1: "6", y1: "6", x2: "18", y2: "18" },
+  ],
   lock: [
     { tag: "rect", x: "5", y: "11", width: "14", height: "10", rx: "2" },
     { tag: "path", d: "M8 11V7a4 4 0 0 1 8 0v4" },
