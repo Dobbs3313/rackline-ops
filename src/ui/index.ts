@@ -2463,7 +2463,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       tbody.appendChild(tr);
     }
     table.append(thead, tbody);
-    sloCard.appendChild(table);
+    const sloTableWrap = el("div", "slo-table-wrap");
+    sloTableWrap.appendChild(table);
+    sloCard.appendChild(sloTableWrap);
 
     const mistakesCard = el("section", "debrief-card");
     mistakesCard.appendChild(el("h2", "debrief-card-title", `Mistakes & Admin Notes (${vm.mistakes.length})`));
@@ -2472,6 +2474,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       cleanBox.append(createIcon("check"), el("span", undefined, "Zero mistakes recorded — optimal operational choices."));
       mistakesCard.appendChild(cleanBox);
     } else {
+      const mistakesList = el("div", "debrief-mistakes-list");
       for (const m of vm.mistakes) {
         const item = el("div", "mistake-item");
         const head = el("div", "hud-panel-title-group");
@@ -2480,8 +2483,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
           el("strong", undefined, m.prompt ?? m.decisionId),
         );
         item.append(head, el("div", undefined, m.note));
-        mistakesCard.appendChild(item);
+        mistakesList.appendChild(item);
       }
+      mistakesCard.appendChild(mistakesList);
     }
 
     grid.append(sloCard, mistakesCard);
