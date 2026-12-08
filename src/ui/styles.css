@@ -1892,6 +1892,32 @@ a.ui-btn {
   max-height: calc(100vh - 14rem);
 }
 
+/* Stack pending decision cleanly above open floating terminal (zero overlap at 1366x768 & 1440x900) */
+.hud-layer.hud-decision-with-terminal .op-log-panel.op-log-expanded .op-log-list,
+.hud-layer.hud-decision-with-terminal .op-log-panel.op-log-terminal.op-log-expanded .op-log-list {
+  height: min(var(--op-log-open-h, 17rem), 10.5rem);
+  max-height: min(10.5rem, calc(34vh));
+}
+
+.hud-layer.hud-decision-with-terminal .hud-center {
+  align-items: flex-start;
+  padding-top: 0.35rem;
+  padding-bottom: calc(var(--hud-open-terminal-h, 14.5rem) + 0.75rem);
+}
+
+.hud-layer.hud-decision-with-terminal .decision-dialog:not(.decision-dialog-minimized) {
+  top: calc(var(--hud-top-bar-h, 2.55rem) + 0.9rem);
+  transform: translateX(-50%);
+  max-height: calc(100vh - var(--hud-top-bar-h, 2.55rem) - var(--hud-bottom-bar-h, 2.85rem) - var(--hud-open-terminal-h, 14.5rem) - 2.2rem);
+}
+
+.hud-layer.hud-decision-with-terminal.hud-has-certs .decision-dialog:not(.decision-dialog-minimized),
+.hud-layer.hud-decision-with-terminal.hud-has-virt .decision-dialog:not(.decision-dialog-minimized) {
+  top: auto;
+  transform: none;
+  max-height: 100%;
+}
+
 .op-log-active-host {
   background: rgba(7, 11, 18, 0.8);
   font-size: 0.78em;

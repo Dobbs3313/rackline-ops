@@ -945,6 +945,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       updateViewPreferences({ terminalOpen: nextOpen });
     }
     syncOpLogMode();
+    syncDecisionTerminalStack();
     if (opLogOpen) {
       const box = opLogList as unknown as { scrollTop?: number; scrollHeight?: number };
       if (typeof box.scrollHeight === "number") {
@@ -1384,6 +1385,13 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     syncViewSettingsControls();
   }
 
+  function syncDecisionTerminalStack(): void {
+    const hasOpenDecision = Boolean(lastSnapshot?.pendingDecision && !decisionMinimized);
+    const hasOpenTerminal = opLogOpen && opLogVisible;
+    const stacked = hasOpenDecision && hasOpenTerminal;
+    hudLayer.classList.toggle("hud-decision-with-terminal", stacked);
+  }
+
   function updateHudCssVars(): void {
     if (typeof topBar.getBoundingClientRect !== "function") return;
     const topRect = topBar.getBoundingClientRect();
@@ -1397,6 +1405,12 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     }
     if (barRect.height > 0) {
       hudLayer.style.setProperty?.("--hud-bottom-bar-h", `${Math.ceil(barRect.height)}px`);
+    }
+    if (opLogOpen && opLogVisible && typeof opLogPanel.getBoundingClientRect === "function") {
+      const opRect = opLogPanel.getBoundingClientRect();
+      if (opRect.height > 0) {
+        hudLayer.style.setProperty?.("--hud-open-terminal-h", `${Math.ceil(opRect.height)}px`);
+      }
     }
     if (leftPanelMode !== "collapsed" && typeof leftPanel.getBoundingClientRect === "function") {
       const lr = leftPanel.getBoundingClientRect();
@@ -4660,6 +4674,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       blurOnMouseClick(toggleBtn, ev);
       decisionMinimized = !decisionMinimized;
       if (lastSnapshot) renderDecision(lastSnapshot);
+      syncDecisionTerminalStack();
+      notifyLayoutChange();
     });
     header.append(badge, toggleBtn);
 
@@ -4854,8 +4870,9 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
           captionGlossaryOpen = false;
           syncCaptionGlossaryPopover();
         }
-        // Subtle cross-fade on new captions
+        // Subtle cross-fade on new captions (force reflow so animation restarts cleanly)
         captionCard.classList.remove("caption-card-fade");
+        void (captionCard as unknown as { offsetWidth?: number }).offsetWidth;
         captionCard.classList.add("caption-card-fade");
       }
       lastCaptionTermWord = termWord;
@@ -5030,11 +5047,15 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
         opLogOpen = true;
         opLogAutoOpened = true;
         syncOpLogMode();
+        syncDecisionTerminalStack();
+        notifyLayoutChange();
       }
     } else if (opLogAutoOpened) {
       opLogOpen = false;
       opLogAutoOpened = false;
       syncOpLogMode();
+      syncDecisionTerminalStack();
+      notifyLayoutChange();
     }
 
     const opName = snapshot.vocabulary.operation;
@@ -5869,6 +5890,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       updateSidePanelStatusDots(snapshot);
       renderDecision(snapshot);
       renderOperationLog(snapshot);
+      syncDecisionTerminalStack();
       renderBackups(snapshot);
       renderCaptionAndTimeline(snapshot, playback);
       renderPlaybackControls(playback);

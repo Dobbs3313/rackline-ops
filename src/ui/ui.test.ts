@@ -1102,6 +1102,8 @@ describe("createUI", () => {
       playback,
     );
     expect(opLogPanel.classList.contains("op-log-expanded")).toBe(true);
+    const hudLayer = root.findAll((n) => n.classList.contains("hud-layer"))[0]!;
+    expect(hudLayer.classList.contains("hud-decision-with-terminal")).toBe(true);
 
     // Decision resolved -> auto-collapses back because it was auto-opened
     ui.update(
@@ -1115,6 +1117,7 @@ describe("createUI", () => {
       playback,
     );
     expect(opLogPanel.classList.contains("op-log-collapsed")).toBe(true);
+    expect(hudLayer.classList.contains("hud-decision-with-terminal")).toBe(false);
 
     ui.dispose();
   });
