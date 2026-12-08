@@ -147,3 +147,24 @@ Backup: seconds to a minute (docs example: 114 MB snapshot in ~1.6 s). Quorum re
 minutes". Control-plane recovery after either restore: "up to 15 minutes". New bare-metal machine:
 "a few minutes" plus server POST (lesson setting, ~12 min as in lesson 1).
 `wait-for-stable-cluster`: 5 min stable period, 1 h timeout.
+
+## Verified script and command output (checked 2026-12-07 during lesson 4 review)
+
+From `openshift/cluster-etcd-operator` `release-4.22` `bindata/etcd/{disable-etcd.sh,quorum-restore.sh,cluster-restore.sh,etcd-common-tools}`
+and `openshift/oc` `release-4.22` `pkg/cli/admin/waitforstable/command.go`:
+- Stopping the etcd static pod (all three scripts): `...stopping etcd-pod.yaml`, then for each of
+  `etcd`, `etcdctl`, `etcd-metrics`, `etcd-readyz`, `etcd-rev`: `Waiting for container <name> to stop`,
+  dots while waiting, `complete`. The manifest goes to the manifests-stopped folder.
+- `disable-etcd.sh` prints only that. `quorum-restore.sh` adds `starting restore-etcd static pod`.
+- `cluster-restore.sh`: `etcdutl snapshot status <snapshot> -w json` output (or
+  `Backup integrity verification failed. Backup appears corrupted. Aborting!`), the stop lines,
+  `Moving etcd data-dir /var/lib/etcd/member to /var/lib/etcd-backup`, `starting restore-etcd static pod`,
+  then the `SNAPSHOT RESTORE COMPLETED` banner (verbatim in `etcd-common-tools`
+  `print_restore_completion_message`: NEXT STEPS 1–3 with `oc adm wait-for-stable-cluster  # OR oc get co/etcd -w`,
+  the `forceRedeploymentReason` patch with `tnf-restore-$(date +%s)`, and the manual static-pod restart).
+- `oc adm wait-for-stable-cluster` polls every 10 s, needs 5 min stable: `clusteroperators/<name> is <reason> at <RFC3339>`,
+  `… became <reason> at …`, `… is still <reason> after <dur>`, `… stabilized at <RFC3339> after <dur>`,
+  `All clusteroperators became stable at <RFC3339>`, `All clusteroperators are still stable after <dur>`,
+  `All clusteroperators are stable`. `<reason>` is `unavailable`, `progressing`, `degraded` joined with ` and `.
+- Not verified, so shown only as `#` comments in the game: what `oc` prints when quorum is lost, and
+  the STATUS of a NotReady node's etcd pod row.

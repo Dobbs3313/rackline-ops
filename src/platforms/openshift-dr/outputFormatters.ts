@@ -119,14 +119,19 @@ export function formatEtcdPodsOutput(
     .filter((m) => !m.removed)
     .map((m) => {
       const podName = `etcd-${m.nodeId}`.padEnd(11);
-      const ready = m.healthy ? "5/5" : "0/5";
-      const status = (m.healthy ? "Running" : "NodeLost").padEnd(9);
+      // A NotReady node's pod keeps the last status its kubelet reported (see the comment line below).
+      const ready = "5/5";
+      const status = "Running".padEnd(9);
       if (wide) {
         return `${podName} ${ready.padEnd(7)} ${status} 0          14d   <${m.nodeId}-ip>   ${m.nodeId}`;
       }
       return `${podName} ${ready.padEnd(7)} ${status} 0          14d`;
     });
-  return [header, ...rows];
+  const stale = datastore.members.filter((m) => !m.removed && !m.healthy).map((m) => m.nodeId);
+  const notes = stale.map(
+    (id) => `# ${id} is NotReady: its etcd pod row is the last status its kubelet reported — trust EtcdMembersAvailable`,
+  );
+  return [header, ...rows, ...notes];
 }
 
 export function formatMasterNodesOutput(nodes: readonly NodeState[], onlyNotReady = false): string[] {
@@ -146,58 +151,85 @@ export function formatBareMetalHostManifestSummary(nodeId: string): string[] {
   return [
     `secret/${nodeId}-bmc-secret created`,
     `baremetalhost.metal3.io/${nodeId} created`,
-    `  bmc.address: redfish://<ilo-ip>/redfish/v1/Systems/1 (iLO 6 >= 1.57)`,
-    `  bootMACAddress: <${nodeId}-mac>, bootMode: UEFI`,
-    `  externallyProvisioned: false, online: true, userData: master-user-data-managed`,
+    `# manifest: bmc.address redfish://<ilo-ip>/redfish/v1/Systems/1 (iLO 6 firmware 1.57+ for virtual media)`,
+    `# manifest: bootMACAddress <${nodeId}-mac>, bootMode UEFI, online true, userData master-user-data-managed`,
   ];
 }
 
-export function formatDisableEtcdOutput(nodeId: string): string[] {
-  return [
-    `Stopping etcd static pod on ${nodeId}: moving /etc/kubernetes/manifests/etcd-pod.yaml aside`,
-    "Leaving /var/lib/etcd data directory untouched.",
-  ];
+// Verbatim output of the release-4.22 cluster-etcd-operator scripts (bindata/etcd/*.sh and
+// etcd-common-tools: mv_static_pods, wait_for_containers_to_stop).
+const ETCD_STATIC_POD_CONTAINERS = ["etcd", "etcdctl", "etcd-metrics", "etcd-readyz", "etcd-rev"];
+
+function stopEtcdStaticPodLines(): string[] {
+  const lines = ["...stopping etcd-pod.yaml"];
+  ETCD_STATIC_POD_CONTAINERS.forEach((name, i) => {
+    lines.push(`Waiting for container ${name} to stop`);
+    lines.push(i === 0 ? "......complete" : "complete");
+  });
+  return lines;
 }
 
-export function formatQuorumRestoreOutput(nodeId: string): string[] {
-  return [
-    `Stopping etcd static pod on ${nodeId}...`,
-    "Keeping existing /var/lib/etcd local data directory (no prior backup required).",
-    "Starting single-member etcd cluster with --force-new-cluster...",
-    `Single-member etcd quorum restored on ${nodeId}. Verify with: sudo crictl ps --name '^etcd$'`,
-  ];
+export function formatDisableEtcdOutput(_nodeId: string): string[] {
+  return stopEtcdStaticPodLines();
+}
+
+export function formatQuorumRestoreOutput(_nodeId: string): string[] {
+  return [...stopEtcdStaticPodLines(), "starting restore-etcd static pod"];
 }
 
 export function formatCrictlEtcdPsOutput(): string[] {
   return [
     "CONTAINER           IMAGE                                       CREATED          STATE               NAME                ATTEMPT",
-    "4b81f2c9a3d10       quay.io/openshift-release-dev/etcd:4.22.24  32 seconds ago   Running             etcd                0",
+    "4b81f2c9a3d10       3c5d1f0a9e8b7                               32 seconds ago   Running             etcd                0",
   ];
 }
 
 export function formatClusterRestoreOutput(
-  backupDir: string,
-  snapshotFile: string,
-  staticResourcesFile: string,
+  _backupDir: string,
+  _snapshotFile: string,
+  _staticResourcesFile: string,
+  snapshotStatusJson?: string,
 ): string[] {
   return [
-    "Moving /var/lib/etcd/member to /var/lib/etcd-backup/",
-    `Extracting static pod resources from ${backupDir}/${staticResourcesFile}`,
-    `Restoring snapshot ${backupDir}/${snapshotFile} via etcdutl snapshot restore --mark-compacted --bump-revision`,
-    "Starting restored single-member etcd static pod...",
-    "================================================================",
-    "                  SNAPSHOT RESTORE COMPLETED                    ",
-    "================================================================",
-    "Next steps:",
-    "  1. When the API answers, disable the quorum guard on etcd/cluster.",
-    "  2. Wait for control plane stability: oc adm wait-for-stable-cluster",
-    "  3. Re-enable the quorum guard (unsupportedConfigOverrides: null).",
+    ...(snapshotStatusJson ? [snapshotStatusJson] : []),
+    ...stopEtcdStaticPodLines(),
+    "Moving etcd data-dir /var/lib/etcd/member to /var/lib/etcd-backup",
+    "starting restore-etcd static pod",
+    "==============================================================================",
+    "SNAPSHOT RESTORE COMPLETED",
+    "==============================================================================",
+    "",
+    "NEXT STEPS: Monitor the rollout from a system with 'oc' access:",
+    "",
+    "1. Check if the etcd operator completes the rollout successfully:",
+    "    $ oc adm wait-for-stable-cluster  # OR oc get co/etcd -w",
+    "    Note: It may take a few moments for the rollout to initiate before progress is reflected.",
+    "",
+    "2. IF the rollout does NOT complete, apply the forceRedeploymentReason patch:",
+    '    $ oc patch etcd cluster -p="{\\"spec\\":{\\"forceRedeploymentReason\\":\\"tnf-restore-$(date +%s)\\"}}" --type=merge',
+    "",
+    "    Then monitor the rollout again.",
+    "",
+    "3. IF /var/lib/etcd/revision.json is still not being re-created on this node after the patch, manually restart the static pods:",
+    "",
+    "    On the current node:",
+    "    $ ssh core@<node_ip> 'sudo mv /etc/kubernetes/manifests/etcd-pod.yaml /tmp/ && sleep 30 && sudo mv /tmp/etcd-pod.yaml /etc/kubernetes/manifests/'",
+    "",
+    "==============================================================================",
   ];
 }
 
+// Verbatim formats from openshift/oc release-4.22 pkg/cli/admin/waitforstable (10 s polls, 5 min stable period).
 export function formatWaitForStableClusterOutput(): string[] {
   return [
-    "Waiting for all ClusterOperators to be Available=True, Progressing=False, Degraded=False for 5m...",
+    "clusteroperators/etcd is progressing at 2026-12-07T21:12:40Z",
+    "clusteroperators/kube-apiserver became progressing at 2026-12-07T21:13:10Z",
+    "clusteroperators/etcd stabilized at 2026-12-07T21:17:20Z after 4m40s",
+    "clusteroperators/kube-apiserver stabilized at 2026-12-07T21:19:50Z after 6m40s",
+    "All clusteroperators became stable at 2026-12-07T21:19:50Z",
+    "All clusteroperators are still stable after 10s",
+    "# … one line every 10 s …",
+    "All clusteroperators are still stable after 5m10s",
     "All clusteroperators are stable",
   ];
 }

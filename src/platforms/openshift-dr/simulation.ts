@@ -1449,7 +1449,7 @@ export class OpenShiftDrSimulation implements Simulation {
           this.setCaption(DR_CAPTIONS.s3QuorumLost(), events);
           this.logCommand(PROMPTS.workstation, "oc get nodes");
           this.logOutput(
-            ["Error from server (Timeout): etcdserver: request timed out (quorum lost — API unavailable)"],
+            ["# oc can't get an answer: with quorum lost the API server can't read or write etcd"],
             "error",
           );
         },
@@ -1776,7 +1776,7 @@ export class OpenShiftDrSimulation implements Simulation {
           this.setCaption(DR_CAPTIONS.s4Start(), events);
           this.logCommand(PROMPTS.workstation, "oc get pods -n production");
           this.logOutput([
-            "payments-api, orders-api, orders-db (PV), billing-sync, promo-worker, analytics-api — all Running",
+            "# payments-api, orders-api, orders-db (PV), billing-sync, promo-worker, analytics-api — all Running",
           ]);
         },
       },
@@ -1800,7 +1800,8 @@ export class OpenShiftDrSimulation implements Simulation {
           this.logCommand(PROMPTS.workstation, "oc get deployments -n production-payments");
           this.logOutput(
             [
-              'Error from server (NotFound): namespaces "production-payments" not found (payments-api and orders-api deleted!)',
+              'Error from server (NotFound): namespaces "production-payments" not found',
+              "# payments-api and orders-api were in that namespace — deleted",
             ],
             "error",
           );
@@ -1943,7 +1944,10 @@ export class OpenShiftDrSimulation implements Simulation {
             PROMPTS.workstation,
             `scp /secure-off-cluster-backup/${bkp.label} /secure-off-cluster-backup/${staticRes} core@cp-0:/home/core/backup/`,
           );
-          this.logOutput(["Backup pair copied to cp-0:/home/core/backup/"]);
+          this.logOutput([
+            `${bkp.label.padEnd(48)} 100%  114MB  114.0MB/s   00:01`,
+            `${staticRes.padEnd(48)} 100%   42KB   42.0KB/s   00:00`,
+          ]);
 
           if (this.mode === "challenge") {
             this.openDecision(
@@ -2194,8 +2198,8 @@ export class OpenShiftDrSimulation implements Simulation {
 
     this.logOutput(
       [
-        `Cluster API objects rewound to ${bkp.label}. Restored: payments-api, orders-api. Removed (created after backup): ${removedWorkloadIds.join(", ")}.`,
-        "WARNING: orders-db PersistentVolume contents are NOT in the etcd snapshot — restore PV data separately.",
+        `# Cluster API objects rewound to ${bkp.label}. Restored: payments-api, orders-api. Removed (created after backup): ${removedWorkloadIds.join(", ")}.`,
+        "# WARNING: orders-db PersistentVolume contents are NOT in the etcd snapshot — restore PV data separately.",
       ],
       "warning",
     );
@@ -2250,10 +2254,10 @@ export class OpenShiftDrSimulation implements Simulation {
             "version   4.22.24   True        False         12h     Cluster version is 4.22.24",
           ]);
           this.logOutput([
-            "Existing backup inventory:",
-            "  1) snapshot_2026-12-05_091500.db  (4.22.24, taken 4h after cluster install, off-cluster)",
-            "  2) snapshot_2026-12-06_220000.db  (4.22.20, taken before last z-stream update, off-cluster)",
-            "  3) snapshot_2026-12-07_183000__POSSIBLY_DIRTY__.db  (4.22.24, --force, on cp-0)",
+            "# Existing backup inventory:",
+            "# 1) snapshot_2026-12-05_091500.db  (4.22.24, taken 4h after cluster install, off-cluster)",
+            "# 2) snapshot_2026-12-06_220000.db  (4.22.20, taken before last z-stream update, off-cluster)",
+            "# 3) snapshot_2026-12-07_183000__POSSIBLY_DIRTY__.db  (4.22.24, --force, on cp-0)",
           ]);
 
           if (this.mode === "challenge") {
@@ -2289,7 +2293,7 @@ export class OpenShiftDrSimulation implements Simulation {
               (choice, _ev) => {
                 if (choice === "take-fresh") {
                   this.logOutput([
-                    "Correct: none of the three existing backups are safe to restore onto 4.22.24. Taking a fresh backup now.",
+                    "# Correct: none of the three existing backups are safe to restore onto 4.22.24. Taking a fresh backup now.",
                   ]);
                   return true;
                 }
@@ -2336,7 +2340,7 @@ export class OpenShiftDrSimulation implements Simulation {
           } else {
             this.logOutput(
               [
-                "Audit result: 4.22.20 fails same-z-stream rule; first-24h backup has expired certificates; __POSSIBLY_DIRTY__ was forced during rollout. Taking a fresh 4.22.24 backup.",
+                "# Audit result: 4.22.20 fails same-z-stream rule; first-24h backup has expired certificates; __POSSIBLY_DIRTY__ was forced during rollout. Taking a fresh 4.22.24 backup.",
               ],
               "warning",
             );
@@ -2651,7 +2655,7 @@ export class OpenShiftDrSimulation implements Simulation {
             );
           } else {
             this.logOutput([
-              "Correct path: because you can retrieve data from the API server and 2 of 3 members are healthy, replace the single unhealthy member (do NOT run cluster-restore.sh).",
+              "# Correct path: because you can retrieve data from the API server and 2 of 3 members are healthy, replace the single unhealthy member (do NOT run cluster-restore.sh).",
             ]);
           }
         },
@@ -2714,7 +2718,7 @@ export class OpenShiftDrSimulation implements Simulation {
             );
           } else {
             this.logOutput([
-              "Safe choice: wait for cp-1 replacement to finish before touching any other control-plane node.",
+              "# Safe choice: wait for cp-1 replacement to finish before touching any other control-plane node.",
             ]);
           }
         },
@@ -2816,7 +2820,7 @@ export class OpenShiftDrSimulation implements Simulation {
               (choice, _ev) => {
                 if (choice === "keep-tp-off") {
                   this.logOutput([
-                    "Correct: TechPreviewNoUpgrade prevents minor version updates, cannot be disabled, and must not be enabled on production clusters.",
+                    "# Correct: TechPreviewNoUpgrade prevents minor version updates, cannot be disabled, and must not be enabled on production clusters.",
                   ]);
                   return true;
                 }
@@ -2836,7 +2840,7 @@ export class OpenShiftDrSimulation implements Simulation {
             );
           } else {
             this.logOutput([
-              "Post-incident check: keep TechPreviewNoUpgrade OFF in production — automated etcd backups are Technology Preview in 4.22 and enabling TechPreviewNoUpgrade permanently prevents minor version updates.",
+              "# Post-incident check: keep TechPreviewNoUpgrade OFF in production — automated etcd backups are Technology Preview in 4.22 and enabling TechPreviewNoUpgrade permanently prevents minor version updates.",
             ]);
           }
         },
