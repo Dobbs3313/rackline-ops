@@ -225,3 +225,30 @@ REQUIRED). The current CoreDNS/etcd versions of a 1.36 cluster are UNCONFIRMED (
 - Lesson defaults (UNCONFIRMED, keep in config): apt step ~1 min, `upgrade apply` ~8 min,
   `upgrade node` on a control-plane node ~5 min, on a worker ~30 s, kubelet restart ~30 s,
   drain depends on pods (~1–2 min).
+
+## Verified output lines (kubeadm/kubelet v1.37.3 source, checked 2026-12-07 during lesson 3 review)
+
+From `cmd/kubeadm/app/phases/upgrade/staticpods.go`, `cmd/kubeadm/app/cmd/phases/upgrade/{apply,node}/controlplane.go`,
+`phases/upgrade/postupgrade.go`, `phases/addons/{dns,proxy}`, `util/apiclient/wait.go`, `cmd/kubelet/app/server.go`:
+- `[upgrade/control-plane] Upgrading your static Pod-hosted control plane to version "v1.37.3" (timeout: 5m0s)...` (apply)
+- `[upgrade/control-plane] Upgrading your Static Pod-hosted control plane instance to version "v1.37.3"...` (node)
+- `[upgrade/staticpods] Writing new Static Pod manifests to "/etc/kubernetes/tmp/kubeadm-upgraded-manifests<digits>"`
+- Per component (etcd first): `[upgrade/staticpods] Preparing for "<component>" upgrade`,
+  `[upgrade/staticpods] Moving new manifest to "/etc/kubernetes/manifests/<component>.yaml" and backing up old manifest to "/etc/kubernetes/tmp/kubeadm-backup-manifests-<ts>/<component>.yaml"`,
+  the two waiting lines, then `[upgrade/staticpods] Component "<component>" upgraded successfully!`;
+  after etcd: `[upgrade/etcd] Waiting for etcd to become available`. The etcd data-dir backup path is
+  only logged at verbosity 2 (not shown by default).
+- The control-plane success line prints before the addon phase; addons print
+  `[addons] Applied essential addon: CoreDNS` / `[addons] Applied essential addon: kube-proxy` (no version).
+- `[upgrade] Backing up kubelet config file to /etc/kubernetes/tmp/kubeadm-kubelet-config-<ts>/config.yaml`
+- A static Pod wait timing out returns `context deadline exceeded`, so the rollback error reads
+  `couldn't upgrade control plane. kubeadm has tried to recover everything into the earlier state. Errors faced: context deadline exceeded`.
+- `systemctl restart` prints nothing; `kubectl edit` prints `configmap/<name> edited`.
+- `kubectl drain` reports every blocking filter at once (DaemonSet and local-storage errors together).
+- CHANGELOG-1.37 (PR #139870): the kubelet no longer accepts these cAdvisor flags and fails to start
+  if any are set (only `--housekeeping-interval` is kept): `--application-metrics-count-limit`,
+  `--boot-id-file`, `--container-hints`, `--containerd`, `--containerd-namespace`,
+  `--enable-load-reader`, `--event-storage-age-limit`, `--event-storage-event-limit`,
+  `--global-housekeeping-interval`, `--log-cadvisor-usage`, `--machine-id-file`,
+  `--storage-driver-{user,password,host,db,table,secure,buffer-duration}`. The kubelet then logs
+  `"command failed" err="failed to parse kubelet flag: unknown flag: --<flag>"`.

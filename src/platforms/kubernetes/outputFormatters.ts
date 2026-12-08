@@ -8,6 +8,10 @@ import { KUBERNETES_LESSON_VERSIONS } from "../../lessons/kubernetes-upgrade/clu
  */
 
 export const BACKUP_TIMESTAMP = "2026-12-07-12-00-00";
+/** kubeadm creates /etc/kubernetes/tmp/kubeadm-upgraded-manifests<random digits> with os.MkdirTemp. */
+export const UPGRADED_MANIFESTS_SUFFIX = "3794626513";
+/** One of the cAdvisor flags kubelet 1.37 no longer accepts (CHANGELOG-1.37, PR #139870). */
+export const REMOVED_CADVISOR_FLAG = "global-housekeeping-interval";
 
 export function formatAptRepoLine(minorSeries: string): string {
   return `deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${minorSeries}/deb/ /`;

@@ -51,6 +51,8 @@ import {
 import { KUBERNETES_CAPTIONS } from "./captions";
 import {
   BACKUP_TIMESTAMP,
+  UPGRADED_MANIFESTS_SUFFIX,
+  REMOVED_CADVISOR_FLAG,
   formatAddonsSkippedLine,
   formatAptMadisonOutput,
   formatCertsCheckExpirationOutput,
@@ -225,6 +227,20 @@ function minorSeriesOf(version: string): string {
 
 function shellPromptFor(nodeId: Id): string {
   return `admin@${nodeId}:~$`;
+}
+
+// Verbatim kubeadm v1.37.3 output (cmd/kubeadm/app/phases/upgrade/staticpods.go).
+function staticPodUpgradeStartLines(component: string): string[] {
+  return [
+    `[upgrade/staticpods] Preparing for "${component}" upgrade`,
+    `[upgrade/staticpods] Moving new manifest to "/etc/kubernetes/manifests/${component}.yaml" and backing up old manifest to "/etc/kubernetes/tmp/kubeadm-backup-manifests-${BACKUP_TIMESTAMP}/${component}.yaml"`,
+    "[upgrade/staticpods] Waiting for the kubelet to restart the component",
+    "[upgrade/staticpods] This can take up to 5m0s",
+  ];
+}
+
+function staticPodUpgradedLine(component: string): string {
+  return `[upgrade/staticpods] Component "${component}" upgraded successfully!`;
 }
 
 export class KubernetesSimulation implements Simulation {
@@ -1735,7 +1751,7 @@ export class KubernetesSimulation implements Simulation {
         this.appendCommand(at, node.id, "sudo kubeadm upgrade node");
         this.appendOutput(at, [
           "[preflight] Running pre-flight checks.",
-          "[upgrade/control-plane] Upgrading control plane static Pods on this node...",
+          `[upgrade/control-plane] Upgrading your Static Pod-hosted control plane instance to version "v${this.toVersion}"...`,
         ]);
         this.setCaption(
           KUBERNETES_CAPTIONS.upgradeNodeCp(node.name, Boolean(step.isLastCp), this.toVersion),
@@ -1792,7 +1808,15 @@ export class KubernetesSimulation implements Simulation {
           this.setActiveShellActivity("worker-0", "admin shell: kubectl drain worker-0");
           this.appendCommand(at, "cp-0", "kubectl drain worker-0");
           const dsRefs = this.getNodeDaemonSetPodRefs("worker-0");
-          this.appendOutput(at, formatDrainDaemonSetError(dsRefs), "error");
+          const firstEmptyDirRefs = this.getNodeEmptyDirPodRefs("worker-0");
+          // kubectl drain reports every blocking filter at once.
+          this.appendOutput(
+            at,
+            firstEmptyDirRefs.length > 0
+              ? [formatDrainDaemonSetError(dsRefs), formatDrainEmptyDirError(firstEmptyDirRefs)]
+              : formatDrainDaemonSetError(dsRefs),
+            "error",
+          );
           this.fireAlert(
             {
               id: "drain-daemonsets-refused",
@@ -1827,7 +1851,7 @@ export class KubernetesSimulation implements Simulation {
               prompt:
                 this.drainFlagsStep === 2
                   ? "kubectl refused to drain worker-0 (DaemonSet pods AND reports-batch emptyDir). Choose the complete drain command:"
-                  : "kubectl refused to drain worker-0 because DaemonSet pods are present. Choose the right drain command:",
+                  : "kubectl refused to drain worker-0 (DaemonSet pods and a Pod with an emptyDir volume). Choose the right drain command:",
               options: [
                 {
                   id: "drain-both-flags",
@@ -2065,9 +2089,9 @@ export class KubernetesSimulation implements Simulation {
       state.subElapsed = 0;
       cpMap.etcd.progressing = true;
       this.appendOutput(at, [
-        `[upgrade/etcd] Upgrading etcd on cp-0 (backed up data dir to /etc/kubernetes/tmp/kubeadm-backup-etcd-${BACKUP_TIMESTAMP})`,
-        "[upgrade/staticpods] Waiting for the kubelet to restart the component",
-        "[upgrade/staticpods] This can take up to 5m0s",
+        `[upgrade/control-plane] Upgrading your static Pod-hosted control plane to version "v${this.toVersion}" (timeout: 5m0s)...`,
+        `[upgrade/staticpods] Writing new Static Pod manifests to "/etc/kubernetes/tmp/kubeadm-upgraded-manifests${UPGRADED_MANIFESTS_SUFFIX}"`,
+        ...staticPodUpgradeStartLines("etcd"),
       ]);
       this.setCaption(KUBERNETES_CAPTIONS.upgradeApplyEtcd("cp-0", this.etcdToVersion), at, events);
       return;
@@ -2082,10 +2106,9 @@ export class KubernetesSimulation implements Simulation {
 
       cpMap["kube-apiserver"].progressing = true;
       this.appendOutput(at, [
-        `[upgrade/staticpods] Moved old manifest to /etc/kubernetes/tmp/kubeadm-backup-manifests-${BACKUP_TIMESTAMP}/kube-apiserver.yaml`,
-        `[upgrade/staticpods] Writing new Static Pod manifest to "/etc/kubernetes/manifests/kube-apiserver.yaml"`,
-        "[upgrade/staticpods] Waiting for the kubelet to restart the component",
-        "[upgrade/staticpods] This can take up to 5m0s",
+        staticPodUpgradedLine("etcd"),
+        "[upgrade/etcd] Waiting for etcd to become available",
+        ...staticPodUpgradeStartLines("kube-apiserver"),
       ]);
       this.setCaption(
         KUBERNETES_CAPTIONS.upgradeApplyStaticPod("cp-0", "kube-apiserver", this.toVersion),
@@ -2110,12 +2133,7 @@ export class KubernetesSimulation implements Simulation {
 
           this.appendOutput(
             at,
-            [
-              `[upgrade/staticpods] The kube-apiserver static Pod did not become ready within 5m0s; restoring manifests from /etc/kubernetes/tmp/kubeadm-backup-manifests-${BACKUP_TIMESTAMP}/`,
-              formatControlPlaneRollbackError(
-                "timed out waiting for the condition: kube-apiserver failed to become ready (invalid custom flag in manifest)",
-              ),
-            ],
+            [formatControlPlaneRollbackError("context deadline exceeded")],
             "error",
           );
           // Automatic rollback restores previous v1.36.7 manifest on cp-0.
@@ -2191,10 +2209,8 @@ export class KubernetesSimulation implements Simulation {
 
         cpMap["kube-controller-manager"].progressing = true;
         this.appendOutput(at, [
-          `[upgrade/staticpods] Component "kube-apiserver" upgraded successfully!`,
-          `[upgrade/staticpods] Writing new Static Pod manifest to "/etc/kubernetes/manifests/kube-controller-manager.yaml"`,
-          "[upgrade/staticpods] Waiting for the kubelet to restart the component",
-          "[upgrade/staticpods] This can take up to 5m0s",
+          staticPodUpgradedLine("kube-apiserver"),
+          ...staticPodUpgradeStartLines("kube-controller-manager"),
         ]);
         this.setCaption(
           KUBERNETES_CAPTIONS.upgradeApplyStaticPod("cp-0", "kube-controller-manager", this.toVersion),
@@ -2219,10 +2235,8 @@ export class KubernetesSimulation implements Simulation {
 
       cpMap["kube-scheduler"].progressing = true;
       this.appendOutput(at, [
-        `[upgrade/staticpods] Component "kube-controller-manager" upgraded successfully!`,
-        `[upgrade/staticpods] Writing new Static Pod manifest to "/etc/kubernetes/manifests/kube-scheduler.yaml"`,
-        "[upgrade/staticpods] Waiting for the kubelet to restart the component",
-        "[upgrade/staticpods] This can take up to 5m0s",
+        staticPodUpgradedLine("kube-controller-manager"),
+        ...staticPodUpgradeStartLines("kube-scheduler"),
       ]);
       this.setCaption(
         KUBERNETES_CAPTIONS.upgradeApplyStaticPod("cp-0", "kube-scheduler", this.toVersion),
@@ -2246,9 +2260,9 @@ export class KubernetesSimulation implements Simulation {
       });
 
       this.appendOutput(at, [
-        `[upgrade/staticpods] Component "kube-scheduler" upgraded successfully!`,
-        `[upgrade/kubeconfig] Renewed admin.conf and super-admin.conf`,
-        `[upgrade/kubelet-config] Backed up old kubelet config to /etc/kubernetes/tmp/kubeadm-kubelet-config-${BACKUP_TIMESTAMP}/`,
+        staticPodUpgradedLine("kube-scheduler"),
+        formatUpgradeNodeCpSuccessLine(),
+        `[upgrade] Backing up kubelet config file to /etc/kubernetes/tmp/kubeadm-kubelet-config-${BACKUP_TIMESTAMP}/config.yaml`,
         formatAddonsSkippedLine(["cp-1", "cp-2"]),
       ]);
       this.setCaption(KUBERNETES_CAPTIONS.upgradeApplyAddonsSkipped(["cp-1", "cp-2"]), at, events);
@@ -2281,9 +2295,8 @@ export class KubernetesSimulation implements Simulation {
       if (!cpMap.etcd.progressing) {
         cpMap.etcd.progressing = true;
         this.appendOutput(at, [
-          `[upgrade/etcd] Upgrading etcd on ${node.name} (backup in /etc/kubernetes/tmp/kubeadm-backup-etcd-${BACKUP_TIMESTAMP})`,
-          "[upgrade/staticpods] Waiting for the kubelet to restart the component",
-          "[upgrade/staticpods] This can take up to 5m0s",
+          `[upgrade/staticpods] Writing new Static Pod manifests to "/etc/kubernetes/tmp/kubeadm-upgraded-manifests${UPGRADED_MANIFESTS_SUFFIX}"`,
+          ...staticPodUpgradeStartLines("etcd"),
         ]);
         this.setCaption(KUBERNETES_CAPTIONS.upgradeApplyEtcd(node.name, this.etcdToVersion), at, events);
       }
@@ -2299,9 +2312,9 @@ export class KubernetesSimulation implements Simulation {
 
         cpMap["kube-apiserver"].progressing = true;
         this.appendOutput(at, [
-          `[upgrade/staticpods] Writing new Static Pod manifest for kube-apiserver on ${node.name}`,
-          "[upgrade/staticpods] Waiting for the kubelet to restart the component",
-          "[upgrade/staticpods] This can take up to 5m0s",
+          staticPodUpgradedLine("etcd"),
+          "[upgrade/etcd] Waiting for etcd to become available",
+          ...staticPodUpgradeStartLines("kube-apiserver"),
         ]);
         this.setCaption(
           KUBERNETES_CAPTIONS.upgradeApplyStaticPod(node.name, "kube-apiserver", this.toVersion),
@@ -2324,9 +2337,8 @@ export class KubernetesSimulation implements Simulation {
 
       cpMap["kube-controller-manager"].progressing = true;
       this.appendOutput(at, [
-        `[upgrade/staticpods] Writing new Static Pod manifest for kube-controller-manager on ${node.name}`,
-        "[upgrade/staticpods] Waiting for the kubelet to restart the component",
-        "[upgrade/staticpods] This can take up to 5m0s",
+        staticPodUpgradedLine("kube-apiserver"),
+        ...staticPodUpgradeStartLines("kube-controller-manager"),
       ]);
       return;
     }
@@ -2353,9 +2365,8 @@ export class KubernetesSimulation implements Simulation {
 
       cpMap["kube-scheduler"].progressing = true;
       this.appendOutput(at, [
-        `[upgrade/staticpods] Writing new Static Pod manifest for kube-scheduler on ${node.name}`,
-        "[upgrade/staticpods] Waiting for the kubelet to restart the component",
-        "[upgrade/staticpods] This can take up to 5m0s",
+        staticPodUpgradedLine("kube-controller-manager"),
+        ...staticPodUpgradeStartLines("kube-scheduler"),
       ]);
       return;
     }
@@ -2372,11 +2383,13 @@ export class KubernetesSimulation implements Simulation {
         events.push({ type: "component-updated", at, componentId: "kube-scheduler", version: targetV });
         this.addons.coredns.progressing = true;
         this.addons["kube-proxy"].progressing = true;
-        this.appendOutput(at, [
-          "[upgrade/addons] All control-plane instances are upgraded — upgrading CoreDNS and kube-proxy...",
-        ]);
+        this.appendOutput(at, [staticPodUpgradedLine("kube-scheduler"), formatUpgradeNodeCpSuccessLine()]);
       } else {
-        this.appendOutput(at, formatAddonsSkippedLine(["cp-2"]));
+        this.appendOutput(at, [
+          staticPodUpgradedLine("kube-scheduler"),
+          formatUpgradeNodeCpSuccessLine(),
+          formatAddonsSkippedLine(["cp-2"]),
+        ]);
       }
       return;
     }
@@ -2394,17 +2407,15 @@ export class KubernetesSimulation implements Simulation {
           { type: "component-updated", at, componentId: "kube-proxy", version: targetV },
         );
         this.appendOutput(at, [
-          `[upgrade/addons] Applied essential addon: CoreDNS (${this.corednsToVersion})`,
-          `[upgrade/addons] Applied essential addon: kube-proxy (${targetV})`,
-          formatUpgradeNodeCpSuccessLine(),
+          // Verbatim (cmd/kubeadm/app/phases/addons/{dns,proxy}): no version is printed.
+          "[addons] Applied essential addon: CoreDNS",
+          "[addons] Applied essential addon: kube-proxy",
         ]);
         this.setCaption(
           KUBERNETES_CAPTIONS.addonsUpgraded(this.corednsToVersion, this.toVersion),
           at,
           events,
         );
-      } else {
-        this.appendOutput(at, formatUpgradeNodeCpSuccessLine());
       }
 
       this.emitLifecycleChange(
@@ -2591,8 +2602,9 @@ export class KubernetesSimulation implements Simulation {
           this.appendOutput(
             at,
             [
-              "kubelet: failed to start: deprecated cAdvisor kubelet flag removed in Kubernetes 1.37 is still set in kubelet config",
-              `Previous kubelet config backup: /etc/kubernetes/tmp/kubeadm-kubelet-config-${BACKUP_TIMESTAMP}/`,
+              // kubelet v1.37.3 (cmd/kubelet/app/server.go) + CHANGELOG-1.37: removed cAdvisor flags are unknown flags now.
+              `worker-0 kubelet[2211]: E1207 12:31:10.482113    2211 run.go:72] "command failed" err="failed to parse kubelet flag: unknown flag: --${REMOVED_CADVISOR_FLAG}"`,
+              "worker-0 systemd[1]: kubelet.service: Main process exited, code=exited, status=1/FAILURE",
             ],
             "error",
           );
@@ -2656,7 +2668,6 @@ export class KubernetesSimulation implements Simulation {
         events.push({ type: "node-version", at, nodeId: node.id, version: this.toVersion });
         this.emitLifecycleChange(node, "cordoned", at, events);
         this.setActiveShellActivity(node.id, `admin shell: kubelet active (v${this.toVersion})`);
-        this.appendOutput(at, `kubelet.service active (running) — ${node.name} reporting v${this.toVersion}`);
         break;
       }
 
@@ -3329,10 +3340,7 @@ export class KubernetesSimulation implements Simulation {
           );
         } else {
           this.appendCommand(at, "cp-0", "kubectl -n kube-system edit cm kubeadm-config");
-          this.appendOutput(
-            at,
-            "Removed invalid custom apiserver flag from kubeadm-config ConfigMap.",
-          );
+          this.appendOutput(at, "configmap/kubeadm-config edited");
           this.recordGoodDecision(
             "Fixed apiserver config and re-ran idempotent kubeadm upgrade apply",
             "Per docs/kubernetes-upgrade-facts.md, kubeadm automatically rolls back failed static Pods from /etc/kubernetes/tmp and can be safely re-run after fixing the config.",
@@ -3395,7 +3403,6 @@ export class KubernetesSimulation implements Simulation {
         this.stalled = false;
         this.resolveAlert("kubelet-start-failed", at, events);
         this.appendCommand(at, "worker-0", "sudo editor /etc/default/kubelet");
-        this.appendOutput(at, "Removed deprecated cAdvisor flag from kubelet configuration.");
         this.recordGoodDecision(
           "Diagnosed and removed deprecated 1.37 cAdvisor kubelet flag",
           "Per docs/kubernetes-upgrade-facts.md, check systemctl status kubelet and journalctl -xeu kubelet when a kubelet fails to start after a 1.37 upgrade, remove deprecated cAdvisor flags, and restart kubelet.",
