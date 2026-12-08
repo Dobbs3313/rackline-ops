@@ -1050,7 +1050,8 @@ export function createPodTexture(anisotropy: number): THREE.CanvasTexture {
   ctx.fillStyle = "#f4f7fb";
   ctx.fillRect(0, 0, 128, 128);
 
-  ctx.strokeStyle = "#94a3b8";
+  // Crisp slate outer border keeps pale workload colors (yellow/sky) sharp on bright rooms too
+  ctx.strokeStyle = "#3b4b60";
   ctx.lineWidth = 10;
   ctx.strokeRect(5, 5, 118, 118);
 
@@ -3696,14 +3697,18 @@ export function createSuspectPodTexture(anisotropy: number): THREE.CanvasTexture
   const canvas = makeCanvas(128, 128);
   const ctx = canvas.getContext("2d")!;
 
-  ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
+  ctx.fillStyle = "rgba(30, 41, 59, 0.52)";
   ctx.fillRect(0, 0, 128, 128);
 
-  // Dashed hollow ghost border
+  // Dark backing rim + dashed yellow ghost border for high contrast on bright and dark rooms
+  ctx.strokeStyle = "rgba(15, 23, 42, 0.82)";
+  ctx.lineWidth = 14;
+  ctx.strokeRect(8, 8, 112, 112);
+
   ctx.save();
   ctx.setLineDash([16, 10]);
   ctx.strokeStyle = "#fde68a";
-  ctx.lineWidth = 10;
+  ctx.lineWidth = 9;
   ctx.strokeRect(8, 8, 112, 112);
   ctx.restore();
 
