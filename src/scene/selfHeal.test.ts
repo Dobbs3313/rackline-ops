@@ -401,6 +401,29 @@ describe("self-healing banner and two-layer timeline strip", () => {
     expect(meltdownStrip.layer2Text).toContain("MELTDOWN");
     expect(meltdownStrip.layer2Tone).toBe("failed");
 
+    // Blocked by deployment lock -> shows (locked)
+    snap.selfHealing = {
+      name: "VM Repairer",
+      enabled: true,
+      state: "blocked",
+      detail: "Unable to get deployment lock",
+    };
+    const lockedStrip = deriveTwoLayerStripState(deadCell, snap, 90)!;
+    expect(lockedStrip.layer2Text).toBe("L2 · VM Repairer: BLOCKED (locked)");
+    expect(lockedStrip.layer2Tone).toBe("warning");
+
+    // Blocked by dead host (no lock in detail) -> shows BLOCKED without (locked)
+    snap.selfHealing = {
+      name: "VM Repairer",
+      enabled: true,
+      state: "blocked",
+      detail: "Error resolving problem '1': <vsphere-cpi-error>",
+    };
+    const hostBlockedStrip = deriveTwoLayerStripState(deadCell, snap, 90)!;
+    expect(hostBlockedStrip.layer2Text).toBe("L2 · VM Repairer: BLOCKED");
+    expect(hostBlockedStrip.layer2Text).not.toContain("locked");
+    expect(hostBlockedStrip.layer2Tone).toBe("warning");
+
     // Non-worker VM never gets the worker two-layer strip
     const deadCtrl: NodeState = { ...snap.nodes[0]!, lifecycle: "failed", power: "off" };
     expect(deriveTwoLayerStripState(deadCtrl, snap, 20)).toBeNull();

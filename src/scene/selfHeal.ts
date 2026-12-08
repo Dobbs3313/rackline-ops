@@ -668,7 +668,10 @@ export function deriveTwoLayerStripState(
     layer2Text = `L2 · ${repairer}: MELTDOWN (paused)`;
     layer2Tone = "failed";
   } else if (sh.state === "blocked") {
-    layer2Text = `L2 · ${repairer}: BLOCKED (locked)`;
+    const isLocked = Boolean(sh.detail && /\block/i.test(sh.detail));
+    layer2Text = isLocked
+      ? `L2 · ${repairer}: BLOCKED (locked)`
+      : `L2 · ${repairer}: BLOCKED`;
     layer2Tone = "warning";
   } else if (sh.state === "scanning" || sh.state === "repairing") {
     layer2Text = `L2 · ${repairer}: ${sh.state}${elapsedStr}`;
