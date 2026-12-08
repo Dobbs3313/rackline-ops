@@ -90,7 +90,7 @@ export function computeCrashBackoffSeconds(
   >,
 ): number | undefined {
   if (crashCount <= 0) return 0;
-  if (crashCount > timings.crashMaxRestarts) return undefined;
+  if (crashCount >= timings.crashMaxRestarts) return undefined;
   if (crashCount <= timings.crashImmediateRestarts) return 0;
   const exponent = crashCount - timings.crashImmediateRestarts - 1;
   const delay = timings.crashInitialBackoffSeconds * Math.pow(2, exponent);

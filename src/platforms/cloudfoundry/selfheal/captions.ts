@@ -31,7 +31,7 @@ export const CF_SELFHEAL_CAPTIONS = {
       title: `${cellName} (${zone}) died on ${hostName}`,
       body:
         `${cellName} lost its guest OS and stopped refreshing its Locket presence and BOSH heartbeats. ` +
-        `Its ${instanceCount} app instance(s) stopped serving. Gorouter retries failed connections (up to 3 attempts, 5 s dial timeout) onto surviving instances and prunes the dead backend on the first failed dial.`,
+        `Its ${instanceCount} app instance(s) stopped serving. Gorouter retries failed connections (up to 3 attempts, 5 s dial timeout) onto surviving instances and prunes the dead backend on the first failed dial (with TLS backends).`,
       term: {
         word: "Locket presence",
         meaning:
@@ -203,7 +203,7 @@ export const CF_SELFHEAL_CAPTIONS = {
     return {
       title: `vSphere HA restarted ${hostName}'s VMs automatically`,
       body:
-        `With vSphere HA enabled (Host Monitoring + Shut down and restart VMs), vSphere restarted all 4 VMs onto esxi-b1 and esxi-b3 before BOSH Health Monitor's 60–120 s timeout even fired. ` +
+        `With vSphere HA enabled (Host Monitoring + Shut down and restart VMs), vSphere restarted all 4 VMs onto esxi-b1 and esxi-b3 before BOSH Health Monitor's about 60–120 s timeout even fired. ` +
         `BOSH docs also recommend raising agent_timeout to 180 s when running vSphere HA.`,
     };
   },

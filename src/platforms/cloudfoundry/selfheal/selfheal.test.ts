@@ -41,8 +41,8 @@ describe("Lesson 9: Cloud Foundry self-healing on vSphere", () => {
     expect(computeCrashBackoffSeconds(7, CF_SELFHEAL_TIMINGS)).toBe(480);
     expect(computeCrashBackoffSeconds(8, CF_SELFHEAL_TIMINGS)).toBe(960);
     expect(computeCrashBackoffSeconds(15, CF_SELFHEAL_TIMINGS)).toBe(960);
-    expect(computeCrashBackoffSeconds(200, CF_SELFHEAL_TIMINGS)).toBe(960);
-    expect(computeCrashBackoffSeconds(201, CF_SELFHEAL_TIMINGS)).toBeUndefined();
+    expect(computeCrashBackoffSeconds(199, CF_SELFHEAL_TIMINGS)).toBe(960);
+    expect(computeCrashBackoffSeconds(200, CF_SELFHEAL_TIMINGS)).toBeUndefined();
   });
 
   it("accounts for +32 MiB container proxy overhead and sizes normal (~38.5%) vs tight (~8.2%) capacity", () => {
@@ -136,6 +136,7 @@ describe("Lesson 9: Cloud Foundry self-healing on vSphere", () => {
     expect(snap.finished).toBe(true);
     const recreated = snap.nodes.find((n) => n.id === "diego_cell-4");
     expect(recreated?.lifecycle).toBe("ready");
+    expect(recreated?.hostServerId).toBe("esxi-b2");
     expect(recreated?.allocatedMemoryGiB).toBe(0);
     expect(snap.pods.filter((p) => p.nodeId === "diego_cell-4")).toHaveLength(0);
     expect(snap.operationLog?.some((l) => l.text.includes("scan and fix complete"))).toBe(true);

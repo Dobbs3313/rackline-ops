@@ -356,7 +356,7 @@ export class BoshHealthMonitorEngine {
       user: "admin",
       deployment: this.deploymentName,
       description: "apply resolutions",
-      result: "running",
+      result: "-",
     });
 
     this.activeRepair = {
@@ -456,7 +456,7 @@ export class BoshHealthMonitorEngine {
           id: "hm-deployment-timeout",
           name: `${this.deploymentName} has instances with timed out agents`,
           severity: "critical",
-          message: `[ALERT] Alert @ ${formatUtcTimestamp(at)}, severity 2: ${this.deploymentName} has instances with timed out agents (${allTimedOut.length} of ${this.agents.size})`,
+          message: `[ALERT] Alert @ ${formatUtcTimestamp(at)}, severity 2: ${this.deploymentName} has instances with timed out agents`,
           firedAtSimSeconds: at,
         },
         events,
@@ -531,7 +531,7 @@ export class BoshHealthMonitorEngine {
       user: "hm",
       deployment: this.deploymentName,
       description: "scan and fix",
-      result: "running",
+      result: "-",
       hiddenWithoutAll: true,
     });
 
@@ -595,12 +595,13 @@ export class BoshHealthMonitorEngine {
     if (deadHostVm && job.phaseElapsed >= 15 - 1e-6) {
       // Fails because vCenter cannot delete a VM whose ESXi host is unavailable (facts §5).
       const a = this.agents.get(deadHostVm.id);
+      const problemId = a?.problemId ?? 57;
       job.task.state = "error";
       job.task.finishedAt = at;
-      job.task.result = `Error resolving problem '${a?.problemId ?? 57}'`;
+      job.task.result = `Error resolving problem '${problemId}': <vsphere-cpi-error>`;
       this.activeRepair = undefined;
       this.blockedByDeadHost = true;
-      this.lastDetail = `Error resolving problem '${a?.problemId ?? 57}': dead ESXi host blocks VM delete`;
+      this.lastDetail = `Error resolving problem '${problemId}': <vsphere-cpi-error>`;
       for (const id of job.vmIds) {
         const vm = nodeById.get(id);
         if (vm) {

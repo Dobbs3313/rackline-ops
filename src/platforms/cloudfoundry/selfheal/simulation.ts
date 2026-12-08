@@ -1154,7 +1154,7 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
         this.setCaption(CF_SELFHEAL_CAPTIONS.s4VsphereHaRecovery("esxi-b2"), at, events);
         this.decisionDebrief.push({
           title: "vSphere HA recovered the host failure before BOSH noticed",
-          body: "vSphere HA restarted all 4 VMs on healthy z2 hosts before HM's 60–120 s timeout fired. Ops Manager recommends vSphere HA because the BOSH Resurrector cannot recover VMs on a dead ESXi host.",
+          body: "vSphere HA restarted all 4 VMs on healthy z2 hosts before HM's about 60–120 s timeout fired. Ops Manager recommends vSphere HA because the BOSH Resurrector cannot recover VMs on a dead ESXi host.",
         });
         this.scheduleFinish(at + 15);
       }
@@ -1910,7 +1910,7 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
       (optId, actAt, actEvents) => {
         if (optId === "opt-4-recreate") {
           this.appendOutput(actAt, [
-            `Selected: ${BOSH_CCK_UNRESPONSIVE_OPTIONS[3]}`,
+            `# Selected: ${BOSH_CCK_UNRESPONSIVE_OPTIONS[3]}`,
             "Continue? [yN]: y",
           ]);
           this.decisionDebrief.push({
@@ -1929,7 +1929,7 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
           this.appendOutput(
             actAt,
             [
-              `Selected: ${BOSH_CCK_UNRESPONSIVE_OPTIONS[1]}`,
+              `# Selected: ${BOSH_CCK_UNRESPONSIVE_OPTIONS[1]}`,
               "Continue? [yN]: y",
               BOSH_CCK_ERRORS.agentStillUnresponsiveAfterReboot,
             ],
@@ -1946,7 +1946,7 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
           this.appendOutput(
             actAt,
             [
-              `Selected: ${BOSH_CCK_UNRESPONSIVE_OPTIONS[5]}`,
+              `# Selected: ${BOSH_CCK_UNRESPONSIVE_OPTIONS[5]}`,
               "# Forceful delete of VM reference risks orphan VMs and IP conflicts — pick option 4 to recreate cleanly instead.",
             ],
             "warning",
@@ -1958,7 +1958,7 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
           decisionId,
           "Skipped resolving the unresponsive Diego cell — the VM stays broken until recreated.",
         );
-        this.appendOutput(actAt, [`Selected: ${BOSH_CCK_UNRESPONSIVE_OPTIONS[0]}`], "warning");
+        this.appendOutput(actAt, [`# Selected: ${BOSH_CCK_UNRESPONSIVE_OPTIONS[0]}`], "warning");
         this.openCckResolutionPicker(decisionId, actAt, actEvents, onRecreateStarted);
       },
       at,
@@ -1996,7 +1996,7 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
     this.appendOutput(at, formatBoshCckScanOutput(problems));
     this.appendOutput(at, [
       ...BOSH_CCK_UNRESPONSIVE_OPTIONS,
-      `Selected: ${BOSH_CCK_UNRESPONSIVE_OPTIONS[3]}`,
+      `# Selected: ${BOSH_CCK_UNRESPONSIVE_OPTIONS[3]}`,
       "Continue? [yN]: y",
     ]);
     this.boshHm.startManualCckRecreate(at, events);
@@ -2240,7 +2240,7 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
       formatHmAlertLog(
         at,
         1,
-        `We are in meltdown — Skipping resurrection for instances: ${listStr}; deployment: '${CF_SELFHEAL_LESSON_CONFIG.deploymentName}'; ${unhealthy.length} of ${total} agents are unhealthy (${pct}%)`,
+        `Skipping resurrection for instances: ${listStr}; deployment: '${CF_SELFHEAL_LESSON_CONFIG.deploymentName}'; ${unhealthy.length} of ${total} agents are unhealthy (${pct}%)`,
       ),
       "error",
     );
@@ -2389,11 +2389,19 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
     this.hostStates.set(serverId, next);
   }
 
-  private pickHealthyHostInZone(zone: string, excludeHostId?: Id): Id | undefined {
+  private pickHealthyHostInZone(zone: string, currentHostId?: Id): Id | undefined {
+    // Only re-home VMs whose host is dead or removed from inventory; healthy-host recreates stay put.
+    if (
+      currentHostId !== undefined &&
+      !this.deadHostIds.has(currentHostId) &&
+      !this.removedHostIds.has(currentHostId)
+    ) {
+      return undefined;
+    }
     const candidates = this.cluster.servers.filter(
       (s) =>
         s.zone === zone &&
-        s.id !== excludeHostId &&
+        s.id !== currentHostId &&
         !this.deadHostIds.has(s.id) &&
         !this.removedHostIds.has(s.id),
     );
