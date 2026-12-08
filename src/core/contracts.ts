@@ -613,6 +613,30 @@ export interface LessonDefinition {
   available: boolean; // false = shown as "coming soon" on the title screen
   scenarios: ScenarioDefinition[];
   cluster: ClusterSpec;
+  /** Lesson-catalog details for the title screen. Optional: the UI falls back to defaults. */
+  catalog?: LessonCatalogInfo;
+}
+
+/** What the admin does to the platform in a lesson; also picks the lesson's artwork. */
+export type LessonActivity =
+  | "upgrade"
+  | "disaster-recovery"
+  | "certificates"
+  | "virtualization"
+  | "networking"
+  | "operations";
+
+export interface LessonCatalogInfo {
+  /** Short platform label for the card, e.g. "OpenShift", "Cloud Foundry", "Kubernetes". */
+  platform: string;
+  activity: LessonActivity;
+  level: "Introductory" | "Intermediate" | "Advanced";
+  /** Rough length of one walkthrough scenario at the default speed, in minutes. */
+  minutes: number;
+  /** 3–6 short "what you'll learn" lines, taken from the lesson's design doc. */
+  objectives: string[];
+  /** Skill tags shown as chips, e.g. "Drains", "PodDisruptionBudgets", "etcd". */
+  skills: string[];
 }
 
 // ---------------------------------------------------------------------------
