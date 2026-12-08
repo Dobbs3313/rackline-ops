@@ -257,7 +257,9 @@ const VM_WORKLOADS: WorkloadSpec[] = [
     memoryGiB: 8,
     cpu: 2,
     colorIndex: 4,
-    sloTarget: 0.95,
+    // Non-critical CI capacity: no availability target. Stopping these on purpose to free
+    // memory is the right move in scenario 4, so it must not cost SLO points.
+    sloTarget: 0,
   }),
   makeVmWorkload({
     id: "ci-runner-02",
@@ -265,7 +267,9 @@ const VM_WORKLOADS: WorkloadSpec[] = [
     memoryGiB: 8,
     cpu: 2,
     colorIndex: 4,
-    sloTarget: 0.95,
+    // Non-critical CI capacity: no availability target. Stopping these on purpose to free
+    // memory is the right move in scenario 4, so it must not cost SLO points.
+    sloTarget: 0,
   }),
   makeVmWorkload({
     id: "ci-runner-03",
@@ -273,7 +277,9 @@ const VM_WORKLOADS: WorkloadSpec[] = [
     memoryGiB: 8,
     cpu: 2,
     colorIndex: 4,
-    sloTarget: 0.95,
+    // Non-critical CI capacity: no availability target. Stopping these on purpose to free
+    // memory is the right move in scenario 4, so it must not cost SLO points.
+    sloTarget: 0,
   }),
   makeVmWorkload({
     id: "ci-runner-04",
@@ -281,7 +287,9 @@ const VM_WORKLOADS: WorkloadSpec[] = [
     memoryGiB: 8,
     cpu: 2,
     colorIndex: 4,
-    sloTarget: 0.95,
+    // Non-critical CI capacity: no availability target. Stopping these on purpose to free
+    // memory is the right move in scenario 4, so it must not cost SLO points.
+    sloTarget: 0,
   }),
   makeVmWorkload({
     id: "jumpbox-01",
