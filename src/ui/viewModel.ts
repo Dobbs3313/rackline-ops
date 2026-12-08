@@ -2,8 +2,10 @@ import {
   STATUS_COLORS,
   WORKLOAD_PALETTE,
   type AlertState,
+  type BackupMarker,
   type ClusterSnapshot,
   type ComponentState,
+  type DatastoreState,
   type Id,
   type LogLine,
   type Mode,
@@ -178,6 +180,75 @@ export interface OperationLogRowViewModel {
   icon: StatusIconKind;
   kind?: "command" | "output";
   shellPrompt?: string;
+  hostId?: string;
+  hostLabel?: string;
+  hostAccentColor?: string;
+  isRootPrompt?: boolean;
+}
+
+export interface ShellSessionInfo {
+  hostId: string;
+  hostLabel: string;
+  user?: string;
+  isRoot: boolean;
+  isDebugShell: boolean;
+  accentColor: string;
+}
+
+export interface TerminalHostSummary {
+  hostId: string;
+  label: string;
+  accentColor: string;
+  commandCount: number;
+  lineCount: number;
+  warningCount: number;
+  errorCount: number;
+  isActive: boolean;
+}
+
+export interface DatastoreMemberViewModel {
+  nodeId: Id;
+  name: string;
+  healthy: boolean;
+  isLeader: boolean;
+  removed: boolean;
+  statusKey: "healthy" | "unhealthy" | "removed";
+  statusLabel: string;
+  statusIcon: StatusIconKind;
+  statusColor: string;
+}
+
+export interface DatastoreViewModel {
+  kind: string;
+  quorum: DatastoreState["quorum"];
+  quorumLabel: string;
+  quorumShortLabel: string;
+  quorumIcon: StatusIconKind;
+  quorumColor: string;
+  healthyCount: number;
+  activeCount: number;
+  totalCount: number;
+  removedCount: number;
+  hasLeader: boolean;
+  leaderName?: string;
+  message?: string;
+  members: DatastoreMemberViewModel[];
+}
+
+export interface BackupMarkerViewModel {
+  id: Id;
+  label: string;
+  takenAtSimSeconds: number;
+  takenAtText: string;
+  version: string;
+  location: string;
+  isOffCluster: boolean;
+  usable: boolean;
+  reason?: string;
+  statusLabel: string;
+  statusIcon: StatusIconKind;
+  statusColor: string;
+  tooltipText: string;
 }
 
 export interface DebriefAvailabilityRow {
@@ -1034,8 +1105,184 @@ export function hasCommandLogLines(logLines: readonly LogLine[] | undefined): bo
   return Boolean(logLines?.some((line) => line.kind === "command"));
 }
 
-export function summarizeOperationLog(logLines: readonly LogLine[] | undefined): OperationLogRowViewModel[] {
+const HOST_ACCENT_PALETTE = [
+  "#38bdf8",
+  "#34d399",
+  "#f59e0b",
+  "#c084fc",
+  "#2dd4bf",
+  "#f472b6",
+  "#60a5fa",
+  "#a3e635",
+] as const;
+
+export function getHostAccentColor(hostId: string): string {
+  const key = hostId.trim().toLowerCase();
+  if (!key) return HOST_ACCENT_PALETTE[0];
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    hash = ((hash * 31) + key.charCodeAt(i)) >>> 0;
+  }
+  return HOST_ACCENT_PALETTE[hash % HOST_ACCENT_PALETTE.length] ?? HOST_ACCENT_PALETTE[0];
+}
+
+function inferTargetHostFromCommand(commandText: string, knownNodeIds?: readonly string[]): string | undefined {
+  const trimmed = commandText.trim();
+  if (!trimmed) return undefined;
+
+  // Pattern: `... node/<nodeName>` (e.g. `oc debug --as-root node/cp-0`)
+  const nodeRefMatch = /\bnode\/([a-zA-Z0-9][a-zA-Z0-9._-]*)\b/.exec(trimmed);
+  if (nodeRefMatch?.[1]) {
+    return nodeRefMatch[1];
+  }
+
+  // Pattern: `ssh [opts...] [user@]<host>`
+  const sshMatch = /\bssh\b\s+(.*)$/.exec(trimmed);
+  if (sshMatch?.[1]) {
+    const tokens = sshMatch[1].split(/\s+/);
+    let skipNext = false;
+    for (const tok of tokens) {
+      if (!tok) continue;
+      if (skipNext) {
+        skipNext = false;
+        continue;
+      }
+      if (/^-[iFlpoJbcDeLmnOQRSwW]$/.test(tok)) {
+        skipNext = true;
+        continue;
+      }
+      if (tok.startsWith("-")) continue;
+      const atIdx = tok.lastIndexOf("@");
+      const candidate = atIdx >= 0 ? tok.slice(atIdx + 1) : tok;
+      if (/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(candidate)) {
+        return candidate;
+      }
+      break;
+    }
+  }
+
+  // Generic pod/container exec/rsh targeting a known node id (e.g. `... rsh ... <prefix>-cp-0`)
+  if (knownNodeIds && knownNodeIds.length > 0 && /\b(?:rsh|exec|debug)\b/.test(trimmed)) {
+    const tokens = trimmed.split(/\s+/);
+    for (const nodeId of knownNodeIds) {
+      if (tokens.some((t) => t === nodeId || t.endsWith(`-${nodeId}`) || t.endsWith(`/${nodeId}`))) {
+        return nodeId;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+export function parseShellPrompt(
+  shellPrompt: string | undefined,
+  inheritedHostId?: string,
+): ShellSessionInfo | undefined {
+  if (!shellPrompt) return undefined;
+  const raw = shellPrompt.trim();
+  if (!raw) return undefined;
+
+  const isRoot = raw.endsWith("#");
+
+  // Bare debug / container / chroot shells (e.g. "sh-4.4#", "bash-5.1#", "#")
+  if (/^(?:(?:sh|bash|ash|dash|zsh)(?:-[0-9.]+)?[#$%>]|#)$/i.test(raw)) {
+    const hostId = inheritedHostId?.trim() || raw;
+    const hostLabel = inheritedHostId?.trim() ? `${inheritedHostId.trim()} (${raw})` : raw;
+    return {
+      hostId,
+      hostLabel,
+      isRoot,
+      isDebugShell: true,
+      accentColor: getHostAccentColor(hostId),
+    };
+  }
+
+  // Bare local/workstation prompt (e.g. "$", "%", ">")
+  if (/^[$%>]$/.test(raw)) {
+    const hostId = "workstation";
+    return {
+      hostId,
+      hostLabel: hostId,
+      isRoot: false,
+      isDebugShell: false,
+      accentColor: getHostAccentColor(hostId),
+    };
+  }
+
+  // Standard user@host prompts: "[core@cp-0 ~]$", "admin@cp-0:~$", "[root@cp-1 /]#"
+  const userHostMatch = /^\[?([a-zA-Z0-9._-]+)@([a-zA-Z0-9._-]+)(?:[:\s][^\]]*)?\]?\s*[#$%>]?\s*$/.exec(raw);
+  if (userHostMatch?.[1] && userHostMatch[2]) {
+    const user = userHostMatch[1];
+    const hostId = userHostMatch[2];
+    const hostLabel = isRoot && user !== "root" ? `${hostId} (#)` : hostId;
+    return {
+      hostId,
+      hostLabel,
+      user,
+      isRoot,
+      isDebugShell: false,
+      accentColor: getHostAccentColor(hostId),
+    };
+  }
+
+  // Host with sub-shell notation: "cp-0 (sh-4.4)#" or "cp-0:sh-4.4#"
+  const parenMatch = /^([a-zA-Z0-9][a-zA-Z0-9._-]*)\s*\(([^)]+)\)\s*[#$%>]?\s*$/.exec(raw);
+  if (parenMatch?.[1]) {
+    const hostId = parenMatch[1];
+    return {
+      hostId,
+      hostLabel: `${hostId} (${parenMatch[2]})`,
+      isRoot,
+      isDebugShell: isRoot,
+      accentColor: getHostAccentColor(hostId),
+    };
+  }
+
+  const colonMatch = /^([a-zA-Z0-9][a-zA-Z0-9._-]*):([^\s]*)\s*[#$%>]?\s*$/.exec(raw);
+  if (colonMatch?.[1]) {
+    const hostId = colonMatch[1];
+    const detail = colonMatch[2];
+    const isDebug = Boolean(detail && /^(?:sh|bash|ash|dash|zsh)/i.test(detail));
+    return {
+      hostId,
+      hostLabel: isDebug && detail ? `${hostId} (${detail})` : hostId,
+      isRoot,
+      isDebugShell: isDebug,
+      accentColor: getHostAccentColor(hostId),
+    };
+  }
+
+  // Simple host prompt: "workstation$", "[cp-0 ~]$", "cp-0#"
+  const simpleHostMatch = /^\[?([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\s+[^\]]*)?\]?\s*[#$%>]\s*$/.exec(raw);
+  if (simpleHostMatch?.[1]) {
+    const hostId = simpleHostMatch[1];
+    return {
+      hostId,
+      hostLabel: hostId,
+      isRoot,
+      isDebugShell: false,
+      accentColor: getHostAccentColor(hostId),
+    };
+  }
+
+  return {
+    hostId: raw,
+    hostLabel: raw,
+    isRoot,
+    isDebugShell: false,
+    accentColor: getHostAccentColor(raw),
+  };
+}
+
+export function summarizeOperationLog(
+  logLines: readonly LogLine[] | undefined,
+  knownNodeIds?: readonly string[],
+): OperationLogRowViewModel[] {
   if (!logLines || logLines.length === 0) return [];
+
+  let activeSession: ShellSessionInfo | undefined;
+  let pendingDebugHost: string | undefined;
+
   return logLines.map((line) => {
     const level = line.level ?? "info";
     const icon: StatusIconKind =
@@ -1051,8 +1298,226 @@ export function summarizeOperationLog(logLines: readonly LogLine[] | undefined):
     }
     if (line.shellPrompt !== undefined && line.shellPrompt.length > 0) {
       row.shellPrompt = line.shellPrompt;
+      const parsed = parseShellPrompt(line.shellPrompt, pendingDebugHost);
+      if (parsed) {
+        activeSession = parsed;
+      }
     }
+
+    if (activeSession) {
+      row.hostId = activeSession.hostId;
+      row.hostLabel = activeSession.hostLabel;
+      row.hostAccentColor = activeSession.accentColor;
+      row.isRootPrompt = activeSession.isRoot;
+    }
+
+    if (line.kind === "command") {
+      const cmdTrimmed = line.text.trim();
+      if (/^(?:exit|logout)\b/i.test(cmdTrimmed)) {
+        pendingDebugHost = undefined;
+      } else {
+        const inferred = inferTargetHostFromCommand(cmdTrimmed, knownNodeIds);
+        if (inferred) {
+          pendingDebugHost = inferred;
+        }
+      }
+    }
+
     return row;
+  });
+}
+
+export function summarizeTerminalSessions(
+  rows: readonly OperationLogRowViewModel[],
+  activeShellPrompt?: string,
+): TerminalHostSummary[] {
+  const byHost = new Map<string, TerminalHostSummary>();
+  let latestHostId: string | undefined;
+
+  for (const row of rows) {
+    if (!row.hostId) continue;
+    let entry = byHost.get(row.hostId);
+    if (!entry) {
+      entry = {
+        hostId: row.hostId,
+        label: row.hostId,
+        accentColor: row.hostAccentColor ?? getHostAccentColor(row.hostId),
+        commandCount: 0,
+        lineCount: 0,
+        warningCount: 0,
+        errorCount: 0,
+        isActive: false,
+      };
+      byHost.set(row.hostId, entry);
+    }
+    entry.lineCount++;
+    if (row.kind === "command") {
+      entry.commandCount++;
+      latestHostId = row.hostId;
+    }
+    if (row.level === "warning") entry.warningCount++;
+    if (row.level === "error") entry.errorCount++;
+  }
+
+  let activeHostId = latestHostId;
+  if (activeShellPrompt) {
+    const parsedActive = parseShellPrompt(activeShellPrompt, latestHostId);
+    if (parsedActive) {
+      activeHostId = parsedActive.hostId;
+      if (!byHost.has(parsedActive.hostId)) {
+        byHost.set(parsedActive.hostId, {
+          hostId: parsedActive.hostId,
+          label: parsedActive.hostId,
+          accentColor: parsedActive.accentColor,
+          commandCount: 0,
+          lineCount: 0,
+          warningCount: 0,
+          errorCount: 0,
+          isActive: true,
+        });
+      }
+    }
+  }
+
+  const summaries: TerminalHostSummary[] = [];
+  for (const entry of byHost.values()) {
+    summaries.push({
+      ...entry,
+      isActive: entry.hostId === activeHostId,
+    });
+  }
+  return summaries;
+}
+
+export function summarizeDatastore(datastore: DatastoreState | undefined): DatastoreViewModel | null {
+  if (!datastore) return null;
+
+  const members: DatastoreMemberViewModel[] = datastore.members.map((m) => {
+    const removed = Boolean(m.removed);
+    const statusKey: DatastoreMemberViewModel["statusKey"] = removed
+      ? "removed"
+      : m.healthy
+        ? "healthy"
+        : "unhealthy";
+    const statusLabel = removed ? "Removed" : m.healthy ? "Healthy" : "Unhealthy";
+    const statusIcon: StatusIconKind = removed ? "cordon" : m.healthy ? "check" : "error";
+    const statusColor = removed
+      ? "#94a3b8"
+      : m.healthy
+        ? STATUS_COLORS.newVersion
+        : STATUS_COLORS.failed;
+
+    return {
+      nodeId: m.nodeId,
+      name: m.name,
+      healthy: m.healthy,
+      isLeader: !removed && m.isLeader,
+      removed,
+      statusKey,
+      statusLabel,
+      statusIcon,
+      statusColor,
+    };
+  });
+
+  const totalCount = members.length;
+  const removedCount = members.filter((m) => m.removed).length;
+  const activeCount = totalCount - removedCount;
+  const healthyCount = members.filter((m) => !m.removed && m.healthy).length;
+  const denominator = activeCount > 0 ? activeCount : totalCount;
+  const leader = members.find((m) => m.isLeader);
+
+  let quorumLabel: string;
+  let quorumShortLabel: string;
+  let quorumIcon: StatusIconKind;
+  let quorumColor: string;
+
+  switch (datastore.quorum) {
+    case "healthy":
+      quorumLabel = `${healthyCount} of ${denominator}`;
+      quorumShortLabel = "Healthy";
+      quorumIcon = "check";
+      quorumColor = STATUS_COLORS.newVersion;
+      break;
+    case "no-tolerance":
+      quorumLabel = `${healthyCount} of ${denominator} — no failure tolerance`;
+      quorumShortLabel = "No failure tolerance";
+      quorumIcon = "warning";
+      quorumColor = STATUS_COLORS.cordoned;
+      break;
+    case "lost":
+      quorumLabel = `Quorum lost (${healthyCount} of ${denominator})`;
+      quorumShortLabel = "Quorum lost";
+      quorumIcon = "error";
+      quorumColor = STATUS_COLORS.failed;
+      break;
+  }
+
+  return {
+    kind: datastore.kind,
+    quorum: datastore.quorum,
+    quorumLabel,
+    quorumShortLabel,
+    quorumIcon,
+    quorumColor,
+    healthyCount,
+    activeCount,
+    totalCount,
+    removedCount,
+    hasLeader: Boolean(leader),
+    leaderName: leader?.name,
+    message: datastore.message?.trim() || undefined,
+    members,
+  };
+}
+
+export function formatBackupTime(takenAtSimSeconds: number): string {
+  if (!Number.isFinite(takenAtSimSeconds)) return "00:00:00";
+  if (takenAtSimSeconds < 0) {
+    return `-${formatDurationSince(Math.abs(takenAtSimSeconds))}`;
+  }
+  return formatClock(takenAtSimSeconds);
+}
+
+export function summarizeBackups(backups: readonly BackupMarker[] | undefined): BackupMarkerViewModel[] {
+  if (!backups || backups.length === 0) return [];
+
+  const sorted = [...backups].sort((a, b) => a.takenAtSimSeconds - b.takenAtSimSeconds);
+  return sorted.map((b) => {
+    const takenAtText = formatBackupTime(b.takenAtSimSeconds);
+    const isOffCluster = /\b(off[- ]?cluster|external|remote|s3|nfs|bastion|vault|storage)\b/i.test(
+      b.location,
+    );
+    const statusLabel = b.usable ? "Usable" : "Unusable";
+    const statusIcon: StatusIconKind = b.usable ? "check" : "warning";
+    const statusColor = b.usable ? STATUS_COLORS.newVersion : "#94a3b8";
+    const reason = b.reason?.trim() || undefined;
+    const tooltipParts = [
+      b.label,
+      `Version ${b.version}`,
+      b.location,
+      takenAtText,
+      statusLabel,
+    ];
+    if (reason) {
+      tooltipParts.push(reason);
+    }
+
+    return {
+      id: b.id,
+      label: b.label,
+      takenAtSimSeconds: b.takenAtSimSeconds,
+      takenAtText,
+      version: b.version,
+      location: b.location,
+      isOffCluster,
+      usable: b.usable,
+      reason,
+      statusLabel,
+      statusIcon,
+      statusColor,
+      tooltipText: tooltipParts.join(" · "),
+    };
   });
 }
 

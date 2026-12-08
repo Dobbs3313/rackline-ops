@@ -3,6 +3,7 @@ import { STATUS_COLORS, WORKLOAD_PALETTE, type ClusterSnapshot, type ScoreReport
 import {
   buildDebriefViewModel,
   extractTargetVersion,
+  formatBackupTime,
   formatClock,
   formatDrainLabel,
   formatDurationSince,
@@ -10,14 +11,18 @@ import {
   hasCommandLogLines,
   isComponentAtTargetVersion,
   normalizeVersion,
+  parseShellPrompt,
   partitionComponents,
   pluralize,
   resolveFollowForRun,
   resolveKeyAction,
   summarizeAlerts,
+  summarizeBackups,
   summarizeControlPlane,
+  summarizeDatastore,
   summarizeGroups,
   summarizeOperationLog,
+  summarizeTerminalSessions,
   summarizeWorkloads,
   toggleFollowState,
   turnFollowOffOnManualCamera,
@@ -856,5 +861,162 @@ describe("terminal log, command-picker keyboard, and per-node component view mod
     const osGroups = summarizeGroups(osSnap);
     expect(osGroups.every((g) => g.nodes.every((n) => n.components.length === 0))).toBe(true);
     expect(groupComponents(osSnap.components, osSnap.toVersion, osSnap.nodes)).toHaveLength(2);
+  });
+});
+
+describe("datastore quorum, backup markers, and per-host shell sessions", () => {
+  it("summarizes datastore quorum states (healthy, no-tolerance, lost) and removed/leader members", () => {
+    expect(summarizeDatastore(undefined)).toBeNull();
+
+    const healthy = summarizeDatastore({
+      kind: "etcd",
+      quorum: "healthy",
+      members: [
+        { nodeId: "cp-0", name: "etcd-cp-0", healthy: true, isLeader: true },
+        { nodeId: "cp-1", name: "etcd-cp-1", healthy: true, isLeader: false },
+        { nodeId: "cp-2", name: "etcd-cp-2", healthy: true, isLeader: false },
+      ],
+    })!;
+    expect(healthy.quorumLabel).toBe("3 of 3");
+    expect(healthy.quorumIcon).toBe("check");
+    expect(healthy.quorumColor).toBe(STATUS_COLORS.newVersion);
+    expect(healthy.leaderName).toBe("etcd-cp-0");
+    expect(healthy.members[0]!.isLeader).toBe(true);
+
+    const noTol = summarizeDatastore({
+      kind: "etcd",
+      quorum: "no-tolerance",
+      message: "2 of 3 members are available, cp-1 is unhealthy",
+      members: [
+        { nodeId: "cp-0", name: "cp-0", healthy: true, isLeader: true },
+        { nodeId: "cp-1", name: "cp-1", healthy: false, isLeader: false },
+        { nodeId: "cp-2", name: "cp-2", healthy: true, isLeader: false },
+      ],
+    })!;
+    expect(noTol.quorumLabel).toBe("2 of 3 — no failure tolerance");
+    expect(noTol.quorumIcon).toBe("warning");
+    expect(noTol.quorumColor).toBe(STATUS_COLORS.cordoned);
+    expect(noTol.message).toBe("2 of 3 members are available, cp-1 is unhealthy");
+    expect(noTol.members[1]!.statusKey).toBe("unhealthy");
+    expect(noTol.members[1]!.statusLabel).toBe("Unhealthy");
+
+    const removedAndLost = summarizeDatastore({
+      kind: "raft-store",
+      quorum: "lost",
+      members: [
+        { nodeId: "n-0", name: "n-0", healthy: true, isLeader: false },
+        { nodeId: "n-1", name: "n-1", healthy: false, isLeader: false },
+        { nodeId: "n-2", name: "n-2", healthy: false, isLeader: true, removed: true },
+      ],
+    })!;
+    expect(removedAndLost.kind).toBe("raft-store");
+    expect(removedAndLost.activeCount).toBe(2);
+    expect(removedAndLost.removedCount).toBe(1);
+    expect(removedAndLost.quorumLabel).toBe("Quorum lost (1 of 2)");
+    expect(removedAndLost.quorumIcon).toBe("error");
+    expect(removedAndLost.quorumColor).toBe(STATUS_COLORS.failed);
+    expect(removedAndLost.members[2]!.statusKey).toBe("removed");
+    expect(removedAndLost.members[2]!.isLeader).toBe(false);
+  });
+
+  it("formats backup timestamps and summarizes usable and unusable backup markers in chronological order", () => {
+    expect(formatBackupTime(-3600)).toBe("-1h 00m");
+    expect(formatBackupTime(-45)).toBe("-45s");
+    expect(formatBackupTime(0)).toBe("00:00:00");
+    expect(formatBackupTime(185)).toBe("00:03:05");
+
+    expect(summarizeBackups(undefined)).toEqual([]);
+    expect(summarizeBackups([])).toEqual([]);
+
+    const markers = summarizeBackups([
+      {
+        id: "b-new",
+        label: "snapshot_2026-12-07_190500.db",
+        takenAtSimSeconds: 300,
+        version: "4.22.24",
+        location: "off-cluster",
+        usable: true,
+      },
+      {
+        id: "b-old",
+        label: "snapshot_2026-12-06_080000.db",
+        takenAtSimSeconds: -86400,
+        version: "4.22.20",
+        location: "cp-0:/home/core/assets/backup",
+        usable: false,
+        reason: "taken on 4.22.20; restore needs the same z-stream",
+      },
+    ]);
+
+    expect(markers).toHaveLength(2);
+    expect(markers[0]!.id).toBe("b-old");
+    expect(markers[0]!.takenAtText).toBe("-24h 00m");
+    expect(markers[0]!.usable).toBe(false);
+    expect(markers[0]!.isOffCluster).toBe(false);
+    expect(markers[0]!.tooltipText).toContain("taken on 4.22.20; restore needs the same z-stream");
+
+    expect(markers[1]!.id).toBe("b-new");
+    expect(markers[1]!.takenAtText).toBe("00:05:00");
+    expect(markers[1]!.usable).toBe(true);
+    expect(markers[1]!.isOffCluster).toBe(true);
+    expect(markers[1]!.statusLabel).toBe("Usable");
+  });
+
+  it("parses per-host SSH and debug prompts and summarizes multi-host terminal sessions", () => {
+    expect(parseShellPrompt("[core@cp-0 ~]$")).toMatchObject({
+      hostId: "cp-0",
+      hostLabel: "cp-0",
+      user: "core",
+      isRoot: false,
+      isDebugShell: false,
+    });
+    expect(parseShellPrompt("admin@cp-1:~$")).toMatchObject({
+      hostId: "cp-1",
+      hostLabel: "cp-1",
+      user: "admin",
+      isRoot: false,
+    });
+    expect(parseShellPrompt("$")).toMatchObject({
+      hostId: "workstation",
+      hostLabel: "workstation",
+      isRoot: false,
+    });
+    expect(parseShellPrompt("sh-4.4#", "cp-0")).toMatchObject({
+      hostId: "cp-0",
+      hostLabel: "cp-0 (sh-4.4#)",
+      isRoot: true,
+      isDebugShell: true,
+    });
+    expect(parseShellPrompt("sh-4.4#")).toMatchObject({
+      hostId: "sh-4.4#",
+      hostLabel: "sh-4.4#",
+      isRoot: true,
+      isDebugShell: true,
+    });
+
+    const rows = summarizeOperationLog([
+      { at: 10, kind: "command", shellPrompt: "[admin@workstation ~]$", text: "oc debug --as-root node/cp-0" },
+      { at: 12, kind: "output", text: "Starting pod/cp-0-debug" },
+      { at: 15, kind: "command", shellPrompt: "sh-4.4#", text: "chroot /host" },
+      { at: 20, kind: "command", shellPrompt: "sh-4.4#", text: "/usr/local/bin/cluster-backup.sh /home/core/assets/backup" },
+      { at: 25, kind: "output", level: "warning", text: "high I/O warning" },
+      { at: 30, kind: "command", shellPrompt: "sh-4.4#", text: "exit" },
+      { at: 40, kind: "command", shellPrompt: "[core@cp-1 ~]$", text: "sudo -E /usr/local/bin/disable-etcd.sh" },
+      { at: 42, kind: "output", level: "error", text: "stopped etcd static pod" },
+    ]);
+
+    expect(rows[0]!.hostId).toBe("workstation");
+    expect(rows[1]!.hostId).toBe("workstation");
+    expect(rows[2]!.hostId).toBe("cp-0");
+    expect(rows[2]!.hostLabel).toBe("cp-0 (sh-4.4#)");
+    expect(rows[4]!.hostId).toBe("cp-0");
+    expect(rows[6]!.hostId).toBe("cp-1");
+    expect(rows[7]!.hostId).toBe("cp-1");
+
+    const sessions = summarizeTerminalSessions(rows, "[core@cp-2 ~]$");
+    expect(sessions.map((s) => s.hostId)).toEqual(["workstation", "cp-0", "cp-1", "cp-2"]);
+    expect(sessions[1]).toMatchObject({ hostId: "cp-0", commandCount: 3, warningCount: 1, errorCount: 0, isActive: false });
+    expect(sessions[2]).toMatchObject({ hostId: "cp-1", commandCount: 1, errorCount: 1, isActive: false });
+    expect(sessions[3]).toMatchObject({ hostId: "cp-2", commandCount: 0, isActive: true });
   });
 });
