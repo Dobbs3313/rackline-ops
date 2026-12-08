@@ -1336,6 +1336,7 @@ export interface CameraFramingOptions {
   hasGuestVms?: boolean;
   storageServerIds?: readonly Id[];
   storageBannerTopY?: number;
+  selfHealBannerTopY?: number;
   insets?: SafeViewportInsets;
 }
 
@@ -1566,6 +1567,9 @@ export function computePresetCameraFraming(
       box.min.y = Math.max(0.1, box.min.y - 0.30);
       box.max.z = Math.max(box.max.z, SERVER_FRONT_Z + 0.67);
     }
+    if (options?.selfHealBannerTopY !== undefined) {
+      box.max.y = Math.max(box.max.y, options.selfHealBannerTopY);
+    }
     return frameBoxInSafeViewport(box, aspect, insets, 4, 7, hasVms ? 1.02 : 1.04);
   }
 
@@ -1792,6 +1796,9 @@ export function computePresetCameraFraming(
 
   // For workers view, include the Pending pad alongside the occupied U range
   if (preset === "workers") {
+    if (options?.selfHealBannerTopY !== undefined) {
+      box.max.y = Math.max(box.max.y, options.selfHealBannerTopY);
+    }
     if (hasGuestVms && !hasVms) {
       box.min.y = Math.max(0.1, box.min.y - 0.30);
       box.max.z = Math.max(box.max.z, SERVER_FRONT_Z + 0.67);

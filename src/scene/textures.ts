@@ -31,6 +31,17 @@ import {
   type ResolvedDiskBay,
   type StorageCopyHealth,
 } from "./storage";
+import {
+  HEADROOM_USED_THRESHOLD,
+  SELF_HEAL_COLORS,
+  type CrashedPodBadgeInfo,
+  type LayerStripTone,
+  type RackAzCapacitySummary,
+  type ResolvedHostVisualState,
+  type SelfHealBannerVisual,
+  type TwoLayerStripState,
+  type VmSelfHealPlateInfo,
+} from "./selfHeal";
 
 function makeCanvas(width: number, height: number): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
@@ -553,6 +564,7 @@ export function drawHostPlate(
   zone?: string,
   vmCount = 0,
   isFaulted = false,
+  hostVisual?: ResolvedHostVisualState | null,
 ): void {
   const { ctx, canvas, texture } = target;
   const w = canvas.width;
@@ -561,17 +573,35 @@ export function drawHostPlate(
 
   ctx.clearRect(0, 0, w, h);
 
-  ctx.fillStyle = isFaulted ? "#290b0f" : "#0e1624";
+  const effectiveDead = hostVisual ? hostVisual.isDead : isFaulted;
+  const effectiveHa = Boolean(hostVisual?.isHaRestarting);
+  const effectiveRemoved = Boolean(hostVisual?.isRemoved);
+
+  ctx.fillStyle = effectiveRemoved
+    ? "#111622"
+    : effectiveDead
+      ? hostVisual?.power === "off"
+        ? "#0c0f16"
+        : "#290b0f"
+      : effectiveHa
+        ? "#082032"
+        : "#0e1624";
   roundRect(ctx, 2, 2, w - 4, h - 4, is1U ? 14 : 18);
   ctx.fill();
 
-  ctx.strokeStyle = isFaulted ? STATUS_COLORS.failed : "#38bdf8";
-  ctx.lineWidth = 4;
+  ctx.strokeStyle = effectiveRemoved
+    ? "#64748b"
+    : effectiveDead
+      ? STATUS_COLORS.failed
+      : effectiveHa
+        ? SELF_HEAL_COLORS.haHopBeam
+        : "#38bdf8";
+  ctx.lineWidth = effectiveDead || effectiveHa ? 5 : 4;
   ctx.stroke();
 
   const splitX = is1U ? Math.round(w * 0.48) : Math.round(w * 0.50);
   const nameFontPx = is1U ? 86 : 108;
-  ctx.fillStyle = "#ffffff";
+  ctx.fillStyle = effectiveDead || effectiveRemoved ? "#cbd5e1" : "#ffffff";
   ctx.font = `800 ${nameFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
@@ -582,17 +612,44 @@ export function drawHostPlate(
   const badgeW = w - badgeX - (is1U ? 10 : 12);
   const badgeH = h - badgeY * 2;
 
-  ctx.fillStyle = isFaulted ? "#450a0a" : "#15263d";
+  ctx.fillStyle = effectiveRemoved
+    ? "#1e293b"
+    : effectiveDead
+      ? "#450a0a"
+      : effectiveHa
+        ? "#0c4a6e"
+        : "#15263d";
   roundRect(ctx, badgeX, badgeY, badgeW, badgeH, is1U ? 12 : 16);
   ctx.fill();
 
-  ctx.strokeStyle = isFaulted ? STATUS_COLORS.failed : "#38bdf8";
+  ctx.strokeStyle = effectiveRemoved
+    ? "#64748b"
+    : effectiveDead
+      ? STATUS_COLORS.failed
+      : effectiveHa
+        ? "#7dd3fc"
+        : "#38bdf8";
   ctx.lineWidth = 3;
   ctx.stroke();
 
-  const label = zone ? `HOST · ${zone}` : vmCount > 0 ? `HOST · ${vmCount} VMs` : "HOST";
+  const label =
+    hostVisual && hostVisual.statusTag
+      ? effectiveDead && !effectiveRemoved
+        ? `✕ ${hostVisual.statusTag}`
+        : hostVisual.statusTag
+      : zone
+        ? `HOST · ${zone}`
+        : vmCount > 0
+          ? `HOST · ${vmCount} VMs`
+          : "HOST";
   const tagFontPx = is1U ? 66 : 74;
-  ctx.fillStyle = isFaulted ? "#fecaca" : "#bae6fd";
+  ctx.fillStyle = effectiveRemoved
+    ? "#cbd5e1"
+    : effectiveDead
+      ? "#fecaca"
+      : effectiveHa
+        ? "#e0f2fe"
+        : "#bae6fd";
   ctx.font = `800 ${tagFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
@@ -616,12 +673,28 @@ export function drawVmBlockPlate(
   lifecycle: NodeLifecycle,
   isFailed = false,
   compactForTrust = false,
+  selfHealInfo?: VmSelfHealPlateInfo | null,
 ): void {
   const { ctx, canvas, texture } = target;
   const w = canvas.width;
   const h = canvas.height;
 
   ctx.clearRect(0, 0, w, h);
+
+  if (selfHealInfo && !compactForTrust) {
+    drawSelfHealVmBlockPlate(
+      ctx,
+      w,
+      h,
+      name,
+      version,
+      isNewVersion,
+      lifecycle,
+      selfHealInfo,
+    );
+    texture.needsUpdate = true;
+    return;
+  }
 
   const isDimmed = lifecycle === "stopping" || lifecycle === "recreating";
   const isWorking =
@@ -3428,6 +3501,644 @@ export function drawRackStoragePill(
     ctx.textAlign = "right";
     ctx.fillText(`max ${pct}%`, w - 20, h * 0.52, 180);
   }
+
+  texture.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------------------
+// Self-healing scene textures (Lesson 9+, gated on selfHealing / hostStates / suspect / crashed)
+// ---------------------------------------------------------------------------
+
+function drawSelfHealVmBlockPlate(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  name: string,
+  version: string,
+  isNewVersion: boolean,
+  lifecycle: NodeLifecycle,
+  info: VmSelfHealPlateInfo,
+): void {
+  const isDead = info.mode === "dead";
+  const isEmptyRecreated = info.mode === "empty-recreated";
+  const isWorking = info.mode === "working";
+  const isDimmed = lifecycle === "stopping" || lifecycle === "recreating";
+
+  ctx.fillStyle = isDead
+    ? "#181a22"
+    : isEmptyRecreated
+      ? "#0a1e1c"
+      : isDimmed
+        ? "#0b111c"
+        : "#101929";
+  roundRect(ctx, 4, 4, w - 8, h - 8, 20);
+  ctx.fill();
+
+  ctx.save();
+  if (isEmptyRecreated) {
+    ctx.setLineDash([22, 12]);
+  }
+  ctx.strokeStyle = isDead
+    ? STATUS_COLORS.failed
+    : isEmptyRecreated
+      ? SELF_HEAL_COLORS.capEmptyRecreated
+      : isWorking
+        ? STATUS_COLORS.working
+        : info.capacity && info.capacity.tone === "critical"
+          ? STATUS_COLORS.failed
+          : info.capacity && info.capacity.tone === "tight"
+            ? SELF_HEAL_COLORS.capTight
+            : isNewVersion
+              ? STATUS_COLORS.newVersion
+              : "#475569";
+  ctx.lineWidth = isDead || isEmptyRecreated ? 12 : 10;
+  ctx.stroke();
+  ctx.restore();
+
+  // Status LED dot in top-right corner
+  const ledX = w - 42;
+  const ledY = 48;
+  ctx.beginPath();
+  ctx.arc(ledX, ledY, 17, 0, Math.PI * 2);
+  ctx.fillStyle = info.ledOff ? "#0f172a" : info.ledColorHex;
+  ctx.fill();
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = info.ledOff ? "#475569" : "#ffffff";
+  ctx.stroke();
+
+  // Top band: VM name
+  const nameFontPx =
+    name.length > 24 ? 116 : name.length > 16 ? 128 : 140;
+  ctx.fillStyle = isDead ? "#cbd5e1" : isDimmed ? "#94a3b8" : "#ffffff";
+  ctx.font = `800 ${nameFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(name, 26, 68, w - 102);
+
+  // Bottom band: dead badge, working badge, empty-recreated indicator, or per-cell capacity bar
+  const pillX = 20;
+  const pillY = 142;
+  const pillW = w - 40;
+  const pillH = 96;
+
+  if (isDead) {
+    ctx.fillStyle = "#5c1118";
+    roundRect(ctx, pillX, pillY, pillW, pillH, 14);
+    ctx.fill();
+    ctx.strokeStyle = STATUS_COLORS.failed;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    // Crisp red-white X glyph on left
+    const cx = pillX + 42;
+    const cy = pillY + pillH * 0.5;
+    ctx.fillStyle = STATUS_COLORS.failed;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 24, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 7;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(cx - 10, cy - 10);
+    ctx.lineTo(cx + 10, cy + 10);
+    ctx.moveTo(cx + 10, cy - 10);
+    ctx.lineTo(cx - 10, cy + 10);
+    ctx.stroke();
+
+    ctx.fillStyle = "#fee2e2";
+    ctx.font = "900 58px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(info.statusBadge, pillX + 76 + (pillW - 86) * 0.5, cy + 2, pillW - 96);
+    return;
+  }
+
+  if (isWorking) {
+    ctx.fillStyle = lifecycle === "recreating" ? "#0b253c" : "#251a05";
+    roundRect(ctx, pillX, pillY, pillW, pillH, 14);
+    ctx.fill();
+    ctx.strokeStyle = info.ledColorHex;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    ctx.fillStyle = lifecycle === "recreating" ? "#bae6fd" : "#fef08a";
+    ctx.font = "900 54px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(info.statusBadge, pillX + pillW * 0.5, pillY + pillH * 0.52, pillW - 24);
+    return;
+  }
+
+  if (info.capacity) {
+    const cap = info.capacity;
+    // Capacity bar container
+    ctx.fillStyle = isEmptyRecreated ? "#082420" : "#0b1220";
+    roundRect(ctx, pillX, pillY, pillW, pillH, 14);
+    ctx.fill();
+    ctx.strokeStyle = isEmptyRecreated ? SELF_HEAL_COLORS.capEmptyRecreated : "#334155";
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    // Inner fill bar
+    const barX = pillX + 12;
+    const barY = pillY + 12;
+    const barW = pillW - 24;
+    const barH = 34;
+    ctx.fillStyle = "#162033";
+    roundRect(ctx, barX, barY, barW, barH, 8);
+    ctx.fill();
+
+    if (cap.usedFraction > 0.005) {
+      const fillW = Math.max(12, Math.round(barW * cap.usedFraction));
+      ctx.fillStyle = cap.accentHex;
+      roundRect(ctx, barX, barY, fillW, barH, 8);
+      ctx.fill();
+    }
+
+    // 65% used (= 35% free headroom guideline) vertical tick
+    const tickX = barX + Math.round(barW * HEADROOM_USED_THRESHOLD);
+    ctx.strokeStyle = SELF_HEAL_COLORS.headroomMark;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(tickX, barY - 3);
+    ctx.lineTo(tickX, barY + barH + 3);
+    ctx.stroke();
+
+    // Numeric / status readout below bar
+    ctx.fillStyle = isEmptyRecreated
+      ? "#a7f3d0"
+      : cap.tone === "critical"
+        ? "#fecaca"
+        : cap.tone === "tight"
+          ? "#fde68a"
+          : "#e2e8f0";
+    ctx.font = "800 38px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(cap.barLabel, pillX + pillW * 0.5, pillY + 72, pillW - 24);
+    return;
+  }
+
+  // Non-worker VM: clean version badge pill
+  ctx.fillStyle = isNewVersion ? STATUS_COLORS.newVersion : STATUS_COLORS.oldVersion;
+  roundRect(ctx, pillX, pillY, pillW, pillH, 14);
+  ctx.fill();
+  ctx.fillStyle = "#040a14";
+  const verFontPx = version.length > 10 ? 68 : 78;
+  ctx.font = `800 ${verFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(version, pillX + pillW * 0.5, pillY + pillH * 0.52, pillW - 24);
+}
+
+export function createSuspectPodTexture(anisotropy: number): THREE.CanvasTexture {
+  const canvas = makeCanvas(128, 128);
+  const ctx = canvas.getContext("2d")!;
+
+  ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
+  ctx.fillRect(0, 0, 128, 128);
+
+  // Dashed hollow ghost border
+  ctx.save();
+  ctx.setLineDash([16, 10]);
+  ctx.strokeStyle = "#fde68a";
+  ctx.lineWidth = 10;
+  ctx.strokeRect(8, 8, 112, 112);
+  ctx.restore();
+
+  // Subtle ghost badge center
+  ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+  ctx.beginPath();
+  ctx.arc(64, 64, 30, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#cbd5e1";
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  ctx.fillStyle = "#fef08a";
+  ctx.font = "900 46px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("?", 64, 66);
+
+  return finalizeTexture(canvas, anisotropy);
+}
+
+export function createCrashedPodTexture(anisotropy: number): THREE.CanvasTexture {
+  const canvas = makeCanvas(128, 128);
+  const ctx = canvas.getContext("2d")!;
+
+  ctx.fillStyle = "#7f1d1d";
+  ctx.fillRect(0, 0, 128, 128);
+
+  // Diagonal hazard stripes
+  ctx.strokeStyle = "rgba(239, 68, 68, 0.45)";
+  ctx.lineWidth = 10;
+  for (let i = -128; i < 256; i += 28) {
+    ctx.beginPath();
+    ctx.moveTo(i, 128);
+    ctx.lineTo(i + 128, 0);
+    ctx.stroke();
+  }
+
+  // Crisp bright crimson outer border
+  ctx.strokeStyle = "#fca5a5";
+  ctx.lineWidth = 10;
+  ctx.strokeRect(5, 5, 118, 118);
+
+  // Dark center disc with crisp white X crash glyph
+  ctx.fillStyle = "rgba(28, 6, 10, 0.94)";
+  ctx.beginPath();
+  ctx.arc(64, 64, 38, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = STATUS_COLORS.failed;
+  ctx.lineWidth = 6;
+  ctx.stroke();
+
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 12;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(46, 46);
+  ctx.lineTo(82, 82);
+  ctx.moveTo(82, 46);
+  ctx.lineTo(46, 82);
+  ctx.stroke();
+
+  return finalizeTexture(canvas, anisotropy);
+}
+
+export function createCrashBadgeTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(448, 128);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawCrashBadge(
+  target: DynamicCanvasTexture,
+  badge: CrashedPodBadgeInfo,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.fillStyle = "#31090e";
+  roundRect(ctx, 4, 4, w - 8, h - 8, 16);
+  ctx.fill();
+
+  ctx.strokeStyle = STATUS_COLORS.failed;
+  ctx.lineWidth = 6;
+  ctx.stroke();
+
+  // Left red crash disc
+  ctx.fillStyle = STATUS_COLORS.failed;
+  ctx.beginPath();
+  ctx.arc(42, 46, 22, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 6;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(33, 37);
+  ctx.lineTo(51, 55);
+  ctx.moveTo(51, 37);
+  ctx.lineTo(33, 55);
+  ctx.stroke();
+
+  // Primary crash counter label
+  ctx.fillStyle = "#fee2e2";
+  ctx.font = "900 38px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(badge.label, 76, 40, w - 94);
+
+  // Backoff countdown sublabel
+  ctx.fillStyle = "#fde68a";
+  ctx.font = "800 32px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+  ctx.fillText(badge.sublabel, 76, 80, w - 94);
+
+  // Backoff progress bar along bottom edge
+  const barX = 18;
+  const barY = h - 22;
+  const barW = w - 36;
+  const barH = 10;
+  ctx.fillStyle = "#1c0a0d";
+  roundRect(ctx, barX, barY, barW, barH, 5);
+  ctx.fill();
+
+  if (badge.restartInSeconds !== null) {
+    const fillW = Math.max(8, Math.round(barW * Math.max(0, Math.min(1, badge.backoffProgress))));
+    ctx.fillStyle = "#fbbf24";
+    roundRect(ctx, barX, barY, fillW, barH, 5);
+    ctx.fill();
+  }
+
+  texture.needsUpdate = true;
+}
+
+function getLayerToneColor(tone: LayerStripTone): { dot: string; fg: string } {
+  switch (tone) {
+    case "healthy":
+      return { dot: "#22c55e", fg: "#bbf7d0" };
+    case "working":
+      return { dot: "#38bdf8", fg: "#e0f2fe" };
+    case "failed":
+      return { dot: STATUS_COLORS.failed, fg: "#fecaca" };
+    case "muted":
+      return { dot: "#94a3b8", fg: "#cbd5e1" };
+    case "warning":
+    default:
+      return { dot: "#f59e0b", fg: "#fef08a" };
+  }
+}
+
+export function createTwoLayerStripTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(768, 152);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawTwoLayerStrip(
+  target: DynamicCanvasTexture,
+  strip: TwoLayerStripState,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+  const boxH = 128;
+
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.fillStyle = "rgba(8, 14, 26, 0.96)";
+  roundRect(ctx, 4, 4, w - 8, boxH, 16);
+  ctx.fill();
+
+  const borderHex =
+    strip.layer2Tone === "failed" || strip.layer1Tone === "failed"
+      ? STATUS_COLORS.failed
+      : strip.layer2Tone === "working" || strip.layer1Tone === "working"
+        ? "#38bdf8"
+        : "#f59e0b";
+  ctx.strokeStyle = borderHex;
+  ctx.lineWidth = 6;
+  ctx.stroke();
+
+  // Pointer triangle toward the cell below
+  ctx.fillStyle = borderHex;
+  ctx.beginPath();
+  ctx.moveTo(w * 0.5 - 16, boxH + 4);
+  ctx.lineTo(w * 0.5 + 16, boxH + 4);
+  ctx.lineTo(w * 0.5, h - 2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Subtle divider between Layer 1 and Layer 2
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(18, 4 + boxH * 0.5);
+  ctx.lineTo(w - 18, 4 + boxH * 0.5);
+  ctx.stroke();
+
+  // Row 1: Workload / Instance layer
+  const t1 = getLayerToneColor(strip.layer1Tone);
+  ctx.fillStyle = t1.dot;
+  ctx.beginPath();
+  ctx.arc(32, 38, 11, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = t1.fg;
+  ctx.font = "800 36px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(strip.layer1Text, 56, 39, w - 76);
+
+  // Row 2: VM / Repairer layer
+  const t2 = getLayerToneColor(strip.layer2Tone);
+  ctx.fillStyle = t2.dot;
+  ctx.beginPath();
+  ctx.arc(32, 98, 11, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = t2.fg;
+  ctx.font = "800 36px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillText(strip.layer2Text, 56, 99, w - 76);
+
+  texture.needsUpdate = true;
+}
+
+export function createSelfHealBannerTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(1024, 152);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawSelfHealBanner(
+  target: DynamicCanvasTexture,
+  banner: SelfHealBannerVisual,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.fillStyle = banner.bgHex;
+  roundRect(ctx, 4, 4, w - 8, h - 8, 22);
+  ctx.fill();
+
+  ctx.strokeStyle = banner.borderHex;
+  ctx.lineWidth = banner.urgent ? 8 : 6;
+  ctx.stroke();
+
+  // Left status light circle
+  const cx = 64;
+  const cy = h * 0.5;
+  ctx.fillStyle = banner.accentHex;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 30, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  const glyph =
+    banner.state === "meltdown"
+      ? "!"
+      : banner.state === "disabled"
+        ? "—"
+        : banner.state === "blocked"
+          ? "||"
+          : banner.state === "scanning" || banner.state === "repairing"
+            ? "↻"
+            : "✓";
+  ctx.fillStyle = banner.state === "meltdown" ? "#ffffff" : "#07111a";
+  ctx.font = "900 38px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(glyph, cx, cy + 2);
+
+  // Top row: Name + State pill + optional meltdown ratio pill
+  const hasDetail = Boolean(banner.detail);
+  const topY = hasDetail ? 48 : h * 0.52;
+
+  ctx.fillStyle = "#f8fafc";
+  ctx.font = "900 44px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(banner.name, 114, topY, 440);
+
+  // State badge pill on right
+  const ratioW = banner.ratioLabel ? 196 : 0;
+  const statePillW = 228;
+  const statePillX = w - statePillW - ratioW - (ratioW > 0 ? 32 : 20);
+  const statePillY = hasDetail ? 18 : 34;
+  const statePillH = hasDetail ? 56 : 84;
+
+  ctx.fillStyle = banner.accentHex;
+  roundRect(ctx, statePillX, statePillY, statePillW, statePillH, 12);
+  ctx.fill();
+
+  ctx.fillStyle = banner.state === "meltdown" ? "#ffffff" : "#061018";
+  ctx.font = "900 34px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(
+    banner.stateLabel,
+    statePillX + statePillW * 0.5,
+    statePillY + statePillH * 0.53,
+    statePillW - 14,
+  );
+
+  if (banner.ratioLabel) {
+    const rx = w - ratioW - 20;
+    ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+    roundRect(ctx, rx, statePillY, ratioW, statePillH, 12);
+    ctx.fill();
+    ctx.strokeStyle = banner.borderHex;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "800 32px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(
+      banner.ratioLabel,
+      rx + ratioW * 0.5,
+      statePillY + statePillH * 0.53,
+      ratioW - 12,
+    );
+  }
+
+  // Subtitle detail (last alert / status)
+  if (hasDetail) {
+    ctx.fillStyle = banner.urgent ? "#fecaca" : "#cbd5e1";
+    ctx.font = "700 32px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(banner.detail, 114, 108, w - 140);
+  }
+
+  texture.needsUpdate = true;
+}
+
+export function createRackAzCapacityPillTexture(
+  anisotropy: number,
+): DynamicCanvasTexture {
+  const canvas = makeCanvas(640, 128);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawRackAzCapacityPill(
+  target: DynamicCanvasTexture,
+  summary: RackAzCapacitySummary,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const bg =
+    summary.tone === "offline"
+      ? "#310a10"
+      : summary.tone === "critical"
+        ? "#2a0c11"
+        : summary.tone === "tight"
+          ? "#231906"
+          : "#091c1a";
+  ctx.fillStyle = bg;
+  roundRect(ctx, 4, 4, w - 8, h - 8, 16);
+  ctx.fill();
+
+  ctx.strokeStyle = summary.accentHex;
+  ctx.lineWidth = 6;
+  ctx.stroke();
+
+  // Top line: AZ headline left + detail right
+  ctx.fillStyle = "#f8fafc";
+  ctx.font = "900 36px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(summary.headline, 22, 36, 300);
+
+  ctx.fillStyle = "#cbd5e1";
+  ctx.font = "700 28px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+  ctx.textAlign = "right";
+  ctx.fillText(summary.detail, w - 22, 36, 290);
+
+  // Bottom horizontal capacity bar with 65% used (= 35% free) guideline tick
+  const barX = 22;
+  const barY = 66;
+  const barW = w - 44;
+  const barH = 34;
+
+  ctx.fillStyle = "#111b2c";
+  roundRect(ctx, barX, barY, barW, barH, 8);
+  ctx.fill();
+
+  if (summary.healthyCells > 0 && summary.usedFraction > 0.005) {
+    const fillW = Math.max(12, Math.round(barW * summary.usedFraction));
+    ctx.fillStyle = summary.accentHex;
+    roundRect(ctx, barX, barY, fillW, barH, 8);
+    ctx.fill();
+  } else if (summary.healthyCells === 0) {
+    // Hatched offline pattern
+    ctx.save();
+    ctx.beginPath();
+    roundRect(ctx, barX, barY, barW, barH, 8);
+    ctx.clip();
+    ctx.strokeStyle = "rgba(239, 68, 68, 0.55)";
+    ctx.lineWidth = 8;
+    for (let x = barX - barH; x < barX + barW + barH; x += 24) {
+      ctx.beginPath();
+      ctx.moveTo(x, barY + barH);
+      ctx.lineTo(x + barH, barY);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 65% used / 35% free guideline tick + tiny crisp "35% free" mark
+  const tickX = barX + Math.round(barW * HEADROOM_USED_THRESHOLD);
+  ctx.strokeStyle = SELF_HEAL_COLORS.headroomMark;
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(tickX, barY - 4);
+  ctx.lineTo(tickX, barY + barH + 4);
+  ctx.stroke();
+
+  ctx.fillStyle = "#e2e8f0";
+  ctx.font = "800 20px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("35% free", tickX + 8, barY + barH * 0.52, barW - (tickX - barX) - 12);
 
   texture.needsUpdate = true;
 }
