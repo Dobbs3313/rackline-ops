@@ -3552,4 +3552,411 @@ describe("createUI", () => {
     expect(captionsBtn2.textContent).toContain("Captions: Compact");
     ui2.dispose();
   });
+
+  it("keeps Capacity panel hidden for lessons 1-9 snapshots without capacity fields", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    ui.update(makeSnapshot(), { playing: false, speed: 60, captionsOn: false, autoFollow: true });
+
+    const hudLayer = root.findAll((n) => n.classList.contains("hud-layer"))[0]!;
+    const capacityWrap = root.findAll((n) => n.classList.contains("capacity-panel"))[0]!;
+    expect(hudLayer.classList.contains("hud-has-capacity")).toBe(false);
+    expect(capacityWrap.classList.contains("ui-hidden")).toBe(true);
+    ui.dispose();
+  });
+
+  it("renders Capacity panel, hides unjoined servers until joined, polishes workload statuses, reuses terminal with admin@worker-6:~$, and supports capacity glossary terms", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "happy");
+
+    const baseCapacitySnapshot = makeSnapshot({
+      simSeconds: 3600,
+      platformId: "kubernetes",
+      platformName: "Kubernetes",
+      fromVersion: "v1.37.3",
+      toVersion: "v1.37.3",
+      clusterVersion: "v1.37.3",
+      stalled: false,
+      alerts: [],
+      vocabulary: {
+        node: "Node",
+        group: "NodeGroup",
+        component: "Control Plane",
+        drain: "Drain",
+        disruptionRule: "PodDisruptionBudget",
+        workloadInstance: "Pod",
+        operation: "Capacity",
+      },
+      components: [],
+      nodes: [
+        {
+          id: "cp-0",
+          name: "cp-0",
+          role: "control-plane",
+          groupId: "cp",
+          lifecycle: "ready",
+          schedulable: false,
+          version: "v1.37.3",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 8,
+          allocatedCpu: 2,
+          usedCpu: 0.8,
+          capacityMemoryGiB: 32,
+          allocatedMemoryGiB: 8,
+          usedMemoryGiB: 5,
+          taints: ["node-role.kubernetes.io/control-plane:NoSchedule"],
+        },
+        {
+          id: "worker-2",
+          name: "worker-2",
+          role: "worker",
+          groupId: "workers",
+          lifecycle: "ready",
+          schedulable: true,
+          version: "v1.37.3",
+          power: "on",
+          healthLed: "amber",
+          capacityCpu: 16,
+          allocatedCpu: 15.2,
+          usedCpu: 4,
+          capacityMemoryGiB: 128,
+          allocatedMemoryGiB: 48,
+          usedMemoryGiB: 127.8,
+          pressure: ["MemoryPressure"],
+          taints: ["node.kubernetes.io/memory-pressure:NoSchedule"],
+        },
+        {
+          id: "worker-6",
+          name: "worker-6",
+          role: "worker",
+          groupId: "workers",
+          lifecycle: "not-ready",
+          schedulable: false,
+          version: "v1.37.3",
+          power: "on",
+          healthLed: "off",
+          capacityCpu: 16,
+          allocatedCpu: 0,
+          usedCpu: 0,
+          capacityMemoryGiB: 128,
+          allocatedMemoryGiB: 0,
+          usedMemoryGiB: 0,
+          joined: false,
+        },
+      ],
+      groups: [
+        {
+          id: "cp",
+          name: "control-plane",
+          nodeIds: ["cp-0"],
+          paused: false,
+          maxUnavailable: 1,
+          updatedCount: 1,
+          updatingCount: 0,
+          degradedCount: 0,
+        },
+        {
+          id: "workers",
+          name: "workers",
+          nodeIds: ["worker-2", "worker-6"],
+          paused: false,
+          maxUnavailable: 1,
+          updatedCount: 1,
+          updatingCount: 0,
+          degradedCount: 0,
+        },
+      ],
+      workloads: [
+        {
+          id: "web",
+          name: "web-frontend",
+          kind: "app",
+          controller: "Deployment",
+          replicas: 10,
+          cpuPerReplica: 2,
+          memoryPerReplicaGiB: 4,
+          colorIndex: 0,
+          availableReplicas: 8,
+          resources: {
+            namespace: "shop",
+            cpuLimitPerReplica: 4,
+            memoryLimitPerReplicaGiB: 8,
+            cpuUsagePerReplica: 2.8,
+            memoryUsagePerReplicaGiB: 2.5,
+            qosClass: "Burstable",
+            priorityClassName: "business-critical",
+            priority: 100000,
+          },
+          hpa: {
+            minReplicas: 3,
+            maxReplicas: 10,
+            targetCpuUtilizationPercent: 70,
+            currentCpuUtilizationPercent: 140,
+            desiredReplicas: 14,
+            limitedReason: "TooManyReplicas",
+          },
+        },
+        {
+          id: "img",
+          name: "image-resizer",
+          kind: "app",
+          controller: "Deployment",
+          replicas: 1,
+          cpuPerReplica: 0,
+          memoryPerReplicaGiB: 0.5,
+          colorIndex: 2,
+          availableReplicas: 0,
+          resources: {
+            namespace: "media",
+            memoryLimitPerReplicaGiB: 1,
+            cpuUsagePerReplica: 0.2,
+            memoryUsagePerReplicaGiB: 1,
+            qosClass: "Burstable",
+            priority: 0,
+          },
+        },
+      ],
+      pods: [
+        {
+          id: "web-9",
+          workloadId: "web",
+          nodeId: null,
+          phase: "pending",
+          reason: "0/9 nodes are available: 3 node(s) had untolerated taint(s), 6 Insufficient cpu.",
+          nominatedNodeId: "worker-2",
+        },
+        {
+          id: "img-0",
+          workloadId: "img",
+          nodeId: "worker-2",
+          phase: "crashed",
+          statusText: "CrashLoopBackOff",
+          lastTerminationReason: "OOMKilled",
+          crashCount: 3,
+          restartAtSimSeconds: 3640,
+        },
+      ],
+      capacity: {
+        failedPods: [
+          {
+            id: "ev-1",
+            name: "image-resizer-old-k2x8p",
+            namespace: "media",
+            workloadId: "img",
+            nodeId: "worker-2",
+            reason: "Evicted",
+            message: "The node was low on resource: memory. Threshold quantity: 100Mi, available: 91236Ki.",
+            atSimSeconds: 3550,
+          },
+        ],
+        priorityClasses: [
+          { name: "system-node-critical", value: 2000001000, builtIn: true },
+          { name: "business-critical", value: 100000, globalDefault: true },
+          { name: "batch-low", value: -10, preemptionPolicy: "Never" },
+        ],
+        quotas: [
+          {
+            namespace: "reports",
+            name: "reports-quota",
+            hard: { "requests.cpu": "8", "requests.memory": "32Gi" },
+            used: { "requests.cpu": "8", "requests.memory": "24Gi" },
+            usedFraction: { "requests.cpu": 1, "requests.memory": 0.75 },
+          },
+        ],
+        limitRanges: [
+          {
+            namespace: "reports",
+            name: "reports-limits",
+            defaultRequest: { cpu: "250m", memory: "512Mi" },
+            default: { cpu: "1", memory: "1Gi" },
+          },
+        ],
+        joinTokens: [
+          { id: "old123", expiresAtSimSeconds: 100, expired: true },
+          { id: "new456", expiresAtSimSeconds: 3600 + 86400, expired: false },
+          { id: "inf789", expiresAtSimSeconds: null, expired: false },
+        ],
+      },
+      caption: {
+        title: "Idle CPUs, full requests",
+        body: "The scheduler checks requests, not actual CPU usage.",
+        term: { word: "Requests", meaning: "Minimum CPU/memory reserved for scheduling." },
+      },
+      operationLog: [
+        { at: 3580, kind: "command", shellPrompt: "admin@cp-0:~$", text: "kubeadm token create --print-join-command" },
+        { at: 3581, kind: "output", text: "kubeadm join api.cluster.example:6443 --token new456.0123456789abcdef --discovery-token-ca-cert-hash sha256:aaaa" },
+      ],
+      pendingDecision: {
+        id: "join-worker-6",
+        prompt: "Join worker-6 to the cluster",
+        style: "command",
+        shellPrompt: "admin@worker-6:~$",
+        options: [
+          { id: "opt-join", label: "sudo kubeadm join api.cluster.example:6443 --token new456.0123456789abcdef --discovery-token-ca-cert-hash sha256:aaaa" },
+        ],
+      },
+    });
+
+    ui.update(baseCapacitySnapshot, { playing: false, speed: 60, captionsOn: true, autoFollow: true });
+
+    const hudLayer = root.findAll((n) => n.classList.contains("hud-layer"))[0]!;
+    const capacityWrap = root.findAll((n) => n.classList.contains("capacity-panel"))[0]!;
+    expect(hudLayer.classList.contains("hud-has-capacity")).toBe(true);
+    expect(capacityWrap.classList.contains("ui-hidden")).toBe(false);
+
+    // Unjoined worker-6 MUST be hidden from Capacity panel nodes and right-panel groups
+    const capNodeRows = capacityWrap.findAll((n) => n.attributes.has("data-capacity-node"));
+    expect(capNodeRows.map((n) => n.getAttribute("data-capacity-node"))).toEqual(["worker-2", "cp-0"]);
+    const rightGroupsSection = root.findAll((n) => n.classList.contains("hud-groups-section"))[0]!;
+    expect(rightGroupsSection.textContent).not.toContain("worker-6");
+
+    // Verify idle-but-full gap, MemoryPressure, taints, Pending + nominatedNode, HPA, Evicted, Quota, LimitRange, PriorityClasses, Join Tokens
+    const capText = capacityWrap.textContent;
+    expect(capText).toContain("Req/Use gap +70%");
+    expect(capText).toContain("Req 95%");
+    expect(capText).toContain("Use 25%");
+    expect(capText).toContain("MemoryPressure");
+    expect(capText).toContain("node.kubernetes.io/memory-pressure:NoSchedule");
+    expect(capText).toContain("Nominated node: worker-2");
+    expect(capText).toContain("Insufficient cpu");
+    expect(capText).toContain("cpu: 140%/70%");
+    expect(capText).toContain("ScalingLimited: TooManyReplicas");
+    expect(capText).toContain("image-resizer-old-k2x8p");
+    expect(capText).toContain("Evicted");
+    expect(capText).toContain("reports / reports-quota");
+    expect(capText).toContain("8 / 8 (100%)");
+    expect(capText).toContain("defaultRequest: cpu=250m, memory=512Mi");
+    expect(capText).toContain("system-node-critical");
+    expect(capText).toContain("globalDefault");
+    expect(capText).toContain("old123");
+    expect(capText).toContain("expired");
+    expect(capText).toContain("new456");
+    expect(capText).toContain("24h 00m");
+    expect(capText).toContain("inf789");
+    expect(capText).toContain("<forever>");
+
+    // Glossary inside Capacity panel is collapsed by default and expands on click
+    expect(capacityWrap.findAll((n) => n.attributes.has("data-glossary-entry"))).toHaveLength(0);
+    const glossaryToggle = capacityWrap.findAll(
+      (n) => n.getAttribute("data-capacity-toggle") === "glossaryCollapsed",
+    )[0]!;
+    glossaryToggle.click();
+    const glossaryEntries = capacityWrap.findAll((n) => n.attributes.has("data-glossary-entry"));
+    expect(glossaryEntries.length).toBe(9);
+    expect(capacityWrap.textContent).toContain("Bootstrap token");
+    expect(capacityWrap.textContent).toContain("QoS class");
+
+    // Right-panel Workloads shows CrashLoopBackOff, OOMKilled, restart countdown, QoS, priorityClassName, HPA, nominatedNode
+    const workloadsWrap = root.findAll((n) => n.classList.contains("hud-workloads-section"))[0]!;
+    expect(workloadsWrap.textContent).toContain("CrashLoopBackOff");
+    expect(workloadsWrap.textContent).toContain("last: OOMKilled");
+    expect(workloadsWrap.textContent).toContain("restarts: 3");
+    expect(workloadsWrap.textContent).toContain("restart in 40s");
+    expect(workloadsWrap.textContent).toContain("Burstable");
+    expect(workloadsWrap.textContent).toContain("business-critical (100000)");
+    expect(workloadsWrap.textContent).toContain("nominated → worker-2");
+
+    // Command decision with admin@worker-6:~$ auto-opens terminal in challenge mode & renders prompt
+    const opLogPanel = root.findAll((n) => n.classList.contains("op-log-panel"))[0]!;
+    expect(opLogPanel.classList.contains("op-log-expanded")).toBe(true);
+    expect(hudLayer.classList.contains("hud-terminal-open")).toBe(true);
+    const decisionDialog = root.findAll((n) => n.classList.contains("decision-dialog"))[0]!;
+    expect(decisionDialog.classList.contains("decision-dialog-command")).toBe(true);
+    expect(decisionDialog.textContent).toContain("admin@worker-6:~$");
+    expect(decisionDialog.textContent).toContain("worker-6");
+
+    // Compact workload pending badge shows concise reason (not full 200-char FitError) with full reason in tooltip
+    const pendingBadge = workloadsWrap.findAll((n) => n.classList.contains("workload-phase-pending"))[0]!;
+    expect(pendingBadge.textContent).toBe("1 pending (Insufficient cpu)");
+    expect(pendingBadge.title).toContain("0/9 nodes are available");
+
+    // Caption glossary chip displays capacity term cleanly when captions are turned on
+    fakeDoc.dispatchKey({ key: "c" });
+    const glossaryChip = root.findAll((n) => n.classList.contains("caption-glossary-chip"))[0]!;
+    expect(glossaryChip.getAttribute("data-glossary-term")).toBe("Requests");
+    expect(glossaryChip.textContent).toContain("Glossary · Requests");
+
+    // Once worker-6 joins, it appears in both Capacity panel and right-panel groups
+    const afterJoin = makeSnapshot({
+      ...baseCapacitySnapshot,
+      pendingDecision: undefined,
+      nodes: baseCapacitySnapshot.nodes.map((n) =>
+        n.id === "worker-6"
+          ? { ...n, joined: true, lifecycle: "ready" as const, schedulable: true, healthLed: "green" as const }
+          : n,
+      ),
+    });
+    ui.update(afterJoin, { playing: false, speed: 60, captionsOn: true, autoFollow: true });
+    const capNodesAfter = capacityWrap.findAll((n) => n.attributes.has("data-capacity-node"));
+    expect(capNodesAfter.map((n) => n.getAttribute("data-capacity-node"))).toContain("worker-6");
+    expect(rightGroupsSection.textContent).toContain("worker-6");
+    // Terminal auto-collapses again after command decision is answered
+    expect(opLogPanel.classList.contains("op-log-collapsed")).toBe(true);
+    expect(hudLayer.classList.contains("hud-terminal-open")).toBe(false);
+
+    // Unjoined spare server with healthLed "off" and lifecycle "not-ready" does NOT turn right panel dot amber/red
+    const healthyWithUnjoined = makeSnapshot({
+      ...baseCapacitySnapshot,
+      pendingDecision: undefined,
+      pods: [],
+      capacity: { failedPods: [], priorityClasses: [], quotas: [], limitRanges: [], joinTokens: [] },
+      nodes: [
+        {
+          id: "worker-2",
+          name: "worker-2",
+          role: "worker",
+          groupId: "workers",
+          lifecycle: "ready",
+          schedulable: true,
+          version: "v1.37.3",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 16,
+          allocatedCpu: 6,
+          usedCpu: 4,
+          capacityMemoryGiB: 128,
+          allocatedMemoryGiB: 32,
+          usedMemoryGiB: 24,
+        },
+        {
+          id: "worker-6",
+          name: "worker-6",
+          role: "worker",
+          groupId: "workers",
+          lifecycle: "not-ready",
+          schedulable: false,
+          version: "v1.37.3",
+          power: "on",
+          healthLed: "off",
+          capacityCpu: 16,
+          allocatedCpu: 0,
+          usedCpu: 0,
+          joined: false,
+        },
+      ],
+      groups: [
+        {
+          id: "workers",
+          name: "workers",
+          nodeIds: ["worker-2", "worker-6"],
+          paused: false,
+          maxUnavailable: 1,
+          updatedCount: 1,
+          updatingCount: 0,
+          degradedCount: 0,
+        },
+      ],
+    });
+    ui.update(healthyWithUnjoined, { playing: false, speed: 60, captionsOn: true, autoFollow: true });
+    const rightDot = root.findAll((n) => n.classList.contains("hud-panel-right"))[0]!
+      .findAll((n) => n.classList.contains("hud-panel-status-dot"))[0]!;
+    expect(rightDot.getAttribute("data-status")).toBe("ok");
+
+    ui.dispose();
+  });
 });
