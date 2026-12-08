@@ -112,6 +112,10 @@ function formatSimEventSummary(event: SimEvent, vocab?: PlatformVocabulary): str
       return `Decision required: ${event.decision.prompt}`;
     case "caption":
       return `Narration: ${event.caption.title}`;
+    case "cluster-restored":
+      return event.removedWorkloadIds.length > 0
+        ? `Restored from backup ${event.backupId}; gone (created after it): ${event.removedWorkloadIds.join(", ")}`
+        : `Restored from backup ${event.backupId}`;
     case "finished":
       return event.success ? `${opLabel} finished successfully` : `${opLabel} finished with faults`;
   }

@@ -302,6 +302,8 @@ export type SimEvent =
   | { type: "group-updated"; at: number; groupId: Id }
   | { type: "decision-required"; at: number; decision: Decision }
   | { type: "caption"; at: number; caption: Caption }
+  /** A restore rewound the cluster to a backup: workloads created after it are gone. */
+  | { type: "cluster-restored"; at: number; backupId: Id; removedWorkloadIds: Id[] }
   | { type: "finished"; at: number; success: boolean };
 
 // ---------------------------------------------------------------------------
