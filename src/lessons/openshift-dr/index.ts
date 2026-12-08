@@ -9,6 +9,27 @@ export const OPENSHIFT_DR_LESSON: LessonDefinition = {
     "Back up etcd, replace a failed bare-metal control-plane node over Redfish BMC, recover from " +
     "quorum loss with quorum-restore.sh, and restore to an earlier state with cluster-restore.sh (4.22 procedures).",
   available: true,
+  catalog: {
+    platform: "OpenShift",
+    activity: "disaster-recovery",
+    level: "Advanced",
+    minutes: 2,
+    objectives: [
+      "Take a valid etcd backup with cluster-backup.sh on one control-plane node, store both files off-cluster, and respect the same-z-stream and 24-hour rules",
+      "Read 3-member etcd quorum state, etcd alerts, and EtcdMembersAvailable to choose the right recovery path",
+      "Replace a single failed bare-metal control-plane node using member removal, quorum guard toggle, and BareMetalHost re-provisioning over Redfish",
+      "Choose between quorum restoration (quorum-restore.sh, no backup) and cluster restore (cluster-restore.sh, last resort, PersistentVolumes not included)",
+      "Verify recovery completion with oc adm wait-for-stable-cluster and avoid destructive backup and procedure traps",
+    ],
+    skills: [
+      "etcd",
+      "Quorum",
+      "cluster-backup.sh",
+      "quorum-restore.sh",
+      "cluster-restore.sh",
+      "BareMetalHost",
+    ],
+  },
   scenarios: [
     {
       id: "routine-backup",

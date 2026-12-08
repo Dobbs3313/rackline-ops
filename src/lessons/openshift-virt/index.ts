@@ -9,6 +9,28 @@ export const OPENSHIFT_VIRT_LESSON: LessonDefinition = {
     "Upgrade a bare-metal OpenShift 4.21 → 4.22.24 cluster running containers and 14 VMs side by side: " +
     "live migration on drains, eviction strategies, spare memory math, non-converging VMs, OpenShift Virtualization 4.22.9 workload updates, and hands-on node maintenance.",
   available: true,
+  catalog: {
+    platform: "OpenShift",
+    activity: "virtualization",
+    level: "Intermediate",
+    minutes: 4,
+    objectives: [
+      "See how VMs run inside virt-launcher pods and live-migrate on node drains while container pods evict and restart",
+      "Check live-migration requirements (RWX storage, spare memory, compatible CPUs, migratable network) and spot non-migratable VMs before starting",
+      "Compare VM eviction strategies (LiveMigrate, LiveMigrateIfPossible, None) and identify which configurations block drains",
+      "Account for VM drain limits (2 per node, 5 per cluster), spare-memory math, and why raising maxUnavailable stalls migrations",
+      "Follow the update order (OpenShift first, then OpenShift Virtualization) and the second workload-update migration wave for virt-launcher",
+      "Operate VMs during maintenance with virtctl migrate, migrate-cancel, oc get vmim, oc adm drain, and the 4.22 versioned HyperConverged resource",
+    ],
+    skills: [
+      "Live migration",
+      "virt-launcher",
+      "Eviction strategies",
+      "RWX vs RWO storage",
+      "MigrationPolicy",
+      "virtctl",
+    ],
+  },
   scenarios: [
     {
       id: "happy-path",

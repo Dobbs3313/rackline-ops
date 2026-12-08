@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
+    <title>Artwork Gallery — Rackline Ops</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #070b12;
+        --surface: #0d1422;
+        --surface-2: #121c2e;
+        --border: rgba(148, 163, 184, 0.22);
+        --text: #f8fafc;
+        --text-2: #cbd5e1;
+        --muted: #94a3b8;
+        --accent: #5b8def;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        line-height: 1.45;
+      }
+
+      .gallery-bar {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 24px;
+        background: rgba(10, 15, 25, 0.94);
+        border-bottom: 1px solid var(--border);
+        backdrop-filter: blur(8px);
+      }
+
+      .gallery-title {
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+      }
+
+      .gallery-title h1 {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 800;
+        letter-spacing: -0.01em;
+      }
+
+      .gallery-title span {
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .gallery-controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .gallery-btn {
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text-2);
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        padding: 5px 11px;
+        cursor: pointer;
+      }
+
+      .gallery-btn:hover {
+        border-color: rgba(148, 163, 184, 0.45);
+        color: var(--text);
+      }
+
+      .gallery-btn.active {
+        background: #2563eb;
+        border-color: #60a5fa;
+        color: #ffffff;
+      }
+
+      .gallery-main {
+        max-width: 1440px;
+        margin: 0 auto;
+        padding: 24px;
+        display: flex;
+        flex-direction: column;
+        gap: 36px;
+      }
+
+      .gallery-section h2 {
+        margin: 0 0 6px;
+        font-size: 20px;
+        font-weight: 700;
+      }
+
+      .gallery-section-desc {
+        margin: 0 0 18px;
+        font-size: 14px;
+        color: var(--muted);
+      }
+
+      .card-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(380px, 420px));
+        gap: 20px;
+      }
+
+      .art-card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .art-card-media {
+        width: 100%;
+        aspect-ratio: 16 / 9;
+        background: #060910;
+        overflow: hidden;
+      }
+
+      .art-card-media svg,
+      .header-preview-media svg {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+
+      .art-card-body {
+        padding: 12px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .art-card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .art-card-title {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 700;
+      }
+
+      .art-chip {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+        color: var(--text-2);
+        background: rgba(30, 41, 59, 0.9);
+        border: 1px solid var(--border);
+        white-space: nowrap;
+      }
+
+      .art-alt {
+        margin: 0;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .header-stack {
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+      }
+
+      .header-preview {
+        display: grid;
+        grid-template-columns: minmax(440px, 680px) minmax(0, 1fr);
+        align-items: stretch;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        overflow: hidden;
+      }
+
+      .header-preview-media {
+        width: 100%;
+        aspect-ratio: 16 / 9;
+        background: #060910;
+        overflow: hidden;
+      }
+
+      .header-preview-info {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 10px;
+        padding: 24px 28px;
+        border-left: 1px solid var(--border);
+      }
+
+      .header-preview-title {
+        margin: 0;
+        font-size: 24px;
+        font-weight: 800;
+        line-height: 1.2;
+      }
+
+      .header-preview-meta {
+        font-size: 14px;
+        color: var(--text-2);
+        max-width: 56ch;
+      }
+
+      @media (max-width: 960px) {
+        .header-preview {
+          grid-template-columns: 1fr;
+        }
+        .header-preview-info {
+          border-left: none;
+          border-top: 1px solid var(--border);
+        }
+      }
+
+      .matrix-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(220px, 1fr));
+        gap: 14px;
+      }
+
+      @media (max-width: 1100px) {
+        .matrix-grid {
+          grid-template-columns: repeat(2, minmax(220px, 1fr));
+        }
+      }
+
+      .hidden {
+        display: none !important;
+      }
+
+      .status-pill {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        color: #86efac;
+        padding: 3px 9px;
+        border-radius: 999px;
+        background: rgba(20, 83, 45, 0.35);
+        border: 1px solid rgba(59, 201, 138, 0.4);
+      }
+    </style>
+  </head>
+  <body>
+    <header class="gallery-bar">
+      <div class="gallery-title">
+        <h1>Rackline Ops — Artwork Review Gallery</h1>
+        <span>Logo-free isometric SVG artwork (16:9, dark theme)</span>
+      </div>
+      <div class="gallery-controls">
+        <button type="button" class="gallery-btn active" data-view="all">All views</button>
+        <button type="button" class="gallery-btn" data-view="cards">Lesson cards</button>
+        <button type="button" class="gallery-btn" data-view="headers">Lesson headers</button>
+        <button type="button" class="gallery-btn" data-view="matrix">Platform × Activity matrix</button>
+        <span id="defs-audit" class="status-pill">Checking IDs…</span>
+      </div>
+    </header>
+
+    <main class="gallery-main">
+      <section class="gallery-section" id="section-cards">
+        <h2>Lesson Artwork — Card Size (~420×236)</h2>
+        <p class="gallery-section-desc">
+          Every current lesson, upcoming Lesson 7 (networking), and missing-catalog fallbacks rendered at card size.
+        </p>
+        <div class="card-grid" id="lesson-cards-grid"></div>
+      </section>
+
+      <section class="gallery-section" id="section-headers">
+        <h2>Lesson Artwork — Lesson-Header Size (16:9 side-by-side)</h2>
+        <p class="gallery-section-desc">
+          Large unclipped 16:9 header previews (~680×382) paired with lesson title and alt description.
+        </p>
+        <div class="header-stack" id="lesson-headers-stack"></div>
+      </section>
+
+      <section class="gallery-section" id="section-matrix">
+        <h2>Full Platform × Activity Matrix (4 × 6 = 24)</h2>
+        <p class="gallery-section-desc">
+          Every platform motif (OpenShift, Cloud Foundry, Kubernetes, Unknown fallback) crossed with every LessonActivity.
+        </p>
+        <div class="matrix-grid" id="matrix-grid"></div>
+      </section>
+    </main>
+
+    <script type="module" src="/src/ui/art/gallery.ts"></script>
+  </body>
+</html>

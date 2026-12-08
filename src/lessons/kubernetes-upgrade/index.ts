@@ -9,6 +9,26 @@ export const KUBERNETES_UPGRADE_LESSON: LessonDefinition = {
     "Upgrade an upstream Kubernetes kubeadm cluster on Ubuntu by hand (1.36.7 → 1.37.3): etcd backup, " +
     "pkgs.k8s.io apt repo switch, kubeadm upgrade apply/node, static Pods, cordon & drain, kubelet restart (no reboot).",
   available: true,
+  catalog: {
+    platform: "Kubernetes",
+    activity: "upgrade",
+    level: "Intermediate",
+    minutes: 15,
+    objectives: [
+      "Run a manual kubeadm minor upgrade in order: etcd backup, apt repo switch, first control plane (upgrade apply), remaining control planes (upgrade node), then workers",
+      "Apply version-skew rules: kubelet never newer than apiserver, apiservers within one minor, no skipping minors, and addons on the last control plane",
+      "Understand what kubeadm upgrade apply does: static Pod upgrades (etcd first), /etc/kubernetes/tmp backups, automatic rollback, certificate renewal, and no OS reboot",
+      "Fix real upgrade errors: wrong apt repo, minor skips, PDB/DaemonSet/emptyDir drain blocks, failed control-plane components, and broken kubelet starts",
+    ],
+    skills: [
+      "kubeadm",
+      "Static Pods",
+      "Version skew",
+      "Drains",
+      "PodDisruptionBudgets",
+      "etcd",
+    ],
+  },
   scenarios: [
     {
       id: "happy-path",

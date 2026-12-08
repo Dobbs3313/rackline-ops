@@ -9,6 +9,27 @@ export const OPENSHIFT_UPGRADE_LESSON: LessonDefinition = {
     "Watch and operate a full bare-metal OpenShift minor upgrade (4.21 → 4.22): CVO runlevels, " +
     "concurrent master and worker pool rollouts, PDB drains, hardware faults, canary pools, and Control Plane Only updates.",
   available: true,
+  catalog: {
+    platform: "OpenShift",
+    activity: "upgrade",
+    level: "Introductory",
+    minutes: 8,
+    objectives: [
+      "Run pre-checks: valid channel path without skipping minors, healthy ClusterOperators, unpaused pools, and an etcd backup",
+      "Follow CVO manifest extraction and ClusterOperator updates by runlevel, with machine-config updating last",
+      "Track concurrent master and worker MachineConfigPool rollouts and why ClusterVersion completes when masters finish",
+      "Trace each bare-metal node through cordon, PDB-respecting drain, OS write, reboot, POST, and uncordon",
+      "Resolve blocked PDB drains, spare-capacity shortages, failed reboots, and use maxUnavailable, canary, and Control Plane Only rollouts",
+    ],
+    skills: [
+      "ClusterOperators",
+      "MachineConfigPools",
+      "Drains",
+      "PodDisruptionBudgets",
+      "Canary pools",
+      "Bare-metal POST",
+    ],
+  },
   scenarios: [
     {
       id: "happy-path",

@@ -44,14 +44,20 @@ class FakeNode {
   parentNode: FakeNode | null = null;
   listeners = new Map<string, Array<(ev: unknown) => void>>();
   _text = "";
+  _innerHTML = "";
   type = "";
   title = "";
   id = "";
   htmlFor = "";
+  placeholder = "";
+  href = "";
+  target = "";
+  rel = "";
   disabled = false;
   value = "";
   selected = false;
   isContentEditable = false;
+  focusCount = 0;
 
   constructor(tagName: string, text = "") {
     this.tagName = tagName.toUpperCase();
@@ -67,6 +73,14 @@ class FakeNode {
     this.classList.syncFromString(v);
   }
 
+  get innerHTML(): string {
+    return this._innerHTML;
+  }
+  set innerHTML(v: string) {
+    this._innerHTML = String(v);
+    this.children = [];
+  }
+
   get textContent(): string {
     if (this.tagName === "#TEXT") return this._text;
     if (this.children.length === 0) return this._text;
@@ -74,6 +88,7 @@ class FakeNode {
   }
   set textContent(v: string) {
     this._text = String(v);
+    this._innerHTML = "";
     this.children = [];
   }
 
@@ -137,9 +152,24 @@ class FakeNode {
   }
   click(): void {
     if (this.disabled) return;
-    this.dispatchEvent({ type: "click", detail: 1 });
+    this.dispatchEvent({ type: "click", detail: 1, target: this });
+  }
+  focus(): void {
+    this.focusCount += 1;
   }
   blur(): void {}
+  closest(selector: string): FakeNode | null {
+    const tags = selector
+      .split(",")
+      .map((s) => s.trim().replace(/\[.*\]$/, "").toUpperCase())
+      .filter(Boolean);
+    let cur: FakeNode | null = this;
+    while (cur) {
+      if (tags.includes(cur.tagName)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
 
   findAll(pred: (n: FakeNode) => boolean): FakeNode[] {
     const out: FakeNode[] = [];
@@ -201,6 +231,11 @@ function installFakeDocument() {
       for (const fn of docListeners.get("keydown") ?? []) fn(ev);
       return ev;
     },
+    dispatchClick: (target: FakeNode | null) => {
+      const ev = { type: "click", target };
+      for (const fn of docListeners.get("click") ?? []) fn(ev);
+      return ev;
+    },
   };
   (globalThis as unknown as { document: unknown }).document = fakeDocument;
   return { fakeDocument, docListeners };
@@ -229,6 +264,17 @@ const SAMPLE_LESSONS: LessonDefinition[] = [
     platformId: "openshift",
     summary: "Upgrade control plane and worker nodes.",
     available: true,
+    catalog: {
+      platform: "OpenShift",
+      activity: "upgrade",
+      level: "Introductory",
+      minutes: 8,
+      objectives: [
+        "Trace ClusterOperator updates across runlevels",
+        "Resolve a blocked worker drain caused by a PodDisruptionBudget",
+      ],
+      skills: ["ClusterOperators", "Drains", "PodDisruptionBudgets"],
+    },
     scenarios: [
       { id: "happy", hotkey: "1", title: "Happy path", summary: "Smooth upgrade" },
       { id: "pdb-block", hotkey: "2", title: "PDB blocks drain", summary: "Blocked by PDB" },
@@ -258,6 +304,14 @@ const SAMPLE_LESSONS: LessonDefinition[] = [
     platformId: "cloudfoundry",
     summary: "Stemcell rolling update.",
     available: false,
+    catalog: {
+      platform: "Cloud Foundry",
+      activity: "upgrade",
+      level: "Intermediate",
+      minutes: 12,
+      objectives: ["Roll out stemcells with canaries and Diego evacuation"],
+      skills: ["BOSH", "Canaries", "Diego evacuation"],
+    },
     scenarios: [],
     cluster: {
       fromVersion: "1.0",
@@ -395,7 +449,7 @@ describe("createUI", () => {
     delete (globalThis as unknown as { document?: unknown }).document;
   });
 
-  it("renders title screen with coming soon cards and starts selected lesson/mode/scenario", () => {
+  it("renders catalog with coming soon cards, navigates to lesson page, and starts selected mode/scenario", () => {
     const root = new FakeNode("div");
     const cb = makeCallbacks();
     const ui = createUI(root as unknown as HTMLElement, cb);
@@ -404,23 +458,216 @@ describe("createUI", () => {
 
     const titleScreen = root.findAll((n) => n.classList.contains("title-screen"))[0]!;
     expect(titleScreen.classList.contains("ui-hidden")).toBe(false);
+    expect(titleScreen.textContent).toContain("Rackline Ops");
+    expect(titleScreen.textContent).not.toContain("Working Title");
     expect(titleScreen.textContent).toContain("Coming soon");
+    expect(titleScreen.textContent).toContain("New here? Start with Lesson 1");
+
+    // Source on GitHub link preserves exact URL and MIT license pill
+    const sourceLink = titleScreen.findAll((n) => n.classList.contains("catalog-source-link"))[0]!;
+    expect(sourceLink.href).toBe("https://github.com/Dobbs3313/rackline-ops");
+    expect(sourceLink.textContent).toContain("Source on GitHub");
+    expect(sourceLink.textContent).toContain("MIT");
+
+    // Card renders SVG artwork + accessible alt text and catalog meta
+    const openShiftCard = titleScreen.findAll(
+      (n) => n.getAttribute("data-lesson-id") === "openshift-upgrade",
+    )[0]!;
+    const cardArt = openShiftCard.findAll((n) => n.classList.contains("catalog-card-art"))[0]!;
+    expect(cardArt.getAttribute("role")).toBe("img");
+    expect(cardArt.getAttribute("aria-label")).toBeTruthy();
+    expect(cardArt.innerHTML).toContain("<svg");
+    expect(openShiftCard.textContent).toContain("~8 min · 2 scenarios · Walkthrough + Challenge");
+
+    // Unavailable card is disabled and cannot be opened
+    const unavailableCard = titleScreen.findAll(
+      (n) => n.getAttribute("data-lesson-id") === "cf-upgrade",
+    )[0]!;
+    expect(unavailableCard.disabled).toBe(true);
+    expect(unavailableCard.getAttribute("aria-disabled")).toBe("true");
+    unavailableCard.click();
+    expect(titleScreen.findAll((n) => n.classList.contains("lesson-hero"))).toHaveLength(0);
+
+    // Clicking an available lesson card opens its lesson page
+    openShiftCard.click();
+    expect(titleScreen.findAll((n) => n.classList.contains("lesson-hero"))).toHaveLength(1);
+    expect(titleScreen.textContent).toContain("What you'll learn");
+    expect(titleScreen.textContent).toContain("Trace ClusterOperator updates across runlevels");
+    expect(titleScreen.textContent).toContain("PodDisruptionBudgets");
+
+    const scenario2Btn = titleScreen.findAll(
+      (n) => n.classList.contains("lesson-scenario-item") && n.textContent.includes("PDB blocks drain"),
+    )[0]!;
+    scenario2Btn.click();
+    expect(scenario2Btn.classList.contains("lesson-scenario-selected")).toBe(true);
+    expect(scenario2Btn.getAttribute("aria-pressed")).toBe("true");
 
     const challengeBtn = titleScreen.findAll(
-      (n) => n.classList.contains("mode-card") && n.textContent.includes("Challenge"),
+      (n) => n.getAttribute("data-start-mode") === "challenge",
     )[0]!;
     challengeBtn.click();
 
-    const scenario2Btn = titleScreen.findAll(
-      (n) => n.classList.contains("scenario-card") && n.textContent.includes("PDB blocks drain"),
-    )[0]!;
-    scenario2Btn.click();
-
-    const startBtn = titleScreen.findAll((n) => n.classList.contains("title-start-btn"))[0]!;
-    startBtn.click();
-
     expect(cb.onStartLesson).toHaveBeenCalledWith("openshift-upgrade", "challenge", "pdb-block");
     ui.dispose();
+  });
+
+  it("supports catalog search, chip filters, clear filters, and graceful fallback without catalog metadata", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+
+    const noCatalogLesson: LessonDefinition = {
+      id: "network-maintenance",
+      title: "Top-of-Rack Switch Maintenance",
+      platformId: "openshift",
+      summary: "Upgrade redundant leaf switches without dropping cluster traffic.",
+      available: true,
+      scenarios: [{ id: "leaf-upgrade", hotkey: "1", title: "Rolling leaf upgrade", summary: "One leaf at a time" }],
+      cluster: {
+        fromVersion: "10.4.1",
+        toVersion: "10.4.2",
+        racks: [],
+        machines: [],
+        groups: [],
+        workloads: [],
+      },
+    };
+
+    ui.showTitle([...SAMPLE_LESSONS, noCatalogLesson]);
+    const titleScreen = root.findAll((n) => n.classList.contains("title-screen"))[0]!;
+
+    // All 3 cards shown initially
+    expect(titleScreen.findAll((n) => n.classList.contains("catalog-card"))).toHaveLength(3);
+
+    // Fallback card omits level chip and minutes, formats platform fallback
+    const fallbackCard = titleScreen.findAll(
+      (n) => n.getAttribute("data-lesson-id") === "network-maintenance",
+    )[0]!;
+    expect(fallbackCard.textContent).toContain("OpenShift");
+    expect(fallbackCard.findAll((n) => n.classList.contains("catalog-tag-level"))).toHaveLength(0);
+    expect(fallbackCard.textContent).toContain("1 scenario · Walkthrough + Challenge");
+    expect(fallbackCard.textContent).not.toContain("min");
+
+    // Search box filters case-insensitively across skills/title and keeps the same input DOM node
+    const searchInput = titleScreen.findAll((n) => n.classList.contains("catalog-search-input"))[0]!;
+    searchInput.value = "poddisruption";
+    searchInput.dispatchEvent({ type: "input" });
+    expect(titleScreen.findAll((n) => n.classList.contains("catalog-card"))).toHaveLength(1);
+    expect(titleScreen.findAll((n) => n.classList.contains("catalog-search-input"))[0]).toBe(searchInput);
+
+    // Shortcuts 1-9, F, ? are ignored while typing in the search input
+    const evF = fakeDoc.dispatchKey({ key: "f", target: searchInput as unknown as EventTarget });
+    expect(evF.preventDefault).not.toHaveBeenCalled();
+    const evQ = fakeDoc.dispatchKey({ key: "?", target: searchInput as unknown as EventTarget });
+    expect(evQ.preventDefault).not.toHaveBeenCalled();
+
+    // Clear filters resets search & shows all 3 cards again
+    const clearBtn = titleScreen.findAll((n) => n.classList.contains("catalog-clear-btn"))[0]!;
+    clearBtn.click();
+    expect(searchInput.value).toBe("");
+    expect(titleScreen.findAll((n) => n.classList.contains("catalog-card"))).toHaveLength(3);
+
+    // Platform + Level chip filtering narrows to 1 match, and impossible combo shows empty state
+    const cfChip = titleScreen.findAll((n) => n.getAttribute("data-filter-platform") === "Cloud Foundry")[0]!;
+    cfChip.click();
+    expect(cfChip.getAttribute("aria-pressed")).toBe("true");
+    expect(titleScreen.findAll((n) => n.classList.contains("catalog-card"))).toHaveLength(1);
+
+    const advChip = titleScreen.findAll((n) => n.getAttribute("data-filter-level") === "Advanced")[0]!;
+    advChip.click();
+    expect(titleScreen.findAll((n) => n.classList.contains("catalog-card"))).toHaveLength(0);
+    expect(titleScreen.findAll((n) => n.classList.contains("catalog-empty"))).toHaveLength(1);
+
+    // Empty state Clear filters resets everything
+    const emptyClear = titleScreen.findAll((n) => n.classList.contains("catalog-clear-btn"))[0]!;
+    emptyClear.click();
+    expect(titleScreen.findAll((n) => n.classList.contains("catalog-card"))).toHaveLength(3);
+
+    // Fallback lesson page hides "What you'll learn" and "Skills" and starts cleanly
+    const refreshedFallback = titleScreen.findAll(
+      (n) => n.getAttribute("data-lesson-id") === "network-maintenance",
+    )[0]!;
+    refreshedFallback.click();
+    expect(titleScreen.textContent).toContain("Top-of-Rack Switch Maintenance");
+    expect(titleScreen.textContent).not.toContain("What you'll learn");
+    expect(titleScreen.findAll((n) => n.classList.contains("lesson-skills-list"))).toHaveLength(0);
+    expect(titleScreen.findAll((n) => n.classList.contains("lesson-body-single"))).toHaveLength(1);
+
+    // Enter on lesson page starts walkthrough of selected scenario
+    fakeDoc.dispatchKey({ key: "Enter" });
+    expect(cb.onStartLesson).toHaveBeenCalledWith("network-maintenance", "walkthrough", "leaf-upgrade");
+
+    ui.dispose();
+  });
+
+  it("returns to the lesson page with preserved scenario after exiting a run, and handles Esc, 1-9, Enter, and ? popover", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+
+    // Initial showTitle opens Catalog home
+    ui.showTitle(SAMPLE_LESSONS);
+    const titleScreen = root.findAll((n) => n.classList.contains("title-screen"))[0]!;
+    expect(titleScreen.findAll((n) => n.classList.contains("catalog-grid"))).toHaveLength(1);
+
+    // Starter pointer card opens Lesson 1
+    const starterBtn = titleScreen.findAll((n) => n.classList.contains("catalog-starter-card"))[0]!;
+    starterBtn.click();
+    expect(titleScreen.findAll((n) => n.classList.contains("lesson-hero"))).toHaveLength(1);
+
+    // Number key 2 selects scenario 2 on lesson page and updates the selected-scenario label above the play buttons
+    const playCol = titleScreen.findAll((n) => n.classList.contains("lesson-play-col"))[0]!;
+    expect(playCol.children[0]!.classList.contains("lesson-actions-section")).toBe(true);
+    fakeDoc.dispatchKey({ key: "2" });
+    const sc2 = titleScreen.findAll((n) => n.getAttribute("data-scenario-id") === "pdb-block")[0]!;
+    expect(sc2.classList.contains("lesson-scenario-selected")).toBe(true);
+    const selectedLabel = titleScreen.findAll((n) => n.classList.contains("lesson-selected-scenario-label"))[0]!;
+    expect(selectedLabel.textContent).toContain("Scenario 2: PDB blocks drain");
+
+    // Enter while focus is on "Take the challenge" button must NOT hijack to walkthrough
+    const challengeBtn = titleScreen.findAll((n) => n.getAttribute("data-start-mode") === "challenge")[0]!;
+    const enterOnChallenge = fakeDoc.dispatchKey({
+      key: "Enter",
+      target: challengeBtn as unknown as EventTarget,
+    });
+    expect(enterOnChallenge.preventDefault).not.toHaveBeenCalled();
+    expect(cb.onStartLesson).not.toHaveBeenCalled();
+
+    // ? toggles help popover; Esc closes popover WITHOUT leaving the lesson page
+    fakeDoc.dispatchKey({ key: "?" });
+    const popover = titleScreen.findAll((n) => n.classList.contains("catalog-help-popover"))[0]!;
+    expect(popover.classList.contains("ui-hidden")).toBe(false);
+    fakeDoc.dispatchKey({ key: "Escape" });
+    expect(popover.classList.contains("ui-hidden")).toBe(true);
+    expect(titleScreen.findAll((n) => n.classList.contains("lesson-hero"))).toHaveLength(1);
+
+    // Clicking outside closes the help popover
+    const helpBtn = titleScreen.findAll((n) => n.classList.contains("catalog-help-btn"))[0]!;
+    helpBtn.click();
+    expect(popover.classList.contains("ui-hidden")).toBe(false);
+    fakeDoc.dispatchClick(titleScreen);
+    expect(popover.classList.contains("ui-hidden")).toBe(true);
+
+    // Start a run on scenario 2, then return via showTitle -> lands back on Lesson 1 with scenario 2 selected
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "pdb-block");
+    ui.showTitle(SAMPLE_LESSONS);
+    expect(titleScreen.findAll((n) => n.classList.contains("lesson-hero"))).toHaveLength(1);
+    const restoredSc2 = titleScreen.findAll((n) => n.getAttribute("data-scenario-id") === "pdb-block")[0]!;
+    expect(restoredSc2.classList.contains("lesson-scenario-selected")).toBe(true);
+
+    // Esc on lesson page returns to Catalog and focuses the card we came from
+    fakeDoc.dispatchKey({ key: "Escape" });
+    expect(titleScreen.findAll((n) => n.classList.contains("catalog-grid"))).toHaveLength(1);
+    const restoredCard = titleScreen.findAll((n) => n.getAttribute("data-lesson-id") === "openshift-upgrade")[0]!;
+    expect(restoredCard.focusCount).toBeGreaterThanOrEqual(1);
+
+    // Starter card hides gracefully when Lesson 1 is unavailable
+    ui.showTitle([SAMPLE_LESSONS[1]!]);
+    expect(titleScreen.findAll((n) => n.classList.contains("catalog-starter-card"))).toHaveLength(0);
+
+    ui.dispose();
+    expect(docListeners.get("keydown") ?? []).toHaveLength(0);
+    expect(docListeners.get("click") ?? []).toHaveLength(0);
   });
 
   it("renders HUD, decision options, keyboard shortcuts, and debrief cleanly", () => {
@@ -577,7 +824,7 @@ describe("createUI", () => {
       },
     };
     ui.showTitle(lessonsWithHiddenMeta);
-    const unavailableCard = root.findAll((n) => n.classList.contains("lesson-card-disabled"))[0]!;
+    const unavailableCard = root.findAll((n) => n.classList.contains("catalog-card-unavailable"))[0]!;
     expect(unavailableCard.textContent).toContain("Coming soon");
     expect(unavailableCard.textContent).not.toContain("9.8.7-hidden");
     expect(unavailableCard.textContent).not.toContain("1 servers");
@@ -648,8 +895,11 @@ describe("createUI", () => {
       const ui = createUI(root as unknown as HTMLElement, cb);
 
       ui.showTitle(SAMPLE_LESSONS);
-      const shortcutsText = root.findAll((n) => n.classList.contains("title-shortcuts"))[0]!.textContent;
-      expect(shortcutsText).toContain("A Follow");
+      const helpBtn = root.findAll((n) => n.classList.contains("catalog-help-btn"))[0]!;
+      helpBtn.click();
+      const helpPopover = root.findAll((n) => n.classList.contains("catalog-help-popover"))[0]!;
+      expect(helpPopover.classList.contains("ui-hidden")).toBe(false);
+      expect(helpPopover.textContent).toContain("Follow");
 
       ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
       ui.update(makeSnapshot(), { playing: true, speed: 60, captionsOn: true, autoFollow: true });
@@ -2131,8 +2381,9 @@ describe("createUI", () => {
     const ui = createUI(root as unknown as HTMLElement, cb);
 
     ui.showTitle(SAMPLE_LESSONS);
-    const shortcutsText = root.findAll((n) => n.classList.contains("title-shortcuts"))[0]!.textContent;
-    expect(shortcutsText).toContain("N Network");
+    // Shortcuts live in the catalog's "?" help popover.
+    const shortcutsText = root.findAll((n) => n.classList.contains("catalog-help-popover"))[0]!.textContent;
+    expect(shortcutsText).toContain("Network cables on / off");
 
     ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
     const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: true };

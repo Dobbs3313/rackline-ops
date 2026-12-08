@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { LessonActivity, LessonCatalogInfo, LessonDefinition } from "../core/contracts";
 import { createSimulation, LESSONS } from "./index";
 
 const SIM_SOURCES = import.meta.glob(
@@ -122,5 +123,104 @@ describe("lessons registry and module isolation", () => {
         /\b(document\.|window\.|HTMLElement|DOMParser)\b/,
       );
     }
+  });
+
+  it("provides valid catalog metadata for all 6 lessons while keeping catalog optional in the contract", () => {
+    const validActivities = new Set<LessonActivity>([
+      "upgrade",
+      "disaster-recovery",
+      "certificates",
+      "virtualization",
+      "networking",
+      "operations",
+    ]);
+    const validLevels = new Set<LessonCatalogInfo["level"]>([
+      "Introductory",
+      "Intermediate",
+      "Advanced",
+    ]);
+    const validPlatforms = new Set(["OpenShift", "Cloud Foundry", "Kubernetes"]);
+
+    const expectedCatalog: Record<
+      string,
+      Pick<LessonCatalogInfo, "platform" | "activity" | "level">
+    > = {
+      "openshift-upgrade": {
+        platform: "OpenShift",
+        activity: "upgrade",
+        level: "Introductory",
+      },
+      "cloudfoundry-bosh-upgrade": {
+        platform: "Cloud Foundry",
+        activity: "upgrade",
+        level: "Intermediate",
+      },
+      "kubernetes-kubeadm-upgrade": {
+        platform: "Kubernetes",
+        activity: "upgrade",
+        level: "Intermediate",
+      },
+      "openshift-dr": {
+        platform: "OpenShift",
+        activity: "disaster-recovery",
+        level: "Advanced",
+      },
+      "cloudfoundry-cert-rotation": {
+        platform: "Cloud Foundry",
+        activity: "certificates",
+        level: "Advanced",
+      },
+      "openshift-virt": {
+        platform: "OpenShift",
+        activity: "virtualization",
+        level: "Intermediate",
+      },
+    };
+
+    for (const [lessonId, expected] of Object.entries(expectedCatalog)) {
+      const lesson = LESSONS.find((l) => l.id === lessonId);
+      expect(lesson, `missing lesson ${lessonId}`).toBeDefined();
+      const catalog = lesson?.catalog;
+      expect(catalog, `missing catalog metadata on ${lessonId}`).toBeDefined();
+      if (!catalog) continue;
+
+      expect(validPlatforms.has(catalog.platform)).toBe(true);
+      expect(catalog.platform).toBe(expected.platform);
+      expect(validActivities.has(catalog.activity)).toBe(true);
+      expect(catalog.activity).toBe(expected.activity);
+      expect(validLevels.has(catalog.level)).toBe(true);
+      expect(catalog.level).toBe(expected.level);
+
+      expect(Number.isInteger(catalog.minutes)).toBe(true);
+      expect(catalog.minutes).toBeGreaterThan(0);
+
+      expect(catalog.objectives.length).toBeGreaterThanOrEqual(3);
+      expect(catalog.objectives.length).toBeLessThanOrEqual(6);
+      for (const objective of catalog.objectives) {
+        expect(objective.trim().length).toBeGreaterThan(0);
+      }
+      expect(new Set(catalog.objectives).size).toBe(catalog.objectives.length);
+
+      expect(catalog.skills.length).toBeGreaterThan(0);
+      for (const skill of catalog.skills) {
+        expect(skill.trim().length).toBeGreaterThan(0);
+      }
+      expect(new Set(catalog.skills).size).toBe(catalog.skills.length);
+    }
+
+    // Ensure LessonDefinition still allows omitting catalog (for future lessons arriving without it).
+    const base = LESSONS[0];
+    expect(base).toBeDefined();
+    if (!base) return;
+    const withoutCatalog: LessonDefinition = {
+      id: "future-lesson",
+      title: "Future Lesson",
+      platformId: base.platformId,
+      summary: "Lesson without catalog metadata",
+      available: false,
+      scenarios: [],
+      cluster: base.cluster,
+    };
+    expect(withoutCatalog.catalog).toBeUndefined();
   });
 });

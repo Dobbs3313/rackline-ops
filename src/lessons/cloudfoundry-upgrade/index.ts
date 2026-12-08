@@ -9,6 +9,27 @@ export const CLOUDFOUNDRY_UPGRADE_LESSON: LessonDefinition = {
     "Upgrade Ops Manager (3.3.11 → 11.0.4) and Elastic Application Runtime (10.4.11 → 11.0.5) on vSphere: " +
     "BOSH canaries, AZ-by-AZ max_in_flight, stemcell VM recreation (Jammy 1.9073), and Diego cell evacuation.",
   available: true,
+  catalog: {
+    platform: "Cloud Foundry",
+    activity: "upgrade",
+    level: "Intermediate",
+    minutes: 12,
+    objectives: [
+      "Follow the foundation upgrade order: pre-checks and backups, Ops Manager VM swap, tile and stemcell import, Review Pending Changes, and Apply Changes",
+      "Trace Apply Changes underneath: one bosh deploy per tile, ordered instance groups, canaries first, AZ-by-AZ max in flight, and stemcell VM recreation",
+      "See how Diego cell evacuation (EVACUATING, UNCLAIMED, 600 s timeout) keeps apps serving and why spare capacity and instance counts matter",
+      "Diagnose and recover from failed canaries, insufficient Diego capacity, slow singletons, failed vSphere hosts (bosh cck), and multi-hour errands",
+      "Apply version upgrade rules: no skipping EAR minors, avoid EAR 11.0.0, and use Ops Manager jump upgrades",
+    ],
+    skills: [
+      "Ops Manager",
+      "BOSH",
+      "Canaries",
+      "Diego evacuation",
+      "Stemcells",
+      "max_in_flight",
+    ],
+  },
   scenarios: [
     {
       id: "happy-path",

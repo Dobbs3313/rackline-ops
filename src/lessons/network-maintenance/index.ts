@@ -10,6 +10,30 @@ export const NETWORK_MAINTENANCE_LESSON: LessonDefinition = {
     "active-backup bonds, VIP failover, Kubernetes unreachable-node timelines, zone disruption brakes, " +
     "worker latency profiles, and Prometheus alerts.",
   available: true,
+  // Objectives and skills from docs/lessons/network-maintenance.md ("What the learner walks away
+  // knowing"); minutes measured like the other lessons (happy-path walkthrough, paced: ~3.5 min).
+  catalog: {
+    platform: "OpenShift",
+    activity: "networking",
+    level: "Intermediate",
+    minutes: 4,
+    objectives: [
+      "See why a switch reload is a non-event when both bonded cables work, and how an active-backup bond fails over",
+      "Check bonds before each switch: a short reload never fires NodeBondingDegraded, and a dead backup cable turns one reload into a lost node",
+      "Follow what Kubernetes does with a node it can't reach: NotReady after ~40 s, unreachable taints, pods deleted 300 s later, Deployments replaced, StatefulSets waiting, alerts only after 15 minutes",
+      "Know why you don't force-delete a StatefulSet pod on a node that is only cut off",
+      "See how the Ingress VIP follows the router pods, and why one rack holding all control-plane nodes puts the API at risk",
+      "Recognize Kubernetes' brake on mass eviction, and change worker latency profiles one step at a time",
+    ],
+    skills: [
+      "Bonded NICs",
+      "Node lifecycle",
+      "Taint-based eviction",
+      "StatefulSets",
+      "Virtual IPs",
+      "Worker latency profiles",
+    ],
+  },
   scenarios: [
     {
       id: "happy-path",
