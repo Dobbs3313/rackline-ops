@@ -3,16 +3,20 @@ import { STATUS_COLORS, WORKLOAD_PALETTE, type ClusterSnapshot, type ScoreReport
 import {
   buildCaBadgeMap,
   buildDebriefViewModel,
+  classifyPgStateTone,
   extractTargetVersion,
   formatBackupTime,
+  formatBytesPerSec,
   formatCertificateDaysLeft,
   formatClock,
   formatDrainLabel,
   formatDurationSince,
+  formatStorageTiB,
   groupComponents,
   hasCommandLogLines,
   isComponentAtTargetVersion,
   normalizeVersion,
+  parseCrushLocation,
   parseShellPrompt,
   partitionComponents,
   pluralize,
@@ -29,6 +33,7 @@ import {
   summarizeMigrations,
   summarizeNetwork,
   summarizeOperationLog,
+  summarizeStorage,
   summarizeTerminalSessions,
   summarizeTrustLinks,
   summarizeVirtualMachines,
@@ -2009,6 +2014,267 @@ describe("network maintenance view models (Goal 2)", () => {
       controller: "Deployment",
       unreachableCount: 1,
       terminatingCount: 0,
+    });
+  });
+});
+
+describe("storage view models (Lesson 8)", () => {
+  it("formats binary throughput, TiB capacity, CRUSH locations, and PG state tones", () => {
+    expect(formatBytesPerSec(0)).toBe("0 B/s");
+    expect(formatBytesPerSec(512)).toBe("512 B/s");
+    expect(formatBytesPerSec(1536)).toBe("1.5 KiB/s");
+    expect(formatBytesPerSec(400 * 1024 * 1024)).toBe("400 MiB/s");
+    expect(formatBytesPerSec(1.5 * 1024 * 1024 * 1024)).toBe("1.5 GiB/s");
+
+    expect(formatStorageTiB(0)).toBe("0 TiB");
+    expect(formatStorageTiB(0.5)).toBe("512 GiB");
+    expect(formatStorageTiB(18.9)).toBe("18.9 TiB");
+    expect(formatStorageTiB(42.0)).toBe("42 TiB");
+
+    expect(parseCrushLocation("root=default,rack=rack-b,host=worker-3")).toEqual({
+      root: "default",
+      rack: "rack-b",
+      host: "worker-3",
+    });
+    expect(parseCrushLocation("root=default,host=worker-4")).toEqual({
+      root: "default",
+      host: "worker-4",
+    });
+
+    expect(classifyPgStateTone("active+clean").tone).toBe("clean");
+    expect(classifyPgStateTone("active+undersized+degraded").tone).toBe("degraded");
+    expect(classifyPgStateTone("active+undersized+degraded+remapped+backfilling").tone).toBe("recovering");
+    expect(classifyPgStateTone("active+undersized+degraded+remapped+backfill_toofull").tone).toBe("blocked");
+    expect(classifyPgStateTone("undersized+degraded+peered").tone).toBe("blocked");
+    expect(classifyPgStateTone("down").tone).toBe("blocked");
+  });
+
+  it("returns null for snapshots without snapshot.storage and defaults network overlay on when snapshot.storage is present", () => {
+    const plain = makeSnapshot();
+    expect(summarizeStorage(plain)).toBeNull();
+    expect(resolveNetworkOverlayDefault(plain)).toBe(false);
+
+    const withStorage = makeSnapshot({
+      storage: {
+        name: "ocs-storagecluster-cephcluster",
+        health: "HEALTH_OK",
+        checks: [],
+        failureDomain: "rack",
+        replicas: { size: 3, minSize: 2 },
+        osds: [],
+        disks: [],
+        monitors: [],
+        pgStates: [],
+        pgTotal: 0,
+        usage: { usedTiB: 10, totalTiB: 40 },
+        ratios: { nearfull: 0.75, backfillfull: 0.8, full: 0.85 },
+        flags: [],
+      },
+    });
+    expect(resolveNetworkOverlayDefault(withStorage)).toBe(true);
+  });
+
+  it("summarizes storage health, sorted checks, dynamic ratios, PGs, recovery flows, flags, monitors, OSDs, and unassigned disks", () => {
+    const snap = makeSnapshot({
+      datacenter: {
+        racks: [],
+        servers: [],
+        disks: [
+          { id: "d-0", serverId: "w-0", bay: 0, sizeTiB: 3.49, model: "3.84 TB NVMe" },
+          { id: "d-1", serverId: "w-1", bay: 1, sizeTiB: 3.49, model: "3.84 TB NVMe" },
+          { id: "d-new", serverId: "w-1", bay: 0, sizeTiB: 3.49, model: "3.84 TB NVMe" },
+        ],
+      },
+      storage: {
+        name: "custom-storage-cluster",
+        health: "HEALTH_WARN",
+        checks: [
+          {
+            code: "PG_DEGRADED",
+            severity: "HEALTH_WARN",
+            summary: "Degraded data redundancy: 600/3600 objects degraded (16.667%), 60 pgs degraded, 60 pgs undersized",
+            detail: ["pg 1.a is active+undersized+degraded, acting [4,0]"],
+          },
+          {
+            code: "OSD_DOWN",
+            severity: "HEALTH_WARN",
+            summary: "1 osds down",
+            detail: ["osd.7 (root=default,rack=rack-b,host=worker-1) is down"],
+          },
+        ],
+        failureDomain: "rack",
+        replicas: { size: 3, minSize: 2 },
+        osds: [
+          {
+            id: 7,
+            diskId: "d-1",
+            nodeId: "w-1",
+            up: false,
+            in: false,
+            status: "down",
+            usedFraction: 0.45,
+            crushLocation: "root=default,rack=rack-b,host=worker-1",
+            pgCount: 0,
+          },
+          {
+            id: 0,
+            diskId: "d-0",
+            nodeId: "w-0",
+            up: true,
+            in: true,
+            status: "up",
+            usedFraction: 0.87,
+            crushLocation: "root=default,rack=rack-a,host=worker-0",
+            pgCount: 52,
+          },
+        ],
+        disks: [
+          { id: "d-0", health: "ok", osdId: 0 },
+          { id: "d-1", health: "failed", osdId: 7 },
+          { id: "d-new", health: "new" },
+        ],
+        monitors: [
+          { name: "a", nodeId: "w-0", inQuorum: true },
+          { name: "b", nodeId: "w-1", inQuorum: true },
+          { name: "c", nodeId: "cp-0", inQuorum: false },
+        ],
+        pgStates: [
+          { state: "active+undersized+degraded+remapped+backfilling", count: 60 },
+          { state: "active+clean", count: 125 },
+        ],
+        pgTotal: 185,
+        degradedObjects: { degraded: 600, total: 3600 },
+        usage: { usedTiB: 31, totalTiB: 40 },
+        // Non-ODF custom ratios to verify dynamic threshold evaluation
+        ratios: { nearfull: 0.85, backfillfull: 0.9, full: 0.95 },
+        flags: ["noout"],
+        bucketFlags: [{ bucket: "rack-b", flags: ["noout"] }],
+        recovery: {
+          bytesPerSec: 400 * 1024 * 1024,
+          objectsPerSec: 100,
+          flows: [{ fromNodeId: "w-0", toNodeId: "w-1", pgs: 20 }],
+        },
+      },
+    });
+
+    const vm = summarizeStorage(snap)!;
+    expect(vm.health).toBe("HEALTH_WARN");
+    expect(vm.healthIcon).toBe("warning");
+    expect(vm.replicasLabel).toBe("size 3 / min_size 2");
+    expect(vm.checks.map((c) => c.code)).toEqual(["OSD_DOWN", "PG_DEGRADED"]);
+    expect(vm.flags).toEqual(["noout"]);
+    expect(vm.bucketFlags).toEqual([{ bucket: "rack-b", flags: ["noout"] }]);
+
+    // Dynamic ratio evaluation: 31/40 = 77.5% is below custom nearfull 85% -> Normal
+    expect(vm.usage.nearfullPct).toBe(85);
+    expect(vm.usage.backfillfullPct).toBe(90);
+    expect(vm.usage.fullPct).toBe(95);
+    expect(vm.usage.thresholdStatus).toBe("ok");
+
+    // Monitors quorum (2 of 3 -> warning, still has quorum)
+    expect(vm.monitorsSummaryText).toBe("3 daemons, quorum a,b");
+    expect(vm.monitorsQuorumTone).toBe("warning");
+    expect(vm.monitors[2]).toMatchObject({ name: "c", nodeName: "cp-0", inQuorum: false, statusLabel: "Down" });
+
+    // PG states sorted descending by count
+    expect(vm.pgStates.map((p) => p.state)).toEqual([
+      "active+clean",
+      "active+undersized+degraded+remapped+backfilling",
+    ]);
+    expect(vm.degradedObjects?.text).toBe("600/3600 objects degraded (16.667%)");
+
+    // Recovery readout
+    expect(vm.recovery).toMatchObject({
+      rateText: "400 MiB/s",
+      objectsText: "100 objects/s",
+      flowCount: 1,
+      flowPgsTotal: 20,
+    });
+    expect(vm.recovery?.flows[0]).toMatchObject({ fromNodeName: "worker-0", toNodeName: "worker-1", pgs: 20 });
+
+    // OSDs sorted ascending by id; osd.0 at 87% is >= custom nearfull 85%
+    expect(vm.osds.map((o) => o.label)).toEqual(["osd.0", "osd.7"]);
+    expect(vm.osds[0]).toMatchObject({
+      host: "worker-0",
+      rack: "rack-a",
+      up: true,
+      in: true,
+      usedPct: 87,
+      usedTone: "nearfull",
+      diskHealth: "ok",
+      diskHealthLabel: "OK",
+      pgCount: 52,
+    });
+    expect(vm.osds[1]).toMatchObject({
+      host: "worker-1",
+      rack: "rack-b",
+      up: false,
+      in: false,
+      status: "down",
+      inOutLabel: "out",
+      diskHealth: "failed",
+      diskHealthLabel: "Failed",
+    });
+
+    // Unassigned replacement disk surfaced separately
+    expect(vm.unassignedDisks).toHaveLength(1);
+    expect(vm.unassignedDisks[0]).toMatchObject({
+      id: "d-new",
+      serverName: "worker-1",
+      bay: 0,
+      health: "new",
+      healthLabel: "New",
+    });
+  });
+
+  it("marks workloads with storageBlocked=true as locked/error while keeping running pods counted and leaving lessons 1-7 unchanged", () => {
+    const plainWorkloads = summarizeWorkloads(makeSnapshot());
+    expect(plainWorkloads.every((w) => w.storageBlocked === false)).toBe(true);
+
+    const blockedSnap = makeSnapshot({
+      workloads: [
+        {
+          id: "pg",
+          name: "postgres",
+          kind: "app",
+          controller: "StatefulSet",
+          replicas: 1,
+          cpuPerReplica: 2,
+          colorIndex: 5,
+          availableReplicas: 0,
+          storageBlocked: true,
+        },
+        {
+          id: "web",
+          name: "web-frontend",
+          kind: "app",
+          controller: "Deployment",
+          replicas: 1,
+          cpuPerReplica: 1,
+          colorIndex: 0,
+          availableReplicas: 1,
+        },
+      ],
+      pods: [
+        { id: "postgres-0", workloadId: "pg", nodeId: "w-0", phase: "running" },
+        { id: "web-0", workloadId: "web", nodeId: "w-0", phase: "running" },
+      ],
+    });
+
+    const wms = summarizeWorkloads(blockedSnap);
+    expect(wms[0]).toMatchObject({
+      name: "postgres",
+      storageBlocked: true,
+      runningCount: 1,
+      availableReplicas: 0,
+      readyIcon: "lock",
+      readyColor: STATUS_COLORS.failed,
+    });
+    expect(wms[1]).toMatchObject({
+      name: "web-frontend",
+      storageBlocked: false,
+      runningCount: 1,
+      readyIcon: "check",
     });
   });
 });

@@ -2678,4 +2678,290 @@ describe("createUI", () => {
 
     ui.dispose();
   });
+
+  it("renders Storage panel, storageBlocked workloads, storage camera button, storage terminal/command picker, and disk/osd events without changing lessons 1-7", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: false };
+
+    // Lessons 1-7 (no snapshot.storage, no datacenter.disks): Storage panel and Storage camera button stay hidden
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    ui.update(makeSnapshot(), playback);
+
+    const hudLayer = root.findAll((n) => n.classList.contains("hud-layer"))[0]!;
+    const storagePanel = root.findAll((n) => n.classList.contains("storage-panel"))[0]!;
+    const storageCamBtn = root.findAll((n) => n.getAttribute("data-camera-preset") === "storage")[0]!;
+    expect(hudLayer.classList.contains("hud-has-storage")).toBe(false);
+    expect(storagePanel.classList.contains("ui-hidden")).toBe(true);
+    expect(storageCamBtn.classList.contains("ui-hidden")).toBe(true);
+
+    // Lesson 8 snapshot with snapshot.storage, storageBlocked workload, recovery flows, flags, and terminal command picker
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "happy");
+    const storageSnap = makeSnapshot({
+      fromVersion: "4.22.24",
+      toVersion: "4.22.24",
+      clusterVersion: "4.22.24",
+      vocabulary: {
+        node: "Node",
+        group: "MachineConfigPool",
+        component: "ClusterOperator",
+        drain: "Drain",
+        disruptionRule: "PodDisruptionBudget",
+        workloadInstance: "Pod",
+        operation: "Storage Recovery",
+      },
+      datacenter: {
+        racks: [],
+        servers: [],
+        disks: [
+          { id: "d-w0-0", serverId: "w0", bay: 0, sizeTiB: 3.49, model: "3.84 TB NVMe" },
+          { id: "d-w1-1", serverId: "w1", bay: 1, sizeTiB: 3.49, model: "3.84 TB NVMe" },
+          { id: "d-w1-new", serverId: "w1", bay: 0, sizeTiB: 3.49, model: "3.84 TB NVMe" },
+        ],
+      },
+      workloads: [
+        {
+          id: "pg",
+          name: "postgres",
+          kind: "app",
+          controller: "StatefulSet",
+          replicas: 1,
+          cpuPerReplica: 2,
+          colorIndex: 5,
+          availableReplicas: 0,
+          storageBlocked: true,
+        },
+        {
+          id: "web",
+          name: "web-frontend",
+          kind: "app",
+          controller: "Deployment",
+          replicas: 1,
+          cpuPerReplica: 1,
+          colorIndex: 0,
+          availableReplicas: 1,
+        },
+      ],
+      pods: [
+        { id: "postgres-0", workloadId: "pg", nodeId: "w0", phase: "running" },
+        { id: "web-0", workloadId: "web", nodeId: "w0", phase: "running" },
+      ],
+      components: [],
+      storage: {
+        name: "ocs-storagecluster-cephcluster",
+        health: "HEALTH_WARN",
+        checks: [
+          {
+            code: "PG_DEGRADED",
+            severity: "HEALTH_WARN",
+            summary: "Degraded data redundancy: 600/3600 objects degraded (16.667%), 60 pgs degraded",
+            detail: [
+              "pg 1.a is active+undersized+degraded, acting [4,0]",
+              "pg 1.b is active+undersized+degraded, acting [4,0]",
+            ],
+          },
+          {
+            code: "OSD_DOWN",
+            severity: "HEALTH_WARN",
+            summary: "1 osds down",
+            detail: ["osd.7 (root=default,rack=rack-b,host=worker-1) is down"],
+          },
+        ],
+        failureDomain: "rack",
+        replicas: { size: 3, minSize: 2 },
+        osds: [
+          {
+            id: 0,
+            diskId: "d-w0-0",
+            nodeId: "w0",
+            up: true,
+            in: true,
+            status: "up",
+            usedFraction: 0.78,
+            crushLocation: "root=default,rack=rack-a,host=worker-0",
+            pgCount: 46,
+          },
+          {
+            id: 7,
+            diskId: "d-w1-1",
+            nodeId: "w1",
+            up: false,
+            in: false,
+            status: "down",
+            usedFraction: 0.45,
+            crushLocation: "root=default,rack=rack-b,host=worker-1",
+            pgCount: 0,
+          },
+        ],
+        disks: [
+          { id: "d-w0-0", health: "ok", osdId: 0 },
+          { id: "d-w1-1", health: "failed", osdId: 7 },
+          { id: "d-w1-new", health: "new" },
+        ],
+        monitors: [
+          { name: "a", nodeId: "w0", inQuorum: true },
+          { name: "b", nodeId: "w1", inQuorum: true },
+          { name: "c", nodeId: "w1", inQuorum: false },
+        ],
+        pgStates: [
+          { state: "active+clean", count: 125 },
+          { state: "active+undersized+degraded+remapped+backfilling", count: 60 },
+        ],
+        pgTotal: 185,
+        degradedObjects: { degraded: 600, total: 3600 },
+        usage: { usedTiB: 28, totalTiB: 42 },
+        ratios: { nearfull: 0.75, backfillfull: 0.8, full: 0.85 },
+        flags: ["noout"],
+        bucketFlags: [{ bucket: "rack-b", flags: ["noout"] }],
+        recovery: {
+          bytesPerSec: 400 * 1024 * 1024,
+          objectsPerSec: 100,
+          flows: [{ fromNodeId: "w0", toNodeId: "w1", pgs: 20 }],
+        },
+      },
+      operationLog: [
+        { at: 60, kind: "command", shellPrompt: "sh-5.1#", text: "ceph -s" },
+        { at: 61, kind: "output", text: "    health: HEALTH_WARN" },
+        { at: 61, kind: "output", text: "            1 osds down" },
+      ],
+      pendingDecision: {
+        id: "replace-step-1",
+        style: "command",
+        shellPrompt: "[admin@workstation ~]$",
+        prompt: "Run the OSD removal job for osd.7:",
+        options: [
+          {
+            id: "remove-osd-7",
+            label: "oc process -n openshift-storage ocs-osd-removal -p FAILED_OSD_IDS=7 FORCE_OSD_REMOVAL=false | oc create -n openshift-storage -f -",
+          },
+          { id: "status", label: "ceph -s" },
+        ],
+      },
+    });
+
+    ui.update(storageSnap, playback);
+
+    // Left panel switches to Storage with health badge, sorted checks, flags, usage ratios, PGs, recovery, monitors, and OSDs
+    expect(hudLayer.classList.contains("hud-has-storage")).toBe(true);
+    expect(storagePanel.classList.contains("ui-hidden")).toBe(false);
+    const leftTitle = root.findAll((n) => n.classList.contains("hud-panel-title"))[0]!;
+    expect(leftTitle.textContent).toBe("Storage");
+    expect(storagePanel.textContent).toContain("HEALTH_WARN");
+    expect(storagePanel.textContent).toContain("ocs-storagecluster-cephcluster");
+    expect(storagePanel.textContent).toContain("domain: rack");
+    expect(storagePanel.textContent).toContain("size 3 / min_size 2");
+    expect(storagePanel.textContent).toContain("flag: noout");
+    expect(storagePanel.textContent).toContain("rack-b: noout");
+
+    // Health checks sorted by code with expandable detail toggle
+    const checkItems = storagePanel.findAll((n) => n.classList.contains("storage-check-item"));
+    expect(checkItems.map((c) => c.getAttribute("data-check-code"))).toEqual(["OSD_DOWN", "PG_DEGRADED"]);
+    expect(checkItems[0]!.textContent).toContain("1 osds down");
+    expect(checkItems[0]!.textContent).toContain("osd.7 (root=default,rack=rack-b,host=worker-1) is down");
+    const toggleBtn = checkItems[0]!.findAll((n) => n.getAttribute("data-check-toggle") === "OSD_DOWN")[0]!;
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    toggleBtn.click();
+    const collapsedCheck = storagePanel.findAll((n) => n.getAttribute("data-check-code") === "OSD_DOWN")[0]!;
+    expect(collapsedCheck.textContent).not.toContain("osd.7 (root=default,rack=rack-b,host=worker-1) is down");
+
+    // Cluster usage ratio markers driven from snapshot.storage.ratios
+    const nearfullMarker = storagePanel.findAll((n) => n.getAttribute("data-ratio-kind") === "nearfull")[0]!;
+    const backfillMarker = storagePanel.findAll((n) => n.getAttribute("data-ratio-kind") === "backfillfull")[0]!;
+    const fullMarker = storagePanel.findAll((n) => n.getAttribute("data-ratio-kind") === "full")[0]!;
+    expect(nearfullMarker.style.left).toBe("75%");
+    expect(backfillMarker.style.left).toBe("80%");
+    expect(fullMarker.style.left).toBe("85%");
+    expect(storagePanel.textContent).toContain("nearfull 75%");
+    expect(storagePanel.textContent).toContain("backfillfull 80%");
+    expect(storagePanel.textContent).toContain("full 85%");
+
+    // PG state breakdown & degraded objects
+    expect(storagePanel.textContent).toContain("185 PGs");
+    expect(storagePanel.textContent).toContain("600/3600 objects degraded (16.667%)");
+    expect(storagePanel.textContent).toContain("active+undersized+degraded+remapped+backfilling");
+    expect(storagePanel.textContent).toContain("active+clean");
+
+    // Recovery readout & active flows
+    expect(storagePanel.textContent).toContain("400 MiB/s");
+    expect(storagePanel.textContent).toContain("100 objects/s");
+    expect(storagePanel.textContent).toContain("1 active flow");
+    expect(storagePanel.textContent).toContain("worker-0 → worker-1 (20 PGs)");
+
+    // Monitors quorum
+    expect(storagePanel.textContent).toContain("3 daemons, quorum a,b");
+
+    // OSD table & unassigned replacement disk
+    expect(storagePanel.textContent).toContain("osd.0");
+    expect(storagePanel.textContent).toContain("osd.7");
+    expect(storagePanel.textContent).toContain("rack-a");
+    expect(storagePanel.textContent).toContain("rack-b");
+    expect(storagePanel.textContent).toContain("78%");
+    expect(storagePanel.textContent).toContain("disk: OK");
+    expect(storagePanel.textContent).toContain("disk: Failed");
+    expect(storagePanel.textContent).toContain("d-w1-new (worker-1 bay 0)");
+    expect(storagePanel.textContent).toContain("disk: New · no OSD");
+
+    // Collapsible OSD section toggles cleanly
+    const osdHeaderBtn = storagePanel.findAll((n) => n.classList.contains("storage-section-header"))[0]!;
+    expect(osdHeaderBtn.getAttribute("aria-expanded")).toBe("true");
+    osdHeaderBtn.click();
+    expect(storagePanel.findAll((n) => n.classList.contains("storage-osd-table"))).toHaveLength(0);
+    const reopenedHeaderBtn = storagePanel.findAll((n) => n.classList.contains("storage-section-header"))[0]!;
+    reopenedHeaderBtn.click();
+    expect(storagePanel.findAll((n) => n.classList.contains("storage-osd-table"))).toHaveLength(1);
+
+    // Workloads panel highlights storageBlocked workload while showing running pod as frozen
+    const workloadsGrid = root.findAll((n) => n.classList.contains("workloads-grid"))[0]!;
+    const blockedChip = workloadsGrid.findAll((n) => n.getAttribute("data-storage-blocked") === "true")[0]!;
+    expect(blockedChip.classList.contains("workload-chip-storage-blocked")).toBe(true);
+    expect(blockedChip.textContent).toContain("postgres");
+    expect(blockedChip.textContent).toContain("I/O blocked");
+    expect(blockedChip.textContent).toContain("1 running · I/O frozen");
+
+    // Storage camera preset button is visible and invokes onCameraPreset("storage")
+    expect(storageCamBtn.classList.contains("ui-hidden")).toBe(false);
+    storageCamBtn.click();
+    expect(cb.onCameraPreset).toHaveBeenCalledWith("storage");
+
+    // Network overlay defaults to On when snapshot.storage is present
+    const netOverlayBtn = root.findAll((n) => n.getAttribute("data-control") === "network-overlay")[0]!;
+    expect(netOverlayBtn.textContent).toContain("Network: On");
+
+    // Terminal & command picker reuse cleanly with storage commands
+    const opLog = root.findAll((n) => n.classList.contains("op-log-panel"))[0]!;
+    expect(opLog.classList.contains("op-log-terminal")).toBe(true);
+    expect(opLog.textContent).toContain("Storage Recovery Terminal");
+    expect(opLog.textContent).toContain("ceph -s");
+    fakeDoc.dispatchKey({ key: "1" });
+    expect(cb.onAction).toHaveBeenCalledWith({
+      type: "choose",
+      decisionId: "replace-step-1",
+      optionId: "remove-osd-7",
+    });
+
+    // Event log formats disk-status and osd-status events cleanly
+    ui.handleEvents([
+      { type: "disk-status", at: 60, diskId: "d-w1-1", health: "failed" },
+      { type: "osd-status", at: 60, osdId: 7, up: false, in: true },
+      { type: "osd-status", at: 660, osdId: 7, up: false, in: false },
+      { type: "disk-status", at: 900, diskId: "d-w1-1", health: "removed" },
+      { type: "disk-status", at: 1200, diskId: "d-w1-new", health: "new" },
+    ]);
+    const eventLogList = root.findAll((n) => n.classList.contains("event-log-list"))[0]!;
+    expect(eventLogList.textContent).toContain("Disk d-w1-1: failed");
+    expect(eventLogList.textContent).toContain("osd.7 down, in");
+    expect(eventLogList.textContent).toContain("osd.7 down, out");
+    expect(eventLogList.textContent).toContain("Disk d-w1-1: removed");
+    expect(eventLogList.textContent).toContain("Disk d-w1-new: new");
+
+    // Switching back to a non-storage snapshot hides Storage panel & Storage camera button cleanly
+    ui.update(makeSnapshot(), playback);
+    expect(hudLayer.classList.contains("hud-has-storage")).toBe(false);
+    expect(storagePanel.classList.contains("ui-hidden")).toBe(true);
+    expect(storageCamBtn.classList.contains("ui-hidden")).toBe(true);
+    expect(leftTitle.textContent).toBe("Control Plane");
+
+    ui.dispose();
+  });
 });

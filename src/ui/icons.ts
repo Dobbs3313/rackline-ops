@@ -31,7 +31,9 @@ export type UiIconName =
   | "clock"
   | "vm"
   | "migrate"
-  | "network";
+  | "network"
+  | "disk"
+  | "flag";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -209,6 +211,16 @@ const ICON_SHAPES: Record<UiIconName, SvgShapeSpec[]> = {
     { tag: "rect", x: "16", y: "17", width: "6", height: "5", rx: "1" },
     { tag: "line", x1: "12", y1: "7", x2: "12", y2: "12" },
     { tag: "path", d: "M5 17v-3a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v3" },
+  ],
+  disk: [
+    { tag: "rect", x: "3", y: "4", width: "18", height: "16", rx: "2" },
+    { tag: "line", x1: "3", y1: "14", x2: "21", y2: "14" },
+    { tag: "line", x1: "7", y1: "17", x2: "7.01", y2: "17" },
+    { tag: "line", x1: "11", y1: "17", x2: "11.01", y2: "17" },
+  ],
+  flag: [
+    { tag: "path", d: "M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" },
+    { tag: "line", x1: "4", y1: "22", x2: "4", y2: "15" },
   ],
 };
 
