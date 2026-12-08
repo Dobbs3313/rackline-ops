@@ -2176,4 +2176,255 @@ describe("createUI", () => {
 
     ui.dispose();
   });
+
+  it("renders Network panel (devices, bonds, VIPs, change window), node STATUS/readyCondition/taints, Terminating/unreachable pods, and Lesson 7 terminal/command picker", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: false };
+
+    // Lessons 1-6 (no snapshot.network): network panel remains hidden
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    ui.update(makeSnapshot(), playback);
+    const networkPanel = root.findAll((n) => n.classList.contains("network-panel"))[0]!;
+    expect(networkPanel.classList.contains("ui-hidden")).toBe(true);
+
+    // Lesson 7 snapshot with snapshot.network, change-window, taints, Terminating/unreachable pods, and terminal command picker
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "happy");
+    const netSnap = makeSnapshot({
+      fromVersion: "10.4.2",
+      toVersion: "10.6.1",
+      clusterVersion: "4.22.24",
+      vocabulary: {
+        node: "Node",
+        group: "MachineConfigPool",
+        component: "ClusterOperator",
+        drain: "Drain",
+        disruptionRule: "PodDisruptionBudget",
+        workloadInstance: "Pod",
+        operation: "Switch Maintenance",
+      },
+      datacenter: {
+        racks: [],
+        servers: [],
+        networkDevices: [
+          { id: "leaf-a1", name: "leaf-a1", kind: "leaf-switch", rackId: "rack-a", slotU: 42, heightU: 1, model: "1U 48-port 25G leaf switch", portCount: 56 },
+          { id: "leaf-c1", name: "leaf-c1", kind: "leaf-switch", rackId: "rack-c", slotU: 42, heightU: 1, model: "1U 48-port 25G leaf switch", portCount: 56 },
+          { id: "leaf-c2", name: "leaf-c2", kind: "leaf-switch", rackId: "rack-c", slotU: 41, heightU: 1, model: "1U 48-port 25G leaf switch", portCount: 56 },
+        ],
+        networkLinks: [
+          { id: "w4-f0", a: { kind: "server", id: "w1", port: "ens1f0" }, b: { kind: "device", id: "leaf-c1", port: "2" }, role: "data", bond: "bond0" },
+          { id: "w4-f1", a: { kind: "server", id: "w1", port: "ens1f1" }, b: { kind: "device", id: "leaf-c2", port: "2" }, role: "data", bond: "bond0" },
+        ],
+      },
+      nodes: [
+        {
+          id: "cp0",
+          name: "cp-0",
+          role: "control-plane",
+          groupId: "master",
+          lifecycle: "ready",
+          schedulable: false,
+          version: "4.22.24",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 8,
+          allocatedCpu: 4,
+          readyCondition: "True",
+          unreachable: false,
+        },
+        {
+          id: "w0",
+          name: "worker-0",
+          role: "worker",
+          groupId: "worker",
+          lifecycle: "ready",
+          schedulable: true,
+          version: "4.22.24",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 16,
+          allocatedCpu: 4,
+          readyCondition: "True",
+          unreachable: false,
+        },
+        {
+          id: "w1",
+          name: "worker-4",
+          role: "worker",
+          groupId: "worker",
+          lifecycle: "not-ready",
+          schedulable: false,
+          version: "4.22.24",
+          power: "on",
+          healthLed: "amber",
+          capacityCpu: 16,
+          allocatedCpu: 2,
+          readyCondition: "Unknown",
+          unreachable: true,
+          taints: [
+            "node.kubernetes.io/unreachable:NoSchedule",
+            "node.kubernetes.io/unreachable:NoExecute",
+          ],
+          activity: "pods deleted in 4:52",
+        },
+      ],
+      groups: [
+        { id: "master", name: "master", nodeIds: ["cp0"], paused: false, maxUnavailable: 1, updatedCount: 1, updatingCount: 0, degradedCount: 0 },
+        { id: "worker", name: "worker", nodeIds: ["w0", "w1"], paused: false, maxUnavailable: 1, updatedCount: 1, updatingCount: 0, degradedCount: 1 },
+      ],
+      workloads: [
+        {
+          id: "pg",
+          name: "postgres",
+          kind: "app",
+          controller: "StatefulSet",
+          replicas: 1,
+          cpuPerReplica: 2,
+          disruption: { kind: "minAvailable", value: 1 },
+          colorIndex: 5,
+          availableReplicas: 0,
+        },
+      ],
+      pods: [
+        { id: "postgres-0", workloadId: "pg", nodeId: "w1", phase: "terminating", unreachable: true },
+      ],
+      components: [
+        {
+          id: "kube-controller-manager",
+          name: "kube-controller-manager",
+          group: "ClusterOperators",
+          version: "4.22.24",
+          available: true,
+          progressing: false,
+          degraded: false,
+          message: "Zone mode: PartialDisruption — evictions paused",
+        },
+        {
+          id: "cw-0",
+          name: "leaf-a1",
+          group: "change-window",
+          version: "10.6.1",
+          available: true,
+          progressing: false,
+          degraded: false,
+          message: "complete",
+        },
+        {
+          id: "cw-1",
+          name: "leaf-c1",
+          group: "change-window",
+          version: "10.4.2",
+          available: false,
+          progressing: true,
+          degraded: false,
+          message: "reloading",
+        },
+      ],
+      network: {
+        devices: [
+          { id: "leaf-a1", status: "up", firmware: "10.6.1" },
+          { id: "leaf-c1", status: "rebooting", firmware: "10.4.2", activity: "reloading" },
+          { id: "leaf-c2", status: "up", firmware: "10.4.2" },
+        ],
+        links: [
+          { id: "w4-f0", status: "down", active: false, failureCount: 1 },
+          { id: "w4-f1", status: "down", active: false, failureCount: 1 },
+        ],
+        bonds: [
+          {
+            serverId: "w1",
+            name: "bond0",
+            mode: "fault-tolerance (active-backup)",
+            memberLinkIds: ["w4-f0", "w4-f1"],
+            status: "down",
+          },
+        ],
+        vips: [
+          { id: "api-vip", name: "API VIP", holderNodeId: "cp0" },
+          { id: "ingress-vip", name: "Ingress VIP", holderNodeId: "w0" },
+        ],
+      },
+      operationLog: [
+        {
+          at: 10,
+          kind: "command",
+          shellPrompt: "[admin@workstation ~]$",
+          text: "oc debug node/worker-4 -- chroot /host cat /proc/net/bonding/bond0",
+        },
+        {
+          at: 12,
+          kind: "output",
+          text: "Bonding Mode: fault-tolerance (active-backup)",
+        },
+        {
+          at: 12,
+          kind: "output",
+          text: "MII Status: down",
+        },
+      ],
+      pendingDecision: {
+        id: "s6-cordon",
+        style: "command",
+        shellPrompt: "[admin@workstation ~]$",
+        prompt: "worker-4 has a degraded bond. Pick the next command:",
+        options: [
+          { id: "cordon", label: "oc adm cordon worker-4" },
+          { id: "skip", label: "oc get nodes" },
+        ],
+      },
+    });
+
+    ui.update(netSnap, playback);
+
+    // Left panel: Network panel visible with zone-mode banner, VIPs, Change Window, Devices, Bonds
+    expect(networkPanel.classList.contains("ui-hidden")).toBe(false);
+    const leftTitle = root.findAll((n) => n.classList.contains("hud-panel-title"))[0]!;
+    expect(leftTitle.textContent).toBe("Network");
+    expect(networkPanel.textContent).toContain("Zone mode: PartialDisruption — evictions paused");
+    expect(networkPanel.textContent).toContain("API VIP");
+    expect(networkPanel.textContent).toContain("cp-0");
+    expect(networkPanel.textContent).toContain("Ingress VIP");
+    expect(networkPanel.textContent).toContain("worker-0");
+    expect(networkPanel.textContent).toContain("Change Window");
+    expect(networkPanel.textContent).toContain("CURRENT");
+    expect(networkPanel.textContent).toContain("leaf-c1");
+    expect(networkPanel.textContent).toContain("reloading");
+    expect(networkPanel.textContent).toContain("10.6.1");
+    expect(networkPanel.textContent).toContain("bond0");
+    expect(networkPanel.textContent).toContain("ens1f0 down");
+    expect(networkPanel.textContent).toContain("ens1f1 down");
+    expect(networkPanel.textContent).toContain("None");
+
+    // Right panel: Nodes show oc get nodes STATUS, Ready condition, Unreachable, and Taints as text
+    const rightPanel = root.findAll((n) => n.classList.contains("hud-panel-right"))[0]!;
+    expect(rightPanel.textContent).toContain("NotReady,SchedulingDisabled");
+    expect(rightPanel.textContent).toContain("Ready=Unknown");
+    expect(rightPanel.textContent).toContain("Ready=True");
+    expect(rightPanel.textContent).toContain("Unreachable");
+    expect(rightPanel.textContent).toContain("node.kubernetes.io/unreachable:NoSchedule");
+    expect(rightPanel.textContent).toContain("node.kubernetes.io/unreachable:NoExecute");
+
+    // Workloads show StatefulSet, unreachable, Terminating, and affected pod text
+    expect(rightPanel.textContent).toContain("StatefulSet");
+    expect(rightPanel.textContent).toContain("1 unreachable");
+    expect(rightPanel.textContent).toContain("1 Terminating");
+    expect(rightPanel.textContent).toContain("postgres-0: Terminating · unreachable (worker-4)");
+
+    // Terminal panel & command picker work cleanly for Lesson 7
+    const opLog = root.findAll((n) => n.classList.contains("op-log-panel"))[0]!;
+    expect(opLog.classList.contains("op-log-terminal")).toBe(true);
+    expect(opLog.textContent).toContain("Switch Maintenance Terminal");
+    expect(opLog.textContent).toContain("[admin@workstation ~]$");
+    expect(opLog.textContent).toContain("Bonding Mode: fault-tolerance (active-backup)");
+
+    fakeDoc.dispatchKey({ key: "1" });
+    expect(cb.onAction).toHaveBeenCalledWith({
+      type: "choose",
+      decisionId: "s6-cordon",
+      optionId: "cordon",
+    });
+
+    ui.dispose();
+  });
 });

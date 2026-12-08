@@ -13,8 +13,8 @@ const SIM_SOURCES = import.meta.glob(
 ) as Record<string, string>;
 
 describe("lessons registry and module isolation", () => {
-  it("lists Lessons 1, 2, 3, 4, 5, and 6 as available with verified topologies and versions", () => {
-    expect(LESSONS.length).toBeGreaterThanOrEqual(6);
+  it("lists Lessons 1–7 as available with verified topologies and versions", () => {
+    expect(LESSONS.length).toBeGreaterThanOrEqual(7);
 
     const openshift = LESSONS.find((l) => l.id === "openshift-upgrade");
     expect(openshift?.available).toBe(true);
@@ -75,6 +75,17 @@ describe("lessons registry and module isolation", () => {
       expect(vm.replicas).toBe(1);
       expect(vm.name.length).toBeLessThanOrEqual(47);
     }
+
+    const net = LESSONS.find((l) => l.id === "network-maintenance");
+    expect(net).toBeDefined();
+    expect(net?.available).toBe(true);
+    expect(net?.platformId).toBe("openshift-network");
+    expect(net?.scenarios.map((s) => s.hotkey)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    expect(net?.cluster.fromVersion).toBe("4.22.24");
+    expect(net?.cluster.toVersion).toBe("4.22.24");
+    expect(net?.cluster.machines).toHaveLength(9);
+    expect(net?.cluster.networkDevices).toHaveLength(13);
+    expect(net?.cluster.workloads.every((w) => w.controller !== undefined)).toBe(true);
   });
 
   it("throws clean errors for unknown lessons and scenarios", () => {
@@ -94,6 +105,12 @@ describe("lessons registry and module isolation", () => {
     expect(() =>
       createSimulation("openshift-virt", "missing-scenario", "walkthrough", 1),
     ).toThrow();
+    expect(() =>
+      createSimulation("network-maintenance", "missing-scenario", "walkthrough", 1),
+    ).toThrow();
+    expect(
+      createSimulation("network-maintenance", "happy-path", "walkthrough", 1).snapshot().network,
+    ).toBeDefined();
   });
 
   it("keeps simulation directories free of three.js and DOM globals", () => {

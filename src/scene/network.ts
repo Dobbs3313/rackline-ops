@@ -889,10 +889,10 @@ export function getVipAnchorPosition(
 ): THREE.Vector3 | null {
   const sp = layout.serverById.get(nodeId);
   if (!sp) return null;
-  const xOffset = 0.72 - vipIndexOnNode * 0.56;
+  const xOffset = 0.80 - vipIndexOnNode * 0.56;
   return out.set(
     sp.centerX + xOffset,
-    sp.topY + 0.145,
+    sp.topY + 0.165,
     sp.frontZ + 0.095,
   );
 }

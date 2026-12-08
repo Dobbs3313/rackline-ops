@@ -881,7 +881,7 @@ export function createScene(
   scene.add(vipLayerGroup);
 
   // Floating 3D zone-mode banner ("EVICTIONS PAUSED" in PartialDisruption / FullDisruption)
-  const zoneModeBannerGeo = new THREE.PlaneGeometry(3.45, 0.585);
+  const zoneModeBannerGeo = new THREE.PlaneGeometry(3.60, 0.61);
   const zoneModeBannerMat = new THREE.MeshBasicMaterial({
     transparent: true,
     opacity: 0.98,
@@ -2102,7 +2102,7 @@ export function createScene(
         }
         sv.timerStripMesh.visible = true;
         sv.timerStripMesh.position.set(
-          -0.14,
+          -0.24,
           sv.placement.chassisHeight * 0.5 + (cordoned ? 0.25 : 0.145),
           sv.placement.frontZ + 0.072,
         );
@@ -2124,11 +2124,19 @@ export function createScene(
         }
         sv.taintBadgeMesh.visible = true;
         const yBelow = dsMember ? -0.28 : -0.095;
-        sv.taintBadgeMesh.position.set(
-          0.18,
-          -sv.placement.chassisHeight * 0.5 + yBelow,
-          sv.placement.frontZ + 0.058,
-        );
+        if (sv.shelfGroup.visible) {
+          sv.taintBadgeMesh.position.set(
+            0,
+            sv.placement.shelfCenterY - sv.placement.centerY + yBelow,
+            sv.placement.shelfCenterZ + POD_SHELF_DEPTH * 0.5 + 0.028,
+          );
+        } else {
+          sv.taintBadgeMesh.position.set(
+            0.12,
+            -sv.placement.chassisHeight * 0.5 + yBelow,
+            sv.placement.frontZ + 0.058,
+          );
+        }
       } else {
         sv.taintBadgeMesh.visible = false;
       }
@@ -4121,6 +4129,7 @@ export function createScene(
 
     const computeRacks = currentLayout.racks.filter((r) => r.rack.kind !== "network");
     const targetRacks = computeRacks.length > 0 ? computeRacks : currentLayout.racks;
+    const computeRackIds = new Set(targetRacks.map((r) => r.rack.id));
     let sumX = 0;
     let maxTop = 5.5;
     for (const r of targetRacks) {
@@ -4128,9 +4137,31 @@ export function createScene(
       maxTop = Math.max(maxTop, r.totalHeight);
     }
     const cx = targetRacks.length > 0 ? sumX / targetRacks.length : 0;
-    const bob = Math.sin(networkTracker.getRealTime() * 4.5) * 0.03;
+
+    // Position cleanly inside the open vertical gap between compute servers and rack-top
+    // switches so the banner is never clipped behind the top HUD bar in Whole Room view.
+    let maxServerTopY = -Infinity;
+    for (const sp of currentLayout.servers) {
+      if (computeRackIds.has(sp.rackId)) {
+        maxServerTopY = Math.max(maxServerTopY, sp.topY);
+      }
+    }
+    let minDeviceBottomY = Infinity;
+    for (const nd of currentLayout.networkDevices) {
+      if (computeRackIds.has(nd.rackId)) {
+        minDeviceBottomY = Math.min(minDeviceBottomY, nd.bottomY);
+      }
+    }
+    const bannerY =
+      Number.isFinite(maxServerTopY) &&
+      Number.isFinite(minDeviceBottomY) &&
+      minDeviceBottomY - maxServerTopY >= 1.15
+        ? (maxServerTopY + 0.34 + minDeviceBottomY) * 0.5
+        : maxTop - 0.25;
+
+    const bob = Math.sin(networkTracker.getRealTime() * 4.5) * 0.025;
     zoneModeBannerMesh.visible = true;
-    zoneModeBannerMesh.position.set(cx, maxTop + 0.88 + bob, SERVER_FRONT_Z + 0.34);
+    zoneModeBannerMesh.position.set(cx, bannerY + bob, SERVER_FRONT_Z + 0.42);
   }
 
   function checkAutoFollow(): void {
@@ -5322,12 +5353,12 @@ function createServerVisual(
   disposables.push(noNetGeo, noNetMat);
 
   // Per-node countdown timer strip above a cut-off server (lazy texture)
-  const timerStripGeo = new THREE.PlaneGeometry(1.52, 0.266);
+  const timerStripGeo = new THREE.PlaneGeometry(1.36, 0.24);
   const timerStripMat = new THREE.MeshBasicMaterial({
     transparent: true,
   });
   const timerStripMesh = new THREE.Mesh(timerStripGeo, timerStripMat);
-  timerStripMesh.position.set(-0.14, sp.chassisHeight * 0.5 + 0.145, sp.frontZ + 0.072);
+  timerStripMesh.position.set(-0.24, sp.chassisHeight * 0.5 + 0.145, sp.frontZ + 0.072);
   timerStripMesh.renderOrder = 22;
   timerStripMesh.visible = false;
   group.add(timerStripMesh);
