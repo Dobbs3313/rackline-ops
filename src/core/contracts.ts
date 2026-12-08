@@ -24,6 +24,8 @@ export interface RackLayout {
   floorIndex: number; // left-to-right order on the data-hall floor, 0-based
   heightU: number; // 42 for a standard rack
   zone?: string; // availability zone this rack represents, e.g. "z1"
+  /** "network": holds only switches and routers (spines, edge routers). Default "compute". */
+  kind?: "compute" | "network";
 }
 
 export interface ServerLayout {
@@ -34,6 +36,45 @@ export interface ServerLayout {
   model: string; // display text, e.g. "1U Gen11-class"; never a vendor logo
   name?: string; // name plate for hypervisor hosts, e.g. "esxi-a1" (bare metal shows the node name)
   zone?: string; // availability zone, e.g. "z1"
+}
+
+/**
+ * Network gear mounted in racks. Switches and routers are drawn like servers but are never
+ * nodes: nothing is scheduled on them. Names and models are generic (no vendor names or logos).
+ *
+ * - "leaf-switch": top-of-rack data switch; each server has one bonded data cable to each of its
+ *   rack's two leaves.
+ * - "mgmt-switch": out-of-band management switch for the servers' BMC ports.
+ * - "spine-switch": connects every leaf; lives in the network rack.
+ * - "router": edge router between the data hall and the outside network.
+ */
+export type NetworkDeviceKind = "leaf-switch" | "mgmt-switch" | "spine-switch" | "router";
+
+export interface NetworkDeviceLayout {
+  id: Id;
+  name: string; // name plate, e.g. "leaf-b1"
+  kind: NetworkDeviceKind;
+  rackId: Id;
+  slotU: number; // lowest U it occupies, 1-based from the bottom
+  heightU: 1 | 2;
+  model: string; // generic display text, e.g. "1U 48-port 25G leaf switch"
+  portCount: number; // front-panel ports to draw
+}
+
+/** One end of a cable. `port` is the NIC name on a server ("ens1f0", "bmc") or a port label on a device ("25"). */
+export type LinkEnd =
+  | { kind: "server"; id: Id; port: string }
+  | { kind: "device"; id: Id; port: string }
+  | { kind: "external"; label: string }; // leaves the room, e.g. "Upstream network"
+
+export interface NetworkLinkLayout {
+  id: Id;
+  a: LinkEnd;
+  b: LinkEnd;
+  /** data: server ↔ leaf; mgmt: BMC ↔ mgmt switch; uplink: switch ↔ switch/router; wan: router ↔ outside. */
+  role: "data" | "mgmt" | "uplink" | "wan";
+  /** Server data links that are members of a bond, e.g. "bond0". */
+  bond?: string;
 }
 
 /** Power/firmware state of the physical server. */
@@ -82,6 +123,15 @@ export interface NodeState {
   zone?: string; // availability zone
   /** The current step in the platform's own words, e.g. "executing drain", "starting jobs". */
   activity?: string;
+  /**
+   * The node's Ready condition status as `oc describe node` shows it. "Unknown" means the kubelet
+   * stopped reporting (e.g. the node lost its network); lifecycle is then "not-ready".
+   */
+  readyCondition?: "True" | "False" | "Unknown";
+  /** Taints exactly as `oc describe node` lists them, e.g. "node.kubernetes.io/unreachable:NoExecute". */
+  taints?: string[];
+  /** True while the cluster cannot reach this node at all (no working network path). */
+  unreachable?: boolean;
   /** Certificate trust on this node (certificate rotation lessons). */
   trust?: {
     trusts: Id[]; // CertificateState ids of the CA versions this node trusts
@@ -108,6 +158,11 @@ export interface PodState {
    * becomes the target. Id of the matching MigrationState in ClusterSnapshot.migrations.
    */
   migrationId?: Id;
+  /**
+   * True while this pod's node is unreachable: the pod may still be running there, but the cluster
+   * can't see it and nothing can reach it (it no longer counts as available). Network lessons.
+   */
+  unreachable?: boolean;
 }
 
 /** Kubernetes PodDisruptionBudget-style rule; other platforms map onto it. */
@@ -130,7 +185,11 @@ export interface WorkloadState {
   memoryPerReplicaGiB?: number;
   /** Set when this workload is one guest virtual machine (replicas = 1, its pod is the virt-launcher pod). */
   vm?: VirtualMachineInfo;
+  /** The Kubernetes controller that owns its pods, when the lesson cares (they react differently to lost nodes). */
+  controller?: WorkloadController;
 }
+
+export type WorkloadController = "Deployment" | "StatefulSet" | "DaemonSet";
 
 /**
  * A guest VM that runs inside a pod on a Kubernetes node (OpenShift Virtualization / KubeVirt).
@@ -261,7 +320,14 @@ export interface ClusterSnapshot {
   overallProgress: number; // 0..1
   finished: boolean;
   stalled: boolean; // true while the operation cannot make progress on its own
-  datacenter: { racks: RackLayout[]; servers: ServerLayout[] };
+  datacenter: {
+    racks: RackLayout[];
+    servers: ServerLayout[];
+    /** Switches and routers in the racks. Every lesson has them; the scene draws them. */
+    networkDevices?: NetworkDeviceLayout[];
+    /** Cables between servers, switches and routers. */
+    networkLinks?: NetworkLinkLayout[];
+  };
   nodes: NodeState[];
   workloads: WorkloadState[];
   pods: PodState[];
@@ -282,6 +348,62 @@ export interface ClusterSnapshot {
   trustLinks?: TrustLink[];
   /** Live migrations: in-flight ones plus recently finished ones (OpenShift Virtualization lessons). */
   migrations?: MigrationState[];
+  /**
+   * Live state of the network gear and cables. Lessons that don't simulate the network leave it
+   * out, and everything in datacenter.networkDevices / networkLinks is drawn as up.
+   */
+  network?: NetworkState;
+}
+
+export type NetworkDeviceStatus = "up" | "upgrading" | "rebooting" | "down";
+
+export interface NetworkDeviceState {
+  id: Id; // NetworkDeviceLayout.id
+  status: NetworkDeviceStatus;
+  /** Software version for display, generic, e.g. "10.4.2". */
+  firmware?: string;
+  /** 0..1 while upgrading or rebooting. */
+  progress?: number;
+  /** The current step in plain words, e.g. "installing new image", "reloading". */
+  activity?: string;
+}
+
+export interface NetworkLinkState {
+  id: Id; // NetworkLinkLayout.id
+  status: "up" | "down";
+  /** True while the link goes up and down repeatedly (a bad cable or optic). */
+  flapping?: boolean;
+  /** Bond members only: true on the link currently carrying the bond's traffic (active-backup). */
+  active?: boolean;
+  /** Times this link went down, as the bond's "Link Failure Count" shows it. */
+  failureCount?: number;
+}
+
+/** A Linux bond on a server (e.g. bond0 over ens1f0 + ens1f1, one cable to each leaf). */
+export interface BondState {
+  serverId: Id;
+  name: string; // "bond0"
+  /** Bonding mode exactly as /proc/net/bonding shows it, e.g. "fault-tolerance (active-backup)". */
+  mode: string;
+  memberLinkIds: Id[];
+  activeLinkId?: Id;
+  /** up: every member up; degraded: some member down but traffic flows; down: no member up. */
+  status: "up" | "degraded" | "down";
+}
+
+/** A floating virtual IP the cluster keeps on one node at a time (on-prem API / Ingress VIP). */
+export interface VirtualIpState {
+  id: Id;
+  name: string; // "API VIP", "Ingress VIP"
+  /** The node that answers for it now; undefined while no node does. */
+  holderNodeId?: Id;
+}
+
+export interface NetworkState {
+  devices: NetworkDeviceState[];
+  links: NetworkLinkState[];
+  bonds?: BondState[];
+  vips?: VirtualIpState[];
 }
 
 export interface CertificateState {
@@ -361,6 +483,12 @@ export type SimEvent =
   | { type: "caption"; at: number; caption: Caption }
   /** A restore rewound the cluster to a backup: workloads created after it are gone. */
   | { type: "cluster-restored"; at: number; backupId: Id; removedWorkloadIds: Id[] }
+  /** Network lessons: a cable went down or came back. */
+  | { type: "link-status"; at: number; linkId: Id; status: "up" | "down" }
+  /** Network lessons: a switch or router changed state (upgrading, rebooting, back up, failed). */
+  | { type: "network-device"; at: number; deviceId: Id; status: NetworkDeviceStatus }
+  /** Network lessons: a virtual IP moved to another node (or to none). */
+  | { type: "vip-moved"; at: number; vipId: Id; fromNodeId?: Id; toNodeId?: Id }
   | { type: "finished"; at: number; success: boolean };
 
 // ---------------------------------------------------------------------------
@@ -459,6 +587,7 @@ export interface WorkloadSpec {
   memoryPerReplicaGiB?: number;
   /** A guest VM (OpenShift Virtualization): replicas must be 1. */
   vm?: VirtualMachineInfo;
+  controller?: WorkloadController;
 }
 
 export interface ClusterSpec {
@@ -468,6 +597,9 @@ export interface ClusterSpec {
   racks: RackLayout[];
   /** When set, datacenter.servers are these hosts and machines with hostServerId are VMs. */
   hosts?: HostSpec[];
+  /** Switches and routers; copied to snapshot.datacenter. */
+  networkDevices?: NetworkDeviceLayout[];
+  networkLinks?: NetworkLinkLayout[];
   machines: MachineSpec[];
   groups: { id: Id; name: string; maxUnavailable: number; paused?: boolean }[];
   workloads: WorkloadSpec[];
@@ -495,7 +627,7 @@ export interface LessonDefinition {
 // The scene and UI import only this file (never src/platforms or src/lessons).
 // ---------------------------------------------------------------------------
 
-export type CameraPreset = "room" | "control-plane" | "workers";
+export type CameraPreset = "room" | "control-plane" | "workers" | "network";
 
 export interface PlaybackState {
   playing: boolean;

@@ -125,6 +125,14 @@ function formatSimEventSummary(event: SimEvent, vocab?: PlatformVocabulary): str
       return event.removedWorkloadIds.length > 0
         ? `Restored from backup ${event.backupId}; gone (created after it): ${event.removedWorkloadIds.join(", ")}`
         : `Restored from backup ${event.backupId}`;
+    case "link-status":
+      return `Link ${event.linkId} ${event.status}`;
+    case "network-device":
+      return `${event.deviceId}: ${event.status}`;
+    case "vip-moved":
+      return event.toNodeId
+        ? `${event.vipId} moved to ${event.toNodeId}`
+        : `${event.vipId} has no holder`;
     case "finished":
       return event.success ? `${opLabel} finished successfully` : `${opLabel} finished with faults`;
   }
