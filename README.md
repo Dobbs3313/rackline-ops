@@ -8,7 +8,7 @@ rotation and live migration. You can watch a lesson step by step or run it yours
 [latest release](https://github.com/Dobbs3313/rackline-ops/releases/latest) and open it in a
 browser. It's one offline file: no install, no internet needed.
 
-![Lesson 6: VMs live-migrating off a draining OpenShift worker](docs/screenshots/virt/02-happy-path-live-migration-1920.png)
+![Lesson 1: the bare-metal OpenShift racks in the daylight data hall](docs/screenshots/polish/after-v2-lesson1-start-1440x900.png)
 
 *"Rackline Ops" is a working title.*
 
@@ -28,10 +28,15 @@ browser. It's one offline file: no install, no internet needed.
 
 Every lesson has several scenarios: a happy path, the failures admins actually hit, and traps.
 
-- **Walkthrough mode** is for presenting to a room. It has captions, step controls, camera presets
-  and an operation log.
+- **Walkthrough mode** is for presenting to a room. It has step controls, camera presets, an
+  operation log and captions (off at first; press `C` to show them).
 - **Challenge mode** is for learners. You make the admin decisions and are scored on keeping apps
   available, time taken and mistakes, with a debrief on what a real admin would have done.
+
+The gear button in the bottom bar (or `V`) sets the captions, a larger text size for projectors
+(`T`) and the room around the racks (`D`): a bright daylight data hall, a simple room for slower
+laptops, or the original dark room. Browser zoom (`Cmd/Ctrl` `+` and `−`) scales the whole screen.
+The game remembers these settings.
 
 ## How accurate is it?
 
