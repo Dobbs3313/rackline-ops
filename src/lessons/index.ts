@@ -2,21 +2,25 @@ import type { Id, LessonDefinition, Mode, PlatformModule, Simulation } from "../
 import { cloudfoundryPlatform } from "../platforms/cloudfoundry";
 import { kubernetesPlatform } from "../platforms/kubernetes";
 import { openshiftPlatform } from "../platforms/openshift";
+import { openshiftDrPlatform } from "../platforms/openshift-dr";
 import { OpenShiftSimulation } from "../platforms/openshift/simulation";
 import { CLOUDFOUNDRY_UPGRADE_LESSON } from "./cloudfoundry-upgrade";
 import { KUBERNETES_UPGRADE_LESSON } from "./kubernetes-upgrade";
+import { OPENSHIFT_DR_LESSON } from "./openshift-dr";
 import { OPENSHIFT_LESSON_TIMING_SETTINGS, OPENSHIFT_UPGRADE_LESSON } from "./openshift-upgrade";
 
 export const LESSONS: LessonDefinition[] = [
   OPENSHIFT_UPGRADE_LESSON,
   CLOUDFOUNDRY_UPGRADE_LESSON,
   KUBERNETES_UPGRADE_LESSON,
+  OPENSHIFT_DR_LESSON,
 ];
 
 const PLATFORM_REGISTRY: Record<Id, PlatformModule> = {
   [openshiftPlatform.id]: openshiftPlatform,
   [cloudfoundryPlatform.id]: cloudfoundryPlatform,
   [kubernetesPlatform.id]: kubernetesPlatform,
+  [openshiftDrPlatform.id]: openshiftDrPlatform,
 };
 
 export function createSimulation(

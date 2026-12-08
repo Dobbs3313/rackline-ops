@@ -13,8 +13,8 @@ const SIM_SOURCES = import.meta.glob(
 ) as Record<string, string>;
 
 describe("lessons registry and module isolation", () => {
-  it("lists Lessons 1, 2, and 3 as available with verified topologies and versions", () => {
-    expect(LESSONS.length).toBeGreaterThanOrEqual(3);
+  it("lists Lessons 1, 2, 3, and 4 as available with verified topologies and versions", () => {
+    expect(LESSONS.length).toBeGreaterThanOrEqual(4);
 
     const openshift = LESSONS.find((l) => l.id === "openshift-upgrade");
     expect(openshift?.available).toBe(true);
@@ -40,6 +40,16 @@ describe("lessons registry and module isolation", () => {
     expect(k8s?.cluster.fromVersion).toBe("1.36.7");
     expect(k8s?.cluster.toVersion).toBe("1.37.3");
     expect(k8s?.cluster.machines).toHaveLength(9);
+
+    const dr = LESSONS.find((l) => l.id === "openshift-dr");
+    expect(dr).toBeDefined();
+    expect(dr?.available).toBe(true);
+    expect(dr?.platformId).toBe("openshift-dr");
+    expect(dr?.scenarios.map((s) => s.hotkey)).toEqual(["1", "2", "3", "4", "5", "6"]);
+    expect(dr?.cluster.fromVersion).toBe("4.22.24");
+    expect(dr?.cluster.toVersion).toBe("4.22.24");
+    expect(dr?.cluster.machines).toHaveLength(9);
+    expect(dr?.cluster.workloads.some((w) => w.id === "orders-db")).toBe(true);
   });
 
   it("throws clean errors for unknown lessons and scenarios", () => {
@@ -49,6 +59,9 @@ describe("lessons registry and module isolation", () => {
     ).toThrow();
     expect(() =>
       createSimulation("kubernetes-kubeadm-upgrade", "missing-scenario", "walkthrough", 1),
+    ).toThrow();
+    expect(() =>
+      createSimulation("openshift-dr", "missing-scenario", "walkthrough", 1),
     ).toThrow();
   });
 
