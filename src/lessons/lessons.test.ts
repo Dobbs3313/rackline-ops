@@ -14,8 +14,8 @@ const SIM_SOURCES = import.meta.glob(
 ) as Record<string, string>;
 
 describe("lessons registry and module isolation", () => {
-  it("lists Lessons 1–8 as available with verified topologies and versions", () => {
-    expect(LESSONS.length).toBeGreaterThanOrEqual(8);
+  it("lists Lessons 1–9 as available with verified topologies and versions", () => {
+    expect(LESSONS.length).toBeGreaterThanOrEqual(9);
 
     const openshift = LESSONS.find((l) => l.id === "openshift-upgrade");
     expect(openshift?.available).toBe(true);
@@ -99,6 +99,18 @@ describe("lessons registry and module isolation", () => {
     expect(storage?.cluster.disks).toHaveLength(12);
     expect(storage?.cluster.networkDevices).toHaveLength(13);
     expect(storage?.catalog?.activity).toBe("storage");
+
+    const cfHeal = LESSONS.find((l) => l.id === "cloudfoundry-cell-failure");
+    expect(cfHeal).toBeDefined();
+    expect(cfHeal?.available).toBe(true);
+    expect(cfHeal?.platformId).toBe("cloudfoundry-selfheal");
+    expect(cfHeal?.scenarios.map((s) => s.hotkey)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    expect(cfHeal?.cluster.fromVersion).toBe("11.0.5");
+    expect(cfHeal?.cluster.toVersion).toBe("11.0.5");
+    expect(cfHeal?.cluster.hosts).toHaveLength(9);
+    expect(cfHeal?.cluster.machines).toHaveLength(43);
+    expect(cfHeal?.cluster.networkDevices).toHaveLength(13);
+    expect(cfHeal?.catalog?.activity).toBe("self-healing");
   });
 
   it("throws clean errors for unknown lessons and scenarios", () => {
@@ -124,12 +136,23 @@ describe("lessons registry and module isolation", () => {
     expect(() =>
       createSimulation("storage-disk-failure", "missing-scenario", "walkthrough", 1),
     ).toThrow();
+    expect(() =>
+      createSimulation("cloudfoundry-cell-failure", "missing-scenario", "walkthrough", 1),
+    ).toThrow();
     expect(
       createSimulation("network-maintenance", "happy-path", "walkthrough", 1).snapshot().network,
     ).toBeDefined();
     expect(
       createSimulation("storage-disk-failure", "one-disk-dies", "walkthrough", 1).snapshot().storage,
     ).toBeDefined();
+    const cfHealSnap = createSimulation(
+      "cloudfoundry-cell-failure",
+      "cell-dies-heals",
+      "walkthrough",
+      1,
+    ).snapshot();
+    expect(cfHealSnap.selfHealing).toBeDefined();
+    expect(cfHealSnap.hostStates).toHaveLength(9);
   });
 
   it("keeps simulation directories free of three.js and DOM globals", () => {
@@ -143,7 +166,7 @@ describe("lessons registry and module isolation", () => {
     }
   });
 
-  it("provides valid catalog metadata for all 8 lessons while keeping catalog optional in the contract", () => {
+  it("provides valid catalog metadata for all 9 lessons while keeping catalog optional in the contract", () => {
     const validActivities = new Set<LessonActivity>([
       "upgrade",
       "disaster-recovery",
@@ -151,6 +174,7 @@ describe("lessons registry and module isolation", () => {
       "virtualization",
       "networking",
       "storage",
+      "self-healing",
       "operations",
     ]);
     const validLevels = new Set<LessonCatalogInfo["level"]>([
@@ -202,6 +226,11 @@ describe("lessons registry and module isolation", () => {
       "storage-disk-failure": {
         platform: "OpenShift",
         activity: "storage",
+        level: "Intermediate",
+      },
+      "cloudfoundry-cell-failure": {
+        platform: "Cloud Foundry",
+        activity: "self-healing",
         level: "Intermediate",
       },
     };

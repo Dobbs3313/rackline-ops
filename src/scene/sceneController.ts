@@ -65,6 +65,8 @@ import {
   createBlankingPanelTexture,
   createCopyCountBannerTexture,
   createCordonTagTexture,
+  createCrashBadgeTexture,
+  createCrashedPodTexture,
   createDatastoreBadgeTexture,
   createDiskBayTexture,
   createDissolveLabelTexture,
@@ -84,15 +86,19 @@ import {
   createNooutBannerTexture,
   createPendingSignTexture,
   createPodTexture,
+  createRackAzCapacityPillTexture,
   createRackHeaderTexture,
   createRackRailTexture,
   createRackStoragePillTexture,
   createRewindBannerTexture,
+  createSelfHealBannerTexture,
   createServerFrontTexture,
   createStatusTagTexture,
+  createSuspectPodTexture,
   createTaintBadgeTexture,
   createTrustBadgeTexture,
   createTrustLinkReasonTexture,
+  createTwoLayerStripTexture,
   createUnreachablePodTexture,
   createUpstreamWallTexture,
   createVipFlagTexture,
@@ -100,6 +106,7 @@ import {
   createVmBlockTexture,
   createZoneModeBannerTexture,
   drawCopyCountBanner,
+  drawCrashBadge,
   drawDatastoreBadge,
   drawDiskBay,
   drawDissolveLabel,
@@ -113,11 +120,14 @@ import {
   drawNodeTimerStrip,
   drawNooutBanner,
   drawPendingSign,
+  drawRackAzCapacityPill,
   drawRackStoragePill,
   drawRewindBanner,
+  drawSelfHealBanner,
   drawTaintBadge,
   drawTrustBadge,
   drawTrustLinkReasonLabel,
+  drawTwoLayerStrip,
   drawVipFlag,
   drawVmActivityTag,
   drawVmBlockPlate,
@@ -178,6 +188,27 @@ import {
   type GuestVmTileVisualState,
   type MigrationBeamVisual,
 } from "./virt";
+import {
+  SELF_HEAL_BANNER_Z,
+  SELF_HEAL_COLORS,
+  SelfHealAnimationTracker,
+  computeCrashedPodBadges,
+  computeRackAzCapacitySummaries,
+  computeSelfHealHudPlacements,
+  deriveSelfHealBannerVisual,
+  deriveTwoLayerStripState,
+  deriveVmSelfHealPlateInfo,
+  evaluateVmHopArc,
+  formatSimDuration,
+  hasAnySelfHealSignals,
+  hasHostStates,
+  hasSelfHealingState,
+  isVmDeadState,
+  resolveHostVisualState,
+  type ActiveVmHaHop,
+  type RackAzCapacitySummary,
+  type SelfHealHudPlacements,
+} from "./selfHeal";
 
 const FLIGHT_ARC_POOL_SIZE = 32;
 const FLIGHT_ARC_POINTS = 18;
@@ -185,6 +216,9 @@ const FLIGHT_ARC_SEGMENTS = FLIGHT_ARC_POINTS - 1;
 const FLIGHT_ARC_RADIUS = 0.032;
 const MAX_MIGRATION_BEAMS = 12;
 const MIGRATION_BEADS_PER_BEAM = 4;
+const CRASH_BADGE_POOL_SIZE = 16;
+const MAX_VM_HA_HOPS = 12;
+const VM_HA_HOP_SEGMENTS = 14;
 const INITIAL_TRUST_LINK_CAPACITY = 96;
 const TRUST_LINK_SEGMENTS = 12;
 const EVAC_OUTLINE_POOL_SIZE = 32;
@@ -226,6 +260,10 @@ interface VmVisual {
   trustBadgeMat: THREE.MeshBasicMaterial;
   trustBadgeTexture: DynamicCanvasTexture | null;
   lastTrustBadgeKey: string;
+  twoLayerStripMesh: THREE.Mesh;
+  twoLayerStripMat: THREE.MeshBasicMaterial;
+  twoLayerStripTexture: DynamicCanvasTexture | null;
+  lastTwoLayerKey: string;
   hitMesh: THREE.Mesh;
 }
 
@@ -333,6 +371,21 @@ interface RackStoragePillVisual {
   mesh: THREE.Mesh;
   mat: THREE.MeshBasicMaterial;
   texture: DynamicCanvasTexture;
+  lastKey: string;
+}
+
+interface RackAzCapacityPillVisual {
+  rackId: Id;
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  texture: DynamicCanvasTexture;
+  lastKey: string;
+}
+
+interface CrashBadgeSlot {
+  sprite: THREE.Sprite;
+  mat: THREE.SpriteMaterial;
+  texture: DynamicCanvasTexture | null;
   lastKey: string;
 }
 
@@ -511,6 +564,8 @@ export function createScene(
   const podTex = createPodTexture(anisotropy);
   const unreachablePodTex = createUnreachablePodTexture(anisotropy);
   const frozenPodTex = createFrozenPodTexture(anisotropy);
+  const suspectPodTex = createSuspectPodTexture(anisotropy);
+  const crashedPodTex = createCrashedPodTexture(anisotropy);
 
   const writingOsTagTex = createStatusTagTexture(
     "WRITING OS",
@@ -757,6 +812,57 @@ export function createScene(
   );
   frozenCageMesh.renderOrder = 10;
   scene.add(frozenCageMesh);
+
+  // Suspect ghost pods on a dead cell (zero-cost when count === 0)
+  const suspectPodMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    map: suspectPodTex,
+    transparent: true,
+    opacity: 0.24,
+    depthWrite: false,
+  });
+  let suspectPodMesh = createPodInstancedMesh(podGeo, suspectPodMat, podCapacity);
+  suspectPodMesh.renderOrder = 9;
+  scene.add(suspectPodMesh);
+
+  const suspectCageMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.72,
+    depthWrite: false,
+  });
+  let suspectCageMesh = createPodInstancedMesh(
+    terminatingCageGeo,
+    suspectCageMat,
+    podCapacity,
+  );
+  suspectCageMesh.renderOrder = 10;
+  scene.add(suspectCageMesh);
+
+  // Crashed pods with red X tile & crimson outline cage (zero-cost when count === 0)
+  const crashedPodMat = new THREE.MeshStandardMaterial({
+    color: "#ffffff",
+    map: crashedPodTex,
+    roughness: 0.36,
+    metalness: 0.1,
+  });
+  let crashedPodMesh = createPodInstancedMesh(podGeo, crashedPodMat, podCapacity);
+  crashedPodMesh.renderOrder = 9;
+  scene.add(crashedPodMesh);
+
+  const crashedCageMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.92,
+    depthWrite: false,
+  });
+  let crashedCageMesh = createPodInstancedMesh(
+    terminatingCageGeo,
+    crashedCageMat,
+    podCapacity,
+  );
+  crashedCageMesh.renderOrder = 11;
+  scene.add(crashedCageMesh);
 
   // Thick 3D tubular flight arc pool (instanced cylinders + nose spheres so arcs stay bold in room view)
   const arcSegmentGeo = new THREE.CylinderGeometry(1, 1, 1, 8, 1);
@@ -1058,6 +1164,66 @@ export function createScene(
 
   const rackStoragePillGeo = new THREE.PlaneGeometry(1.74, 0.274);
 
+  // Self-healing visual layer (hidden and zero-cost unless selfHealing / hostStates / suspect / crashed present)
+  const selfHealHudGroup = new THREE.Group();
+  selfHealHudGroup.visible = false;
+  scene.add(selfHealHudGroup);
+
+  const selfHealBannerGeo = new THREE.PlaneGeometry(4.35, 0.645);
+  const selfHealBannerMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    opacity: 0.98,
+    depthTest: false,
+  });
+  const selfHealBannerMesh = new THREE.Mesh(selfHealBannerGeo, selfHealBannerMat);
+  selfHealBannerMesh.renderOrder = 34;
+  selfHealBannerMesh.visible = false;
+  selfHealHudGroup.add(selfHealBannerMesh);
+  let selfHealBannerTexture: DynamicCanvasTexture | null = null;
+  let lastSelfHealBannerKey = "";
+
+  const rackAzCapacityPillGeo = new THREE.PlaneGeometry(2.14, 0.428);
+
+  const crashBadgePool: CrashBadgeSlot[] = [];
+  for (let i = 0; i < CRASH_BADGE_POOL_SIZE; i++) {
+    const mat = new THREE.SpriteMaterial({
+      transparent: true,
+      opacity: 0.98,
+      depthTest: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.scale.set(0.92, 0.92 * (128 / 448), 1);
+    sprite.renderOrder = 33;
+    sprite.visible = false;
+    selfHealHudGroup.add(sprite);
+    crashBadgePool.push({
+      sprite,
+      mat,
+      texture: null,
+      lastKey: "",
+    });
+  }
+
+  const haHopBeamMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.88,
+    depthWrite: false,
+  });
+  const haHopSegmentMesh = createDynamicInstancedMesh(
+    arcSegmentGeo,
+    haHopBeamMat,
+    MAX_VM_HA_HOPS * VM_HA_HOP_SEGMENTS,
+    17,
+  );
+  const haHopHeadMesh = createDynamicInstancedMesh(
+    flightHeadGeo,
+    haHopBeamMat,
+    MAX_VM_HA_HOPS,
+    18,
+  );
+  selfHealHudGroup.add(haHopSegmentMesh, haHopHeadMesh);
+
   const trustQuietHubMat = new THREE.MeshBasicMaterial({
     color: "#ffffff",
     transparent: true,
@@ -1213,6 +1379,7 @@ export function createScene(
   const guestVmTracker = new GuestVmAnimationTracker();
   const networkTracker = new NetworkAnimationTracker();
   const storageTracker = new StorageAnimationTracker();
+  const selfHealTracker = new SelfHealAnimationTracker();
   let currentSnapshot: ClusterSnapshot | null = null;
   let currentLayout: DatacenterLayout | null = null;
   let currentVmLayout: VmLayoutData | null = null;
@@ -1230,6 +1397,10 @@ export function createScene(
   const diskBayVisuals = new Map<Id, DiskBayVisual>();
   const serversWithDisks = new Set<Id>();
   const rackStoragePillVisuals = new Map<Id, RackStoragePillVisual>();
+  const rackAzCapacityPillVisuals = new Map<Id, RackAzCapacityPillVisual>();
+  let rackAzCapacitySummariesCache: RackAzCapacitySummary[] = [];
+  let selfHealHudPlacementsCache: SelfHealHudPlacements | null = null;
+  let activeVmHaHopsCache: ActiveVmHaHop[] = [];
   let currentDiskLayoutKey = "";
   let resolvedDiskBaysCache: ResolvedDiskBay[] = [];
   let storageCopyHealthCache: ReturnType<typeof computeStorageCopyHealth> = null;
@@ -1378,11 +1549,28 @@ export function createScene(
           ? `on ${podState.nodeId}`
           : "Pending";
       const phaseLabel = podState?.phase ?? "running";
+      const suspectSuffix = podState?.suspect ? " · suspect (not serving)" : "";
+      const crashSuffix =
+        podState?.phase === "crashed"
+          ? ` (×${Math.max(1, podState.crashCount ?? 1)})${
+              podState.restartAtSimSeconds !== undefined
+                ? ` · restart in ${formatSimDuration(Math.max(0, podState.restartAtSimSeconds - currentSnapshot.simSeconds))}`
+                : ""
+            }`
+          : "";
       const unreachSuffix = podState?.unreachable ? " · unreachable" : "";
       const blockedSuffix = wl?.storageBlocked ? " · I/O blocked" : "";
       const reasonSuffix = podState?.reason ? ` · ${podState.reason}` : "";
-      const text = `${wl?.name ?? hitPod.workloadId} (${hitPod.podId}) · ${phaseLabel}${unreachSuffix}${blockedSuffix} · ${locLabel}${reasonSuffix}`;
-      showTooltip(text, wl?.storageBlocked ? STORAGE_COLORS.frozenBorder : hitPod.colorHex, localX, localY);
+      const text = `${wl?.name ?? hitPod.workloadId} (${hitPod.podId}) · ${phaseLabel}${crashSuffix}${suspectSuffix}${unreachSuffix}${blockedSuffix} · ${locLabel}${reasonSuffix}`;
+      const tooltipColor =
+        podState?.phase === "crashed"
+          ? STATUS_COLORS.failed
+          : podState?.suspect
+            ? SELF_HEAL_COLORS.suspectCage
+            : wl?.storageBlocked
+              ? STORAGE_COLORS.frozenBorder
+              : hitPod.colorHex;
+      showTooltip(text, tooltipColor, localX, localY);
       return;
     }
 
@@ -1527,8 +1715,26 @@ export function createScene(
                   trustInfo.leafSignerName ? ` · Leaf: ${trustInfo.leafSignerName}` : ""
                 }`
               : "";
-            const text = `${node.name} · ${node.version} · ${node.lifecycle}${activitySuffix}${trustSuffix}${hostSuffix}`;
-            showTooltip(text, trustInfo ? trustInfo.accentHex : badgeColor, localX, localY);
+            const selfHealVmInfo =
+              hasSelfHealingState(currentSnapshot) || hasHostStates(currentSnapshot)
+                ? deriveVmSelfHealPlateInfo(
+                    node,
+                    selfHealTracker.isEmptyRecreatedCell(node.id),
+                  )
+                : null;
+            const capSuffix = selfHealVmInfo?.capacity
+              ? ` · ${selfHealVmInfo.capacity.barLabel}`
+              : "";
+            const emptyRecSuffix = selfHealVmInfo?.emptyRecreatedNote
+              ? ` · ${selfHealVmInfo.emptyRecreatedNote}`
+              : "";
+            const text = `${node.name} · ${node.version} · ${node.lifecycle}${activitySuffix}${capSuffix}${emptyRecSuffix}${trustSuffix}${hostSuffix}`;
+            const accentColor = selfHealVmInfo?.mode === "empty-recreated"
+              ? SELF_HEAL_COLORS.capEmptyRecreated
+              : trustInfo
+                ? trustInfo.accentHex
+                : badgeColor;
+            showTooltip(text, accentColor, localX, localY);
             return;
           }
         }
@@ -1616,8 +1822,13 @@ export function createScene(
           ).length;
           const hostTitle = currentSnapshot.vocabulary.host ?? "Host";
           const zoneSuffix = srv.zone ? ` · ${srv.zone}` : "";
-          const text = `${srv.name ?? srv.id}${zoneSuffix} · ${hostTitle} · ${hostedCount} VMs`;
-          showTooltip(text, "#38bdf8", localX, localY);
+          const hs = currentSnapshot.hostStates?.find((h) => h.serverId === srv.id);
+          const hostVisual = resolveHostVisualState(hs);
+          const hostStateSuffix = hostVisual
+            ? ` · power: ${hostVisual.power}${hostVisual.activity ? ` · ${hostVisual.activity}` : ""}`
+            : "";
+          const text = `${srv.name ?? srv.id}${zoneSuffix} · ${hostTitle} · ${hostedCount} VMs${hostStateSuffix}`;
+          showTooltip(text, hostVisual ? hostVisual.accentHex : "#38bdf8", localX, localY);
           return;
         }
       }
@@ -1672,6 +1883,7 @@ export function createScene(
       vv.activityTexture.texture.dispose();
       vv.followMarkerTexture.texture.dispose();
       vv.trustBadgeTexture?.texture.dispose();
+      vv.twoLayerStripTexture?.texture.dispose();
     }
     for (const d of disposableVmObjects) {
       d.dispose();
@@ -1745,10 +1957,30 @@ export function createScene(
     storageRecoveryGroup.visible = false;
   }
 
+  function clearSelfHealLayer(): void {
+    for (const pill of rackAzCapacityPillVisuals.values()) {
+      pill.mat.dispose();
+      pill.texture.texture.dispose();
+      selfHealHudGroup.remove(pill.mesh);
+    }
+    rackAzCapacityPillVisuals.clear();
+    selfHealBannerMesh.visible = false;
+    for (const slot of crashBadgePool) {
+      slot.sprite.visible = false;
+    }
+    haHopSegmentMesh.count = 0;
+    haHopHeadMesh.count = 0;
+    selfHealHudGroup.visible = false;
+    rackAzCapacitySummariesCache = [];
+    selfHealHudPlacementsCache = null;
+    activeVmHaHopsCache = [];
+  }
+
   function clearTopology(): void {
     clearVmLayer();
     clearGuestVmLayer();
     clearStorageLayer();
+    clearSelfHealLayer();
     resolvedTrustLinksCache = [];
     trustReasonLabelsCache = [];
     lastTrustLinksKey = "";
@@ -2067,6 +2299,9 @@ export function createScene(
         podCountByNode.set(pod.nodeId, (podCountByNode.get(pod.nodeId) ?? 0) + 1);
       }
     }
+    const hostStateByServerId = new Map(
+      (snapshot.hostStates ?? []).map((h) => [h.serverId, h]),
+    );
     const postBlinkOn = anim.getPostBlinkOn();
 
     for (const [serverId, sv] of serverVisuals) {
@@ -2084,6 +2319,126 @@ export function createScene(
         const hosted = vmsByHost.get(serverId) ?? [];
         const hostName = sv.placement.server.name ?? sv.placement.server.id;
         const hostZone = sv.placement.server.zone;
+        const hostVisual = resolveHostVisualState(hostStateByServerId.get(serverId));
+
+        if (hostVisual) {
+          const plateKey = `HOST_SH|${hostName}|${hostZone ?? ""}|${hosted.length}|${hostVisual.power}|${hostVisual.healthLed}|${hostVisual.statusTag}|${hostVisual.isDead ? "1" : "0"}|${hostVisual.isHaRestarting ? "1" : "0"}`;
+          if (sv.lastPlateKey !== plateKey) {
+            sv.lastPlateKey = plateKey;
+            drawHostPlate(sv.plateTexture, hostName, hostZone, hosted.length, hostVisual.isDead, hostVisual);
+          }
+
+          if (hostVisual.isRemoved) {
+            sv.chassisMat.color.set("#0d1119");
+            sv.driveLedMat.color.set("#111827");
+          } else if (hostVisual.power === "off") {
+            sv.chassisMat.color.set(SELF_HEAL_COLORS.deadHostBg);
+            sv.driveLedMat.color.set("#111827");
+          } else if (hostVisual.power === "faulted" || hostVisual.isDead) {
+            sv.chassisMat.color.set(SELF_HEAL_COLORS.faultedHostBg);
+            sv.driveLedMat.color.set(STATUS_COLORS.failed);
+          } else if (hostVisual.isHaRestarting) {
+            sv.chassisMat.color.set("#102238");
+            sv.driveLedMat.color.set(SELF_HEAL_COLORS.haHopBeam);
+          } else if (hostVisual.power === "post") {
+            sv.chassisMat.color.set("#152030");
+            sv.driveLedMat.color.set(STATUS_COLORS.working);
+          } else {
+            sv.chassisMat.color.set("#1c2432");
+            sv.driveLedMat.color.set("#22c55e");
+          }
+
+          if (hostVisual.healthLed === "red") {
+            const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 8.5);
+            sv.healthLedMat.color
+              .set(STATUS_COLORS.failed)
+              .lerp(new THREE.Color("#451015"), 1 - pulse);
+          } else if (hostVisual.healthLed === "amber") {
+            sv.healthLedMat.color.set(STATUS_COLORS.working);
+          } else if (hostVisual.healthLed === "off") {
+            sv.healthLedMat.color.set("#111827");
+          } else {
+            sv.healthLedMat.color.set(STATUS_COLORS.newVersion);
+          }
+
+          const anyActiveHosted = hosted.some((v) => v.lifecycle !== "ready");
+          sv.identifyLedMat.color.set(
+            hostVisual.isDead || hostVisual.isRemoved
+              ? "#111827"
+              : hostVisual.isHaRestarting || anyActiveHosted
+                ? "#38bdf8"
+                : "#1e4e8c",
+          );
+
+          sv.faultBadgeMesh.visible = hostVisual.isDead && !hostVisual.isRemoved;
+          if (sv.faultBadgeMesh.visible) {
+            const faultScale = 1 + 0.07 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 7));
+            sv.faultBadgeMesh.scale.set(faultScale, faultScale, 1);
+          }
+
+          if (hostVisual.isDead && !hostVisual.isRemoved) {
+            sv.outlineGroup.visible = true;
+            const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 8);
+            const col = new THREE.Color(STATUS_COLORS.failed).lerp(
+              new THREE.Color("#7f1d1d"),
+              1 - pulse,
+            );
+            for (const m of sv.outlineMats) {
+              m.map = null;
+              m.color.copy(col);
+              m.needsUpdate = true;
+            }
+          } else if (hostVisual.isHaRestarting) {
+            sv.outlineGroup.visible = true;
+            const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 7);
+            const col = new THREE.Color(SELF_HEAL_COLORS.haHopBeam).lerp(
+              new THREE.Color("#bae6fd"),
+              pulse * 0.45,
+            );
+            for (const m of sv.outlineMats) {
+              m.map = null;
+              m.color.copy(col);
+              m.needsUpdate = true;
+            }
+          } else {
+            sv.outlineGroup.visible = false;
+          }
+
+          if (hostVisual.activity) {
+            if (!sv.timerStripTexture) {
+              sv.timerStripTexture = createNodeTimerStripTexture(anisotropy);
+              sv.timerStripMat.map = sv.timerStripTexture.texture;
+              sv.timerStripMat.needsUpdate = true;
+            }
+            const tone = hostVisual.isDead
+              ? ("alert" as const)
+              : hostVisual.isHaRestarting
+                ? ("paused" as const)
+                : ("grace" as const);
+            const stripKey = `HOST_ACT|${hostVisual.activity}|${tone}`;
+            if (sv.lastTimerStripKey !== stripKey) {
+              sv.lastTimerStripKey = stripKey;
+              drawNodeTimerStrip(sv.timerStripTexture, hostVisual.activity, tone);
+            }
+            sv.timerStripMesh.visible = true;
+          } else {
+            sv.timerStripMesh.visible = false;
+          }
+
+          sv.chassisMat.emissive.setHex(0x000000);
+          sv.chassisMat.emissiveIntensity = 0;
+          sv.followGlowGroup.visible = false;
+          sv.followMarkerMesh.visible = false;
+          sv.datastoreBadgeMesh.visible = false;
+          sv.trustBadgeMesh.visible = false;
+          sv.leaderRimGroup.visible = false;
+          sv.noNetworkBadgeMesh.visible = false;
+          sv.taintBadgeMesh.visible = false;
+          sv.drainLockMesh.visible = false;
+          sv.ioBlockedMesh.visible = false;
+          continue;
+        }
+
         const anyFaulted = hosted.some((v) => v.power === "faulted");
         const anyFailed = hosted.some((v) => isNodeFailedState(v));
         const anyActive = hosted.some((v) => v.lifecycle !== "ready");
@@ -2882,6 +3237,12 @@ export function createScene(
     const hasAnyVmTrust = snapshot.nodes.some((n) => Boolean(n.hostServerId && n.trust));
     const caClassification = hasAnyVmTrust ? anim.getCaClassification(snapshot) : null;
     const caMemory = anim.getCaMemory();
+    const useSelfHealVmMode =
+      hasSelfHealingState(snapshot) || hasHostStates(snapshot);
+    const activeHopByNodeId = new Map<Id, ActiveVmHaHop>();
+    for (const hop of activeVmHaHopsCache) {
+      activeHopByNodeId.set(hop.nodeId, hop);
+    }
 
     for (const [nodeId, vv] of vmVisuals) {
       const node = nodeById.get(nodeId);
@@ -2892,15 +3253,25 @@ export function createScene(
         snapshot.fromVersion,
         snapshot.toVersion,
       );
-      const isFailed = isNodeFailedState(node);
+      const isFailed = useSelfHealVmMode ? isVmDeadState(node) : isNodeFailedState(node);
       const isActive = !isFailed && node.lifecycle !== "ready";
       const trustInfo =
         node.trust && caClassification
           ? classifyNodeTrust(node, caClassification, caMemory)
           : null;
       const compactForTrust = Boolean(trustInfo);
+      const isEmptyRecreated = useSelfHealVmMode
+        ? selfHealTracker.isEmptyRecreatedCell(nodeId)
+        : false;
+      const selfHealInfo =
+        useSelfHealVmMode && !compactForTrust
+          ? deriveVmSelfHealPlateInfo(node, isEmptyRecreated)
+          : null;
 
-      const plateKey = `${node.name}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}|${isFailed ? "1" : "0"}|${compactForTrust ? "T" : "V"}`;
+      const selfHealPlateSig = selfHealInfo
+        ? `|SH|${selfHealInfo.mode}|${selfHealInfo.ledColorHex}|${selfHealInfo.ledOff ? "0" : "1"}|${selfHealInfo.statusBadge}|${selfHealInfo.capacity ? `${Math.round(selfHealInfo.capacity.usedFraction * 100)}:${selfHealInfo.capacity.tone}:${selfHealInfo.capacity.barLabel}` : ""}`
+        : "";
+      const plateKey = `${node.name}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}|${isFailed ? "1" : "0"}|${compactForTrust ? "T" : "V"}${selfHealPlateSig}`;
       if (vv.lastPlateKey !== plateKey) {
         vv.lastPlateKey = plateKey;
         drawVmBlockPlate(
@@ -2911,22 +3282,40 @@ export function createScene(
           node.lifecycle,
           isFailed,
           compactForTrust,
+          selfHealInfo,
+        );
+      }
+
+      // Position VM at HA hop arc position when restarting on a sibling host, else resting slot
+      const activeHop = activeHopByNodeId.get(nodeId);
+      if (activeHop) {
+        vv.group.position.copy(activeHop.currentPos);
+      } else {
+        vv.group.position.set(
+          vv.placement.centerX,
+          vv.placement.centerY,
+          vv.placement.centerZ,
         );
       }
 
       const vmAnim = anim.getVmVisualState(node);
       const vFlash = anim.getVersionFlashStrength(nodeId);
       const rFlash = anim.getReadyFlashStrength(nodeId);
+      const emptyRecFlash = useSelfHealVmMode
+        ? selfHealTracker.getEmptyRecreatedFlashStrength(nodeId)
+        : 0;
       const trustFlash = anim.getTrustFlash(nodeId);
       const moveHl = anim.getNodeMoveHighlight(nodeId);
       const popScale =
         1 +
         vFlash * 0.1 +
+        emptyRecFlash * 0.06 +
+        (activeHop ? 0.08 : 0) +
         (trustFlash ? trustFlash.strength * 0.08 : 0) +
         (moveHl ? moveHl.strength * 0.055 : 0);
 
       vv.bodyGroup.scale.setScalar(vmAnim.scale * popScale);
-      vv.bodyMat.opacity = vmAnim.opacity;
+      vv.bodyMat.opacity = isFailed && useSelfHealVmMode ? 0.88 : vmAnim.opacity;
       vv.plateMat.opacity = vmAnim.opacity;
 
       // Per-VM Trust Badge (hidden and zero-texture-cost when node.trust is absent)
@@ -2955,14 +3344,19 @@ export function createScene(
       }
 
       if (isFailed) {
-        vv.bodyMat.color.set("#42141a");
+        vv.bodyMat.color.set(useSelfHealVmMode ? SELF_HEAL_COLORS.deadVmBg : "#42141a");
+      } else if (isEmptyRecreated) {
+        vv.bodyMat.color.set("#0d2422");
       } else if (node.lifecycle === "stopping" || node.lifecycle === "recreating") {
         vv.bodyMat.color.set("#121926");
       } else {
         vv.bodyMat.color.set("#1c2638");
       }
 
-      if (moveHl) {
+      if (activeHop) {
+        vv.bodyMat.emissive.set(SELF_HEAL_COLORS.haHopBeam);
+        vv.bodyMat.emissiveIntensity = 0.42;
+      } else if (moveHl) {
         vv.bodyMat.emissive
           .set(moveHl.colorHex)
           .lerp(
@@ -2970,16 +3364,23 @@ export function createScene(
             0.35,
           );
         vv.bodyMat.emissiveIntensity = 0.45 * moveHl.strength;
+      } else if (isEmptyRecreated && emptyRecFlash > 0.02) {
+        vv.bodyMat.emissive.set(SELF_HEAL_COLORS.capEmptyRecreated);
+        vv.bodyMat.emissiveIntensity = 0.25 * emptyRecFlash;
       } else {
         vv.bodyMat.emissive.setHex(0x000000);
         vv.bodyMat.emissiveIntensity = 0;
       }
 
-      vv.ghostLine.visible = vmAnim.ghostOpacity > 0.02;
+      vv.ghostLine.visible = vmAnim.ghostOpacity > 0.02 || Boolean(activeHop);
       if (vv.ghostLine.visible) {
-        vv.ghostMat.opacity = vmAnim.ghostOpacity;
+        vv.ghostMat.opacity = activeHop ? 0.78 : vmAnim.ghostOpacity;
         vv.ghostMat.color.set(
-          node.lifecycle === "recreating" ? "#38bdf8" : STATUS_COLORS.newVersion,
+          activeHop
+            ? SELF_HEAL_COLORS.haHopBeam
+            : node.lifecycle === "recreating"
+              ? "#38bdf8"
+              : STATUS_COLORS.newVersion,
         );
       }
 
@@ -2988,6 +3389,15 @@ export function createScene(
         const col = new THREE.Color(STATUS_COLORS.failed).lerp(
           new THREE.Color("#7f1d1d"),
           1 - vmAnim.pulse,
+        );
+        for (const m of vv.outlineMats) {
+          m.color.copy(col);
+        }
+      } else if (activeHop) {
+        vv.outlineGroup.visible = true;
+        const col = new THREE.Color(SELF_HEAL_COLORS.haHopBeam).lerp(
+          new THREE.Color("#e0f2fe"),
+          vmAnim.pulse * 0.4,
         );
         for (const m of vv.outlineMats) {
           m.color.copy(col);
@@ -3016,6 +3426,15 @@ export function createScene(
         for (const m of vv.outlineMats) {
           m.color.copy(hlCol);
         }
+      } else if (isEmptyRecreated) {
+        vv.outlineGroup.visible = true;
+        const recCol = new THREE.Color(SELF_HEAL_COLORS.capEmptyRecreated).lerp(
+          new THREE.Color("#a7f3d0"),
+          0.18 + 0.24 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 3.2)),
+        );
+        for (const m of vv.outlineMats) {
+          m.color.copy(recCol);
+        }
       } else if (vFlash > 0 || rFlash > 0) {
         vv.outlineGroup.visible = true;
         for (const m of vv.outlineMats) {
@@ -3039,6 +3458,30 @@ export function createScene(
         vv.outlineGroup.visible = false;
       }
 
+      // Two-layer timeline strip above failed / recreating worker VMs when selfHealing is present
+      const twoLayerStrip = hasSelfHealingState(snapshot)
+        ? deriveTwoLayerStripState(
+            node,
+            snapshot,
+            selfHealTracker.getFailedElapsedSimSeconds(nodeId, snapshot.simSeconds),
+          )
+        : null;
+      if (twoLayerStrip) {
+        if (!vv.twoLayerStripTexture) {
+          vv.twoLayerStripTexture = createTwoLayerStripTexture(anisotropy);
+          vv.twoLayerStripMat.map = vv.twoLayerStripTexture.texture;
+          vv.twoLayerStripMat.needsUpdate = true;
+        }
+        const stripKey = `${twoLayerStrip.layer1Text}|${twoLayerStrip.layer1Tone}|${twoLayerStrip.layer2Text}|${twoLayerStrip.layer2Tone}`;
+        if (vv.lastTwoLayerKey !== stripKey) {
+          vv.lastTwoLayerKey = stripKey;
+          drawTwoLayerStrip(vv.twoLayerStripTexture, twoLayerStrip);
+        }
+        vv.twoLayerStripMesh.visible = true;
+      } else {
+        vv.twoLayerStripMesh.visible = false;
+      }
+
       // Zoomed-out follow-off beacon & floating step marker
       const showFollowGlow = !autoFollow && isNodeUpdatingOrFaulted(node);
       vv.followGlowGroup.visible = showFollowGlow;
@@ -3052,7 +3495,8 @@ export function createScene(
         }
       }
 
-      const showFollowTag = !autoFollow && followOffMarkerNodeId === nodeId;
+      const showFollowTag =
+        !autoFollow && followOffMarkerNodeId === nodeId && !twoLayerStrip;
       vv.followMarkerMesh.visible = showFollowTag;
       if (showFollowTag) {
         const stepLabel = formatFollowStepLabel(node);
@@ -3071,23 +3515,28 @@ export function createScene(
       }
 
       const rawActivity = node.activity?.trim();
-      const activityText = showFollowTag
-        ? ""
-        : rawActivity ||
-          (isFailed
-            ? "failing"
-            : node.lifecycle !== "ready"
-              ? node.lifecycle
-              : "");
+      const activityText =
+        showFollowTag || twoLayerStrip
+          ? ""
+          : rawActivity ||
+            (isEmptyRecreated
+              ? "recreated · empty"
+              : isFailed
+                ? "failing"
+                : node.lifecycle !== "ready"
+                  ? node.lifecycle
+                  : "");
       if (activityText) {
         vv.activityMesh.visible = true;
         const tone: "working" | "failed" | "info" | "steady" = isFailed
           ? "failed"
-          : node.lifecycle === "ready"
-            ? "steady"
-            : node.lifecycle === "starting" || node.lifecycle === "not-ready"
-              ? "info"
-              : "working";
+          : isEmptyRecreated
+            ? "info"
+            : node.lifecycle === "ready"
+              ? "steady"
+              : node.lifecycle === "starting" || node.lifecycle === "not-ready"
+                ? "info"
+                : "working";
         const actKey = `${activityText}|${tone}`;
         if (vv.lastActivityKey !== actKey) {
           vv.lastActivityKey = actKey;
@@ -3131,6 +3580,10 @@ export function createScene(
       terminatingCageMesh,
       frozenPodMesh,
       frozenCageMesh,
+      suspectPodMesh,
+      suspectCageMesh,
+      crashedPodMesh,
+      crashedCageMesh,
     );
     podInstancedMesh.dispose();
     unreachablePodMesh.dispose();
@@ -3138,6 +3591,10 @@ export function createScene(
     terminatingCageMesh.dispose();
     frozenPodMesh.dispose();
     frozenCageMesh.dispose();
+    suspectPodMesh.dispose();
+    suspectCageMesh.dispose();
+    crashedPodMesh.dispose();
+    crashedCageMesh.dispose();
     podCapacity = nextCapacity;
     podInstancedMesh = createPodInstancedMesh(podGeo, podMat, podCapacity);
     unreachablePodMesh = createPodInstancedMesh(podGeo, unreachablePodMat, podCapacity);
@@ -3158,6 +3615,22 @@ export function createScene(
       podCapacity,
     );
     frozenCageMesh.renderOrder = 10;
+    suspectPodMesh = createPodInstancedMesh(podGeo, suspectPodMat, podCapacity);
+    suspectPodMesh.renderOrder = 9;
+    suspectCageMesh = createPodInstancedMesh(
+      terminatingCageGeo,
+      suspectCageMat,
+      podCapacity,
+    );
+    suspectCageMesh.renderOrder = 10;
+    crashedPodMesh = createPodInstancedMesh(podGeo, crashedPodMat, podCapacity);
+    crashedPodMesh.renderOrder = 9;
+    crashedCageMesh = createPodInstancedMesh(
+      terminatingCageGeo,
+      crashedCageMat,
+      podCapacity,
+    );
+    crashedCageMesh.renderOrder = 11;
     scene.add(
       podInstancedMesh,
       unreachablePodMesh,
@@ -3165,6 +3638,10 @@ export function createScene(
       terminatingCageMesh,
       frozenPodMesh,
       frozenCageMesh,
+      suspectPodMesh,
+      suspectCageMesh,
+      crashedPodMesh,
+      crashedCageMesh,
     );
   }
 
@@ -3191,9 +3668,13 @@ export function createScene(
     let unreachableIdx = 0;
     let terminatingIdx = 0;
     let frozenIdx = 0;
+    let suspectIdx = 0;
+    let crashedIdx = 0;
     const realTime = anim.getRealTime();
     const termPulse = 0.5 + 0.5 * Math.sin(realTime * 5.2);
     const frostShimmer = 0.5 + 0.5 * Math.sin(realTime * 2.2);
+    const suspectPulse = 0.5 + 0.5 * Math.sin(realTime * 3.6);
+    const crashPulse = 0.5 + 0.5 * Math.sin(realTime * 7.2);
 
     for (let i = 0; i < pods.length; i++) {
       const pod = pods[i]!;
@@ -3205,6 +3686,40 @@ export function createScene(
         dummyObj.rotation.set(0, 0, 0);
       }
       dummyObj.updateMatrix();
+
+      if (!pod.inFlight && pod.suspect) {
+        // Hollow ghostly dimmed marker on a dead cell while replacements arc away
+        suspectPodMesh.setMatrixAt(suspectIdx, dummyObj.matrix);
+        tempColor.set(pod.colorHex).lerp(tempStorageColor2.set(SELF_HEAL_COLORS.suspectTint), 0.58);
+        suspectPodMesh.setColorAt(suspectIdx, tempColor);
+
+        dummyObj.scale.setScalar(pod.scale * (1.02 + 0.05 * suspectPulse));
+        dummyObj.updateMatrix();
+        suspectCageMesh.setMatrixAt(suspectIdx, dummyObj.matrix);
+        tempColor
+          .set(SELF_HEAL_COLORS.suspectCage)
+          .lerp(tempStorageColor2.set("#e2e8f0"), 0.45 * suspectPulse);
+        suspectCageMesh.setColorAt(suspectIdx, tempColor);
+        suspectIdx++;
+        continue;
+      }
+
+      if (!pod.inFlight && pod.crashed) {
+        // Crashed app instance: crimson X tile with pulsing red warning cage
+        crashedPodMesh.setMatrixAt(crashedIdx, dummyObj.matrix);
+        tempColor.set("#ffffff").lerp(tempStorageColor2.set("#fecaca"), 0.25 * crashPulse);
+        crashedPodMesh.setColorAt(crashedIdx, tempColor);
+
+        dummyObj.scale.setScalar(pod.scale * (1.06 + 0.10 * crashPulse));
+        dummyObj.updateMatrix();
+        crashedCageMesh.setMatrixAt(crashedIdx, dummyObj.matrix);
+        tempColor
+          .set(SELF_HEAL_COLORS.crashedCage)
+          .lerp(tempStorageColor2.set("#fef08a"), 0.35 * crashPulse);
+        crashedCageMesh.setColorAt(crashedIdx, tempColor);
+        crashedIdx++;
+        continue;
+      }
 
       if (!pod.inFlight && pod.terminating) {
         // Fading outline + ghost cube staying on the cut-off node until it returns
@@ -3301,6 +3816,34 @@ export function createScene(
       }
       if (frozenCageMesh.instanceColor) {
         frozenCageMesh.instanceColor.needsUpdate = true;
+      }
+    }
+
+    suspectPodMesh.count = suspectIdx;
+    suspectCageMesh.count = suspectIdx;
+    if (suspectIdx > 0) {
+      suspectPodMesh.instanceMatrix.needsUpdate = true;
+      suspectCageMesh.instanceMatrix.needsUpdate = true;
+      if (suspectPodMesh.instanceColor) {
+        suspectPodMesh.instanceColor.needsUpdate = true;
+      }
+      if (suspectCageMesh.instanceColor) {
+        suspectCageMesh.instanceColor.needsUpdate = true;
+      }
+      suspectPodMat.opacity = 0.18 + 0.12 * suspectPulse;
+      suspectCageMat.opacity = 0.52 + 0.34 * suspectPulse;
+    }
+
+    crashedPodMesh.count = crashedIdx;
+    crashedCageMesh.count = crashedIdx;
+    if (crashedIdx > 0) {
+      crashedPodMesh.instanceMatrix.needsUpdate = true;
+      crashedCageMesh.instanceMatrix.needsUpdate = true;
+      if (crashedPodMesh.instanceColor) {
+        crashedPodMesh.instanceColor.needsUpdate = true;
+      }
+      if (crashedCageMesh.instanceColor) {
+        crashedCageMesh.instanceColor.needsUpdate = true;
       }
     }
 
@@ -5001,6 +5544,214 @@ export function createScene(
     }
   }
 
+  function refreshSelfHealCaches(snapshot: ClusterSnapshot): void {
+    if (!currentLayout || !hasAnySelfHealSignals(snapshot)) {
+      if (selfHealHudGroup.visible || rackAzCapacityPillVisuals.size > 0) {
+        clearSelfHealLayer();
+      }
+      return;
+    }
+
+    rackAzCapacitySummariesCache = computeRackAzCapacitySummaries(
+      snapshot,
+      currentLayout,
+      selfHealTracker.getEmptyRecreatedNodeIds(),
+    );
+    if (hasSelfHealingState(snapshot)) {
+      const azRackIds = new Set<Id>(rackAzCapacitySummariesCache.map((s) => s.rackId));
+      selfHealHudPlacementsCache = computeSelfHealHudPlacements(
+        currentLayout,
+        azRackIds,
+      );
+    } else {
+      selfHealHudPlacementsCache = null;
+    }
+  }
+
+  function renderSelfHealVisuals(
+    snapshot: ClusterSnapshot | null,
+    pods: readonly RenderedPodInstance[],
+  ): void {
+    if (!snapshot || !currentLayout || !hasAnySelfHealSignals(snapshot)) {
+      if (selfHealHudGroup.visible || rackAzCapacityPillVisuals.size > 0) {
+        clearSelfHealLayer();
+      }
+      return;
+    }
+
+    const realTime = selfHealTracker.getRealTime();
+    selfHealHudGroup.visible = true;
+
+    // 1. Per-AZ capacity pills above compute racks (with 35% free guideline tick)
+    const hudPlacements = selfHealHudPlacementsCache;
+    const activeAzRacks = new Set<Id>();
+    if (hudPlacements && rackAzCapacitySummariesCache.length > 0) {
+      for (const summary of rackAzCapacitySummariesCache) {
+        const rp = currentLayout.rackById.get(summary.rackId);
+        if (!rp) continue;
+        activeAzRacks.add(summary.rackId);
+
+        let pill = rackAzCapacityPillVisuals.get(summary.rackId);
+        if (!pill) {
+          const texture = createRackAzCapacityPillTexture(anisotropy);
+          const mat = new THREE.MeshBasicMaterial({
+            map: texture.texture,
+            transparent: true,
+          });
+          const mesh = new THREE.Mesh(rackAzCapacityPillGeo, mat);
+          mesh.renderOrder = 26;
+          selfHealHudGroup.add(mesh);
+          pill = { rackId: summary.rackId, mesh, mat, texture, lastKey: "" };
+          rackAzCapacityPillVisuals.set(summary.rackId, pill);
+        }
+
+        const pillKey = `${summary.headline}|${summary.detail}|${summary.tone}|${Math.round(summary.usedFraction * 100)}|${summary.healthyCells}/${summary.totalCells}`;
+        if (pill.lastKey !== pillKey) {
+          pill.lastKey = pillKey;
+          drawRackAzCapacityPill(pill.texture, summary);
+        }
+        pill.mesh.visible = true;
+        const pillY = hudPlacements.rackPillYByRack.get(summary.rackId) ?? rp.totalHeight + 0.34;
+        pill.mesh.position.set(rp.centerX, pillY, SERVER_FRONT_Z + 0.08);
+      }
+    }
+
+    for (const [rackId, pill] of [...rackAzCapacityPillVisuals]) {
+      if (!activeAzRacks.has(rackId)) {
+        pill.mat.dispose();
+        pill.texture.texture.dispose();
+        selfHealHudGroup.remove(pill.mesh);
+        rackAzCapacityPillVisuals.delete(rackId);
+      }
+    }
+
+    // 2. Resurrector / automatic VM repair status light banner
+    const banner = deriveSelfHealBannerVisual(snapshot);
+    if (banner && hudPlacements) {
+      if (!selfHealBannerTexture) {
+        selfHealBannerTexture = createSelfHealBannerTexture(anisotropy);
+        selfHealBannerMat.map = selfHealBannerTexture.texture;
+        selfHealBannerMat.needsUpdate = true;
+      }
+      const bannerKey = `${banner.name}|${banner.state}|${banner.ratioLabel}|${banner.detail}`;
+      if (lastSelfHealBannerKey !== bannerKey) {
+        lastSelfHealBannerKey = bannerKey;
+        drawSelfHealBanner(selfHealBannerTexture, banner);
+      }
+      selfHealBannerMesh.visible = true;
+      const pulseScale = banner.urgent
+        ? 1 + 0.025 * (0.5 + 0.5 * Math.sin(realTime * 6.2))
+        : banner.state === "scanning" || banner.state === "repairing"
+          ? 1 + 0.012 * (0.5 + 0.5 * Math.sin(realTime * 4.5))
+          : 1;
+      selfHealBannerMesh.scale.set(pulseScale, pulseScale, 1);
+      selfHealBannerMesh.position.set(
+        hudPlacements.clusterCenterX,
+        hudPlacements.bannerY,
+        SELF_HEAL_BANNER_Z,
+      );
+    } else {
+      selfHealBannerMesh.visible = false;
+    }
+
+    // 3. Crashed instance backoff countdown badges
+    const podPosMap = new Map<Id, THREE.Vector3>();
+    for (let i = 0; i < pods.length; i++) {
+      const p = pods[i]!;
+      if (p.crashed) {
+        podPosMap.set(p.podId, p.position);
+      }
+    }
+    const crashBadges =
+      podPosMap.size > 0
+        ? computeCrashedPodBadges(
+            snapshot,
+            podPosMap,
+            selfHealTracker.getBackoffWindowMap(),
+          )
+        : [];
+    const activeBadgeCount = Math.min(CRASH_BADGE_POOL_SIZE, crashBadges.length);
+    for (let i = 0; i < CRASH_BADGE_POOL_SIZE; i++) {
+      const slot = crashBadgePool[i]!;
+      if (i >= activeBadgeCount) {
+        slot.sprite.visible = false;
+        continue;
+      }
+      const badge = crashBadges[i]!;
+      if (!slot.texture) {
+        slot.texture = createCrashBadgeTexture(anisotropy);
+        slot.mat.map = slot.texture.texture;
+        slot.mat.needsUpdate = true;
+      }
+      const key = `${badge.label}|${badge.sublabel}|${Math.round(badge.backoffProgress * 20)}`;
+      if (slot.lastKey !== key) {
+        slot.lastKey = key;
+        drawCrashBadge(slot.texture, badge);
+      }
+      slot.sprite.visible = true;
+      const bob = Math.sin(realTime * 4.5 + i * 0.9) * 0.014;
+      slot.sprite.position.set(
+        badge.anchorPos.x,
+        badge.anchorPos.y + bob,
+        badge.anchorPos.z,
+      );
+    }
+
+    // 4. HA VM hop arc trails (when hypervisor HA restarts VMs on sibling hosts)
+    const hopCount = Math.min(MAX_VM_HA_HOPS, activeVmHaHopsCache.length);
+    let segIdx = 0;
+    let headIdx = 0;
+    for (let i = 0; i < hopCount; i++) {
+      const hop = activeVmHaHopsCache[i]!;
+      const arcEnd = Math.max(0.08, hop.progress);
+      for (let s = 0; s < VM_HA_HOP_SEGMENTS; s++) {
+        const t0 = (s / VM_HA_HOP_SEGMENTS) * arcEnd;
+        const t1 = ((s + 1) / VM_HA_HOP_SEGMENTS) * arcEnd;
+        evaluateVmHopArc(hop.fromPos, hop.toPos, t0, tempArcVec);
+        evaluateVmHopArc(hop.fromPos, hop.toPos, t1, tempArcNextVec);
+        tempArcDir.subVectors(tempArcNextVec, tempArcVec);
+        const segLen = tempArcDir.length();
+        if (segLen < 1e-4) continue;
+
+        tempArcMid.addVectors(tempArcVec, tempArcNextVec).multiplyScalar(0.5);
+        tempArcDir.divideScalar(segLen);
+        tempArcQuat.setFromUnitVectors(UP_AXIS, tempArcDir);
+        const r = 0.024 * (0.7 + 0.35 * ((s + 1) / VM_HA_HOP_SEGMENTS));
+        tempScaleVec.set(r, segLen + r * 0.4, r);
+        tempMatrix.compose(tempArcMid, tempArcQuat, tempScaleVec);
+        haHopSegmentMesh.setMatrixAt(segIdx, tempMatrix);
+        tempColor
+          .set(SELF_HEAL_COLORS.haHopBeam)
+          .lerp(tempStorageColor2.set("#ffffff"), 0.22 * ((s + 1) / VM_HA_HOP_SEGMENTS));
+        haHopSegmentMesh.setColorAt(segIdx, tempColor);
+        segIdx++;
+      }
+
+      dummyObj.position.copy(hop.currentPos);
+      dummyObj.rotation.set(0, 0, 0);
+      dummyObj.scale.setScalar(0.055);
+      dummyObj.updateMatrix();
+      haHopHeadMesh.setMatrixAt(headIdx, dummyObj.matrix);
+      tempColor.set(SELF_HEAL_COLORS.haHopHead);
+      haHopHeadMesh.setColorAt(headIdx, tempColor);
+      headIdx++;
+    }
+    haHopSegmentMesh.count = segIdx;
+    if (segIdx > 0) {
+      haHopSegmentMesh.instanceMatrix.needsUpdate = true;
+      if (haHopSegmentMesh.instanceColor) {
+        haHopSegmentMesh.instanceColor.needsUpdate = true;
+      }
+    }
+    haHopHeadMesh.count = headIdx;
+    if (headIdx > 0) {
+      haHopHeadMesh.instanceMatrix.needsUpdate = true;
+      if (haHopHeadMesh.instanceColor) {
+        haHopHeadMesh.instanceColor.needsUpdate = true;
+      }
+    }
+  }
+
   function checkAutoFollow(): void {
     if (!autoFollow || !currentSnapshot || !currentLayout) return;
 
@@ -5040,6 +5791,9 @@ export function createScene(
           currentVmLayout ?? undefined,
           activeMoves,
           groupCarries,
+          {
+            selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
+          },
         );
         if (framing) {
           const durations = computeVisualDurations(playbackSpeed);
@@ -5058,6 +5812,7 @@ export function createScene(
             hasGuestVms: hasGuestVmWorkloads(currentSnapshot),
             storageServerIds: getStorageServerIds(currentSnapshot),
             storageBannerTopY: storageHudPlacementsCache?.topExtentY,
+            selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
           },
         );
         startCameraTween(framing, 0.85, true);
@@ -5102,6 +5857,7 @@ export function createScene(
     guestVmTracker.step(dt);
     networkTracker.step(dt);
     storageTracker.step(dt);
+    activeVmHaHopsCache = selfHealTracker.step(dt);
     renderedPodsCache = pods;
 
     if (currentSnapshot) {
@@ -5114,6 +5870,7 @@ export function createScene(
     renderTrustLinks();
     renderNetworkOverlay();
     renderStorageVisuals(currentSnapshot);
+    renderSelfHealVisuals(currentSnapshot, pods);
     renderVipFlags(currentSnapshot);
     renderZoneModeBanner(currentSnapshot);
     renderDissolveEffects(dissolvingPods, dissolvingLabels);
@@ -5138,6 +5895,7 @@ export function createScene(
           guestVmTracker.reset();
           networkTracker.reset();
           storageTracker.reset();
+          selfHealTracker.reset();
           hasFramedInitial = false;
         }
         buildTopology(snapshot);
@@ -5171,8 +5929,11 @@ export function createScene(
         guestVmTracker.syncSnapshot(snapshot);
         networkTracker.syncSnapshot(snapshot, currentLayout);
         storageTracker.syncSnapshot(snapshot);
+        selfHealTracker.syncSnapshot(snapshot, currentVmLayout);
+        activeVmHaHopsCache = selfHealTracker.getActiveVmHaHops();
         refreshNetworkLinksCache(snapshot);
         refreshStorageCaches(snapshot);
+        refreshSelfHealCaches(snapshot);
 
         const hasCmdLog = hasCommandOperationLog(snapshot);
         const hasGuestVms = hasGuestVmWorkloads(snapshot);
@@ -5192,6 +5953,7 @@ export function createScene(
               hasGuestVms,
               storageServerIds,
               storageBannerTopY: storageHudPlacementsCache?.topExtentY,
+              selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
             },
           );
           camera.position.copy(framing.position);
@@ -5216,6 +5978,7 @@ export function createScene(
               hasGuestVms,
               storageServerIds,
               storageBannerTopY: storageHudPlacementsCache?.topExtentY,
+              selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
             },
           );
           camera.position.copy(framing.position);
@@ -5227,6 +5990,7 @@ export function createScene(
       updatePendingVisuals(snapshot);
       refreshTrustLinksCache(snapshot);
       renderStorageVisuals(snapshot);
+      renderSelfHealVisuals(snapshot, renderedPodsCache);
       applyServerStates(snapshot);
       applyVmStates(snapshot);
       applyNetworkDevices(snapshot);
@@ -5243,6 +6007,7 @@ export function createScene(
       anim.handleEvents(events, currentSnapshot, currentLayout, currentVmLayout);
       networkTracker.handleEvents(events, currentLayout);
       storageTracker.handleEvents(events, currentSnapshot);
+      selfHealTracker.handleEvents(events, currentSnapshot);
       for (const ev of events) {
         if (ev.type === "drain-blocked") {
           guestVmTracker.recordDrainBlocked(ev.nodeId, ev.workloadId);
@@ -5280,6 +6045,7 @@ export function createScene(
           hasGuestVms: hasGuestVmWorkloads(currentSnapshot),
           storageServerIds: getStorageServerIds(currentSnapshot),
           storageBannerTopY: storageHudPlacementsCache?.topExtentY,
+          selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
         },
       );
       const durations = computeVisualDurations(playbackSpeed);
@@ -5326,6 +6092,9 @@ export function createScene(
               currentVmLayout ?? undefined,
               activeMoves,
               groupCarries,
+              {
+                selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
+              },
             );
             if (framing) {
               const durations = computeVisualDurations(playbackSpeed);
@@ -5348,6 +6117,7 @@ export function createScene(
       guestVmTracker.setPlaybackSpeed(playbackSpeed);
       networkTracker.setPlaybackSpeed(playbackSpeed);
       storageTracker.setPlaybackSpeed(playbackSpeed);
+      selfHealTracker.setPlaybackSpeed(playbackSpeed);
     },
 
     dispose(): void {
@@ -5380,6 +6150,8 @@ export function createScene(
       podTex.dispose();
       unreachablePodTex.dispose();
       frozenPodTex.dispose();
+      suspectPodTex.dispose();
+      crashedPodTex.dispose();
       writingOsTagTex.dispose();
       updatingTagTex.dispose();
       postTagTex.dispose();
@@ -5430,6 +6202,26 @@ export function createScene(
       frozenPodMesh.dispose();
       frozenCageMat.dispose();
       frozenCageMesh.dispose();
+      suspectPodMat.dispose();
+      suspectPodMesh.dispose();
+      suspectCageMat.dispose();
+      suspectCageMesh.dispose();
+      crashedPodMat.dispose();
+      crashedPodMesh.dispose();
+      crashedCageMat.dispose();
+      crashedCageMesh.dispose();
+
+      selfHealBannerGeo.dispose();
+      selfHealBannerMat.dispose();
+      selfHealBannerTexture?.texture.dispose();
+      rackAzCapacityPillGeo.dispose();
+      for (const slot of crashBadgePool) {
+        slot.mat.dispose();
+        slot.texture?.texture.dispose();
+      }
+      haHopBeamMat.dispose();
+      haHopSegmentMesh.dispose();
+      haHopHeadMesh.dispose();
 
       storageUnitBoxGeo.dispose();
       storageUnitPlaneGeo.dispose();
@@ -5926,6 +6718,22 @@ function createVmVisual(
   bodyGroup.add(trustBadgeMesh);
   disposables.push(trustBadgeGeo, trustBadgeMat);
 
+  // Dedicated two-layer timeline strip above a dead/recovering worker VM (lazy texture, hidden unless selfHealing present)
+  const twoLayerW = Math.min(1.72, Math.max(vp.width * 1.48, 1.42));
+  const twoLayerH = twoLayerW * (152 / 768);
+  const twoLayerStripGeo = new THREE.PlaneGeometry(twoLayerW, twoLayerH);
+  const twoLayerStripMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    opacity: 0.98,
+    depthTest: false,
+  });
+  const twoLayerStripMesh = new THREE.Mesh(twoLayerStripGeo, twoLayerStripMat);
+  twoLayerStripMesh.position.set(0, vp.height * 0.5 + 0.30, vp.depth * 0.5 + 0.18);
+  twoLayerStripMesh.renderOrder = 29;
+  twoLayerStripMesh.visible = false;
+  group.add(twoLayerStripMesh);
+  disposables.push(twoLayerStripGeo, twoLayerStripMat);
+
   // Invisible hit-test plane for hover tooltip
   const hitGeo = new THREE.PlaneGeometry(vp.width + 0.04, vp.height + 0.04);
   const hitMat = new THREE.MeshBasicMaterial({ visible: false });
@@ -5962,6 +6770,10 @@ function createVmVisual(
     trustBadgeMat,
     trustBadgeTexture: null,
     lastTrustBadgeKey: "",
+    twoLayerStripMesh,
+    twoLayerStripMat,
+    twoLayerStripTexture: null,
+    lastTwoLayerKey: "",
     hitMesh,
   };
 }

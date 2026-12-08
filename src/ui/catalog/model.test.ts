@@ -217,4 +217,54 @@ describe("catalog model", () => {
     });
     expect(bySearch.map((l) => l.id)).toEqual(["storage-disk-failure"]);
   });
+
+  it("exposes a Self-healing activity chip and filters lesson 9 cleanly", () => {
+    expect(ACTIVITY_CHIPS).toContainEqual({ id: "self-healing", label: "Self-healing" });
+    expect(ACTIVITY_LABELS["self-healing"]).toBe("Self-healing");
+
+    const selfHealLesson = makeLesson({
+      id: "cloudfoundry-cell-failure",
+      title: "When a Diego Cell Dies",
+      platformId: "cloudfoundry",
+      summary: "Cloud Foundry self-healing on vSphere: Diego app recovery and BOSH Resurrector.",
+      catalog: {
+        platform: "Cloud Foundry",
+        activity: "self-healing",
+        level: "Intermediate",
+        minutes: 22,
+        objectives: [],
+        skills: ["Diego", "BOSH Resurrector", "bosh cck"],
+      },
+    });
+    const cfUpgradeLesson = makeLesson({
+      id: "cloudfoundry-bosh-upgrade",
+      title: "Cloud Foundry Upgrade",
+      platformId: "cloudfoundry",
+      catalog: {
+        platform: "Cloud Foundry",
+        activity: "upgrade",
+        level: "Intermediate",
+        minutes: 20,
+        objectives: [],
+        skills: [],
+      },
+    });
+
+    const resolved = resolveLessonCatalog(selfHealLesson);
+    expect(resolved.activity).toBe("self-healing");
+    expect(resolved.activityLabel).toBe("Self-healing");
+    expect(resolved.platform).toBe("Cloud Foundry");
+
+    const filtered = filterLessons([cfUpgradeLesson, selfHealLesson], {
+      ...createEmptyFilters(),
+      activity: "self-healing",
+    });
+    expect(filtered.map((l) => l.id)).toEqual(["cloudfoundry-cell-failure"]);
+
+    const bySearch = filterLessons([cfUpgradeLesson, selfHealLesson], {
+      ...createEmptyFilters(),
+      query: "self-healing",
+    });
+    expect(bySearch.map((l) => l.id)).toEqual(["cloudfoundry-cell-failure"]);
+  });
 });

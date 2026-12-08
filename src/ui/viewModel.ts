@@ -9,6 +9,8 @@ import {
   type DatastoreState,
   type DiskLayout,
   type DiskState,
+  type HealthLed,
+  type HostState,
   type Id,
   type LogLine,
   type MigrationState,
@@ -23,8 +25,10 @@ import {
   type OsdState,
   type PlatformVocabulary,
   type PodPhase,
+  type PowerState,
   type ScenarioDefinition,
   type ScoreReport,
+  type SelfHealingState,
   type Severity,
   type StorageClusterState,
   type StorageHealthCheck,
@@ -218,7 +222,39 @@ export interface WorkloadAffectedPodViewModel {
   phase: PodPhase;
   phaseLabel: string;
   unreachable: boolean;
+  suspect?: boolean;
   reason?: string;
+  crashCount?: number;
+  restartInSeconds?: number;
+  restartInText?: string;
+}
+
+export type WorkloadInstanceStateKey =
+  | "running"
+  | "starting"
+  | "evacuating"
+  | "terminating"
+  | "pending"
+  | "crashed"
+  | "suspect";
+
+export interface WorkloadInstanceViewModel {
+  id: Id;
+  indexLabel: string;
+  nodeId: Id | null;
+  nodeName?: string;
+  zone?: string;
+  phase: PodPhase;
+  stateKey: WorkloadInstanceStateKey;
+  stateLabel: string;
+  stateIcon: StatusIconKind;
+  stateColor: string;
+  unreachable: boolean;
+  suspect: boolean;
+  reason?: string;
+  crashCount?: number;
+  restartInSeconds?: number;
+  restartInText?: string;
 }
 
 export interface WorkloadViewModel {
@@ -235,8 +271,11 @@ export interface WorkloadViewModel {
   terminatingCount: number;
   unreachableCount: number;
   pendingCount: number;
+  crashedCount: number;
+  suspectCount: number;
   pendingReasons: string[];
   affectedPods: WorkloadAffectedPodViewModel[];
+  instances: WorkloadInstanceViewModel[];
   readyIcon: StatusIconKind;
   readyColor: string;
   disruptionText?: string;
@@ -835,6 +874,124 @@ export interface StorageSummaryViewModel {
   osdSummaryText: string;
   osds: StorageOsdRowViewModel[];
   unassignedDisks: StorageUnassignedDiskViewModel[];
+}
+
+export type SelfHealingStateKind = SelfHealingState["state"];
+
+export interface SelfHealingSystemViewModel {
+  name: string;
+  enabled: boolean;
+  enabledLabel: "Enabled" | "Disabled";
+  state: SelfHealingStateKind;
+  stateLabel: string;
+  stateTone: "ok" | "active" | "meltdown" | "blocked" | "disabled";
+  stateIcon: StatusIconKind;
+  stateColor: string;
+  unhealthy?: number;
+  total?: number;
+  unhealthyPct?: number;
+  ratioText?: string;
+  detail?: string;
+}
+
+export interface HostRowViewModel {
+  serverId: Id;
+  name: string;
+  zone?: string;
+  model?: string;
+  power: PowerState;
+  powerLabel: "On" | "Off" | "POST" | "Faulted";
+  healthLed: HealthLed;
+  ledColor: string;
+  statusTone: "ok" | "warning" | "error" | "off";
+  statusIcon: StatusIconKind;
+  statusColor: string;
+  activity?: string;
+  vmCount: number;
+  unhealthyVmCount: number;
+}
+
+export interface SelfHealZoneCapacityViewModel {
+  zone: string;
+  totalNodes: number;
+  healthyNodes: number;
+  used: number;
+  capacity: number;
+  free: number;
+  freePct: number;
+  usedPct: number;
+  unit: "GiB" | "units";
+  freeText: string;
+  tone: "ok" | "warning" | "error";
+  barColor: string;
+}
+
+export interface SelfHealWorkerNodeViewModel {
+  id: Id;
+  name: string;
+  zone?: string;
+  hostName?: string;
+  lifecycle: NodeLifecycle;
+  stateLabel: string;
+  stateTone: "ok" | "active" | "error";
+  stateIcon: StatusIconKind;
+  stateColor: string;
+  ledColor: string;
+  activity?: string;
+  progressPct?: number;
+  instanceCount: number;
+  suspectInstanceCount: number;
+  crashedInstanceCount: number;
+  isEmptyHealthy: boolean;
+  isAvailableForCapacity: boolean;
+  capacity: number;
+  allocated: number;
+  free: number;
+  usedPct: number;
+  freePct: number;
+  unit: "GiB" | "units";
+  capacityText: string;
+  freeText: string;
+  barColor: string;
+}
+
+export interface SelfHealOtherNodeIssueViewModel {
+  id: Id;
+  name: string;
+  zone?: string;
+  stateLabel: string;
+  activity?: string;
+}
+
+export interface SelfHealingSummaryViewModel {
+  panelTitle: string;
+  system?: SelfHealingSystemViewModel;
+  overallLabel: string;
+  overallIcon: StatusIconKind;
+  overallColor: string;
+  overallTone: "ok" | "active" | "warning" | "error" | "disabled";
+  hosts: HostRowViewModel[];
+  hostsTotal: number;
+  hostsOnCount: number;
+  hostsFaultedCount: number;
+  hostsOffCount: number;
+  hostsWithActivityCount: number;
+  workers: SelfHealWorkerNodeViewModel[];
+  workerTotal: number;
+  workerHealthyCount: number;
+  workerUnhealthyCount: number;
+  workerEmptyHealthyCount: number;
+  workerUnit: "GiB" | "units";
+  fleetFreePct: number;
+  fleetUsedPct: number;
+  fleetFreeText: string;
+  fleetCapacityTone: "ok" | "warning" | "error";
+  zones: SelfHealZoneCapacityViewModel[];
+  unhealthyOtherNodes: SelfHealOtherNodeIssueViewModel[];
+  alerts: AlertViewModel[];
+  nodeVocab: string;
+  hostVocab: string;
+  instanceVocab: string;
 }
 
 export interface DebriefAvailabilityRow {
@@ -1865,10 +2022,94 @@ function formatPodPhaseLabel(phase: PodPhase): string {
   }
 }
 
+function extractInstanceIndexLabel(podId: Id, fallbackIndex: number): string {
+  const match = /(?:[-/#]|_)(\d+)$/.exec(podId);
+  if (match?.[1] !== undefined) {
+    return `#${match[1]}`;
+  }
+  return `#${fallbackIndex}`;
+}
+
+function classifyWorkloadInstanceState(
+  phase: PodPhase,
+  suspect: boolean,
+  unreachable: boolean,
+): {
+  stateKey: WorkloadInstanceStateKey;
+  stateLabel: string;
+  stateIcon: StatusIconKind;
+  stateColor: string;
+} {
+  if (suspect) {
+    return {
+      stateKey: "suspect",
+      stateLabel: "Suspect",
+      stateIcon: "warning",
+      stateColor: STATUS_COLORS.cordoned,
+    };
+  }
+  if (phase === "crashed") {
+    return {
+      stateKey: "crashed",
+      stateLabel: "Crashed",
+      stateIcon: "error",
+      stateColor: STATUS_COLORS.failed,
+    };
+  }
+  if (phase === "pending") {
+    return {
+      stateKey: "pending",
+      stateLabel: "Pending",
+      stateIcon: "warning",
+      stateColor: STATUS_COLORS.failed,
+    };
+  }
+  if (phase === "starting") {
+    return {
+      stateKey: "starting",
+      stateLabel: "Starting",
+      stateIcon: "working",
+      stateColor: STATUS_COLORS.working,
+    };
+  }
+  if (phase === "evacuating") {
+    return {
+      stateKey: "evacuating",
+      stateLabel: "Evacuating",
+      stateIcon: "evacuate",
+      stateColor: "#38bdf8",
+    };
+  }
+  if (phase === "terminating") {
+    return {
+      stateKey: "terminating",
+      stateLabel: "Terminating",
+      stateIcon: "power",
+      stateColor: STATUS_COLORS.cordoned,
+    };
+  }
+  if (unreachable) {
+    return {
+      stateKey: "running",
+      stateLabel: "Unreachable",
+      stateIcon: "warning",
+      stateColor: STATUS_COLORS.failed,
+    };
+  }
+  return {
+    stateKey: "running",
+    stateLabel: "Running",
+    stateIcon: "check",
+    stateColor: STATUS_COLORS.newVersion,
+  };
+}
+
 export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel[] {
   const nodeNameById = new Map<Id, string>();
+  const nodeZoneById = new Map<Id, string | undefined>();
   for (const node of snapshot.nodes) {
     nodeNameById.set(node.id, node.name);
+    nodeZoneById.set(node.id, node.zone);
   }
 
   const countsByWorkload = new Map<
@@ -1880,8 +2121,11 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       terminating: number;
       unreachable: number;
       pending: number;
+      crashed: number;
+      suspect: number;
       reasons: Set<string>;
       affectedPods: WorkloadAffectedPodViewModel[];
+      instances: WorkloadInstanceViewModel[];
     }
   >();
   for (const pod of snapshot.pods) {
@@ -1894,44 +2138,100 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
         terminating: 0,
         unreachable: 0,
         pending: 0,
+        crashed: 0,
+        suspect: 0,
         reasons: new Set(),
         affectedPods: [],
+        instances: [],
       };
       countsByWorkload.set(pod.workloadId, entry);
     }
     const isUnreachable = Boolean(pod.unreachable);
+    const isSuspect = Boolean(pod.suspect);
+    const reason = pod.reason?.trim() || undefined;
+    const nodeName = pod.nodeId ? nodeNameById.get(pod.nodeId) ?? pod.nodeId : undefined;
+    const zone = pod.nodeId ? nodeZoneById.get(pod.nodeId) : undefined;
+
     if (isUnreachable) {
       entry.unreachable++;
     }
-    switch (pod.phase) {
-      case "running":
-        entry.running++;
-        break;
-      case "starting":
-        entry.starting++;
-        break;
-      case "evacuating":
-        entry.evacuating++;
-        break;
-      case "terminating":
-        entry.terminating++;
-        break;
-      case "pending":
-        entry.pending++;
-        if (pod.reason?.trim()) {
-          entry.reasons.add(pod.reason.trim());
-        }
-        break;
+    if (isSuspect) {
+      entry.suspect++;
+    } else {
+      switch (pod.phase) {
+        case "running":
+          entry.running++;
+          break;
+        case "starting":
+          entry.starting++;
+          break;
+        case "evacuating":
+          entry.evacuating++;
+          break;
+        case "terminating":
+          entry.terminating++;
+          break;
+        case "pending":
+          entry.pending++;
+          if (reason) {
+            entry.reasons.add(reason);
+          }
+          break;
+        case "crashed":
+          entry.crashed++;
+          break;
+      }
     }
-    if (pod.phase === "terminating" || isUnreachable || pod.phase === "pending") {
-      entry.affectedPods.push({
+
+    let restartInSeconds: number | undefined;
+    let restartInText: string | undefined;
+    if (pod.phase === "crashed" && pod.restartAtSimSeconds !== undefined) {
+      const remaining = Math.max(0, Math.ceil(pod.restartAtSimSeconds - snapshot.simSeconds));
+      restartInSeconds = remaining;
+      restartInText = remaining > 0 ? formatDurationSince(remaining) : "restarting…";
+    }
+
+    const instState = classifyWorkloadInstanceState(pod.phase, isSuspect, isUnreachable);
+    const instanceVm: WorkloadInstanceViewModel = {
+      id: pod.id,
+      indexLabel: extractInstanceIndexLabel(pod.id, entry.instances.length),
+      nodeId: pod.nodeId,
+      nodeName,
+      zone,
+      phase: pod.phase,
+      stateKey: instState.stateKey,
+      stateLabel: instState.stateLabel,
+      stateIcon: instState.stateIcon,
+      stateColor: instState.stateColor,
+      unreachable: isUnreachable,
+      suspect: isSuspect,
+      reason,
+      crashCount: pod.crashCount,
+      restartInSeconds,
+      restartInText,
+    };
+    entry.instances.push(instanceVm);
+
+    if (
+      pod.phase === "terminating" ||
+      isUnreachable ||
+      pod.phase === "pending" ||
+      pod.phase === "crashed" ||
+      isSuspect
+    ) {
+      const affected: WorkloadAffectedPodViewModel = {
         id: pod.id,
-        nodeName: pod.nodeId ? nodeNameById.get(pod.nodeId) ?? pod.nodeId : undefined,
+        nodeName,
         phase: pod.phase,
-        phaseLabel: formatPodPhaseLabel(pod.phase),
+        phaseLabel: isSuspect ? "Suspect" : formatPodPhaseLabel(pod.phase),
         unreachable: isUnreachable,
-        reason: pod.reason?.trim() || undefined,
-      });
+        reason,
+      };
+      if (isSuspect) affected.suspect = true;
+      if (pod.crashCount !== undefined) affected.crashCount = pod.crashCount;
+      if (restartInSeconds !== undefined) affected.restartInSeconds = restartInSeconds;
+      if (restartInText !== undefined) affected.restartInText = restartInText;
+      entry.affectedPods.push(affected);
     }
   }
 
@@ -1943,8 +2243,11 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       terminating: 0,
       unreachable: 0,
       pending: 0,
+      crashed: 0,
+      suspect: 0,
       reasons: new Set<string>(),
       affectedPods: [],
+      instances: [],
     };
 
     let disruptionText: string | undefined;
@@ -1962,10 +2265,20 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
     if (storageBlocked || (w.availableReplicas === 0 && w.replicas > 0)) {
       readyIcon = storageBlocked ? "lock" : "error";
       readyColor = STATUS_COLORS.failed;
-    } else if (w.availableReplicas < w.replicas || counts.pending > 0 || counts.unreachable > 0) {
+    } else if (
+      w.availableReplicas < w.replicas ||
+      counts.pending > 0 ||
+      counts.unreachable > 0 ||
+      counts.crashed > 0
+    ) {
       readyIcon = "warning";
       readyColor = STATUS_COLORS.cordoned;
-    } else if (counts.evacuating > 0 || counts.starting > 0 || counts.terminating > 0) {
+    } else if (
+      counts.evacuating > 0 ||
+      counts.starting > 0 ||
+      counts.terminating > 0 ||
+      counts.suspect > 0
+    ) {
       readyIcon = "working";
       readyColor = STATUS_COLORS.newVersion;
     }
@@ -1984,8 +2297,11 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       terminatingCount: counts.terminating,
       unreachableCount: counts.unreachable,
       pendingCount: counts.pending,
+      crashedCount: counts.crashed,
+      suspectCount: counts.suspect,
       pendingReasons: [...counts.reasons],
       affectedPods: counts.affectedPods,
+      instances: counts.instances,
       readyIcon,
       readyColor,
       disruptionText,
@@ -4383,6 +4699,475 @@ export function summarizeStorage(
     osdSummaryText,
     osds,
     unassignedDisks,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Self-Healing & Physical Hypervisor Host States (snapshot.selfHealing / hostStates)
+// ---------------------------------------------------------------------------
+
+function formatCapacityNumber(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "0";
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function classifySelfHealingState(sh: SelfHealingState): {
+  label: string;
+  tone: SelfHealingSystemViewModel["stateTone"];
+  icon: StatusIconKind;
+  color: string;
+} {
+  switch (sh.state) {
+    case "idle":
+      return { label: "Idle", tone: "ok", icon: "check", color: STATUS_COLORS.newVersion };
+    case "scanning":
+      return { label: "Scanning", tone: "active", icon: "working", color: "#38bdf8" };
+    case "repairing":
+      return { label: "Repairing", tone: "active", icon: "working", color: STATUS_COLORS.working };
+    case "meltdown":
+      return { label: "Meltdown", tone: "meltdown", icon: "error", color: STATUS_COLORS.failed };
+    case "blocked":
+      return { label: "Blocked", tone: "blocked", icon: "lock", color: STATUS_COLORS.cordoned };
+    case "disabled":
+      return { label: "Disabled", tone: "disabled", icon: "pause", color: "#94a3b8" };
+  }
+}
+
+function classifyHostState(host: HostState): {
+  powerLabel: HostRowViewModel["powerLabel"];
+  tone: HostRowViewModel["statusTone"];
+  icon: StatusIconKind;
+  color: string;
+} {
+  const hasActivity = Boolean(host.activity?.trim());
+  if (host.power === "faulted" || host.healthLed === "red") {
+    return {
+      powerLabel: host.power === "off" ? "Off" : host.power === "post" ? "POST" : "Faulted",
+      tone: "error",
+      icon: "error",
+      color: STATUS_COLORS.failed,
+    };
+  }
+  if (host.power === "off") {
+    return {
+      powerLabel: "Off",
+      tone: "off",
+      icon: "power",
+      color: STATUS_COLORS.failed,
+    };
+  }
+  if (host.power === "post") {
+    return {
+      powerLabel: "POST",
+      tone: "warning",
+      icon: "working",
+      color: STATUS_COLORS.working,
+    };
+  }
+  if (host.healthLed === "amber" || hasActivity) {
+    return {
+      powerLabel: "On",
+      tone: "warning",
+      icon: hasActivity ? "working" : "warning",
+      color: STATUS_COLORS.working,
+    };
+  }
+  return {
+    powerLabel: "On",
+    tone: "ok",
+    icon: "check",
+    color: STATUS_COLORS.newVersion,
+  };
+}
+
+function classifyCapacityTone(
+  freePct: number,
+  hasPending: boolean,
+): { tone: "ok" | "warning" | "error"; barColor: string } {
+  if (freePct <= 10 || hasPending) {
+    return { tone: "error", barColor: STATUS_COLORS.failed };
+  }
+  if (freePct < 35) {
+    return { tone: "warning", barColor: STATUS_COLORS.working };
+  }
+  return { tone: "ok", barColor: "#38bdf8" };
+}
+
+export function summarizeSelfHealing(
+  snapshot: ClusterSnapshot,
+): SelfHealingSummaryViewModel | null {
+  const hasSelfHealing = snapshot.selfHealing !== undefined;
+  const hasHostStates = Boolean(snapshot.hostStates && snapshot.hostStates.length > 0);
+  if (!hasSelfHealing && !hasHostStates) return null;
+
+  const nodeVocab = snapshot.vocabulary.node || "Node";
+  const hostVocab = snapshot.vocabulary.host || "Host";
+  const instanceVocab = snapshot.vocabulary.workloadInstance || "Instance";
+
+  // 1. Automatic repair system state
+  let system: SelfHealingSystemViewModel | undefined;
+  if (snapshot.selfHealing) {
+    const sh = snapshot.selfHealing;
+    const classified = classifySelfHealingState(sh);
+    const hasRatio = sh.unhealthy !== undefined && sh.total !== undefined && sh.total > 0;
+    const unhealthy = hasRatio ? Math.max(0, Math.round(sh.unhealthy!)) : undefined;
+    const total = hasRatio ? Math.max(1, Math.round(sh.total!)) : undefined;
+    const unhealthyPct =
+      unhealthy !== undefined && total !== undefined
+        ? Math.round(clamp01(unhealthy / total) * 100)
+        : undefined;
+    const ratioText =
+      unhealthy !== undefined && total !== undefined && unhealthyPct !== undefined
+        ? `${unhealthy} / ${total} unhealthy (${unhealthyPct}%)`
+        : undefined;
+
+    system = {
+      name: sh.name,
+      enabled: sh.enabled,
+      enabledLabel: sh.enabled ? "Enabled" : "Disabled",
+      state: sh.state,
+      stateLabel: classified.label,
+      stateTone: classified.tone,
+      stateIcon: classified.icon,
+      stateColor: classified.color,
+      unhealthy,
+      total,
+      unhealthyPct,
+      ratioText,
+      detail: sh.detail?.trim() || undefined,
+    };
+  }
+
+  // 2. Physical hypervisor hosts
+  const serverById = new Map(snapshot.datacenter.servers.map((s) => [s.id, s]));
+  const vmCountsByHost = new Map<Id, { total: number; unhealthy: number }>();
+  for (const node of snapshot.nodes) {
+    if (!node.hostServerId) continue;
+    let entry = vmCountsByHost.get(node.hostServerId);
+    if (!entry) {
+      entry = { total: 0, unhealthy: 0 };
+      vmCountsByHost.set(node.hostServerId, entry);
+    }
+    entry.total++;
+    const isNodeDown =
+      node.lifecycle === "failed" ||
+      node.lifecycle === "not-ready" ||
+      node.power === "off" ||
+      node.power === "faulted" ||
+      Boolean(node.unreachable);
+    if (isNodeDown) {
+      entry.unhealthy++;
+    }
+  }
+
+  let hostsOnCount = 0;
+  let hostsFaultedCount = 0;
+  let hostsOffCount = 0;
+  let hostsWithActivityCount = 0;
+  const hosts: HostRowViewModel[] = (snapshot.hostStates ?? []).map((host) => {
+    const layout = serverById.get(host.serverId);
+    const classified = classifyHostState(host);
+    const vmCounts = vmCountsByHost.get(host.serverId) ?? { total: 0, unhealthy: 0 };
+    const activity = host.activity?.trim() || undefined;
+    if (host.power === "on" && host.healthLed !== "red") hostsOnCount++;
+    else if (host.power === "off") hostsOffCount++;
+    else hostsFaultedCount++;
+    if (activity) hostsWithActivityCount++;
+
+    return {
+      serverId: host.serverId,
+      name: layout?.name ?? host.serverId,
+      zone: layout?.zone,
+      model: layout?.model,
+      power: host.power,
+      powerLabel: classified.powerLabel,
+      healthLed: host.healthLed,
+      ledColor: getHealthLedColor(host.healthLed),
+      statusTone: classified.tone,
+      statusIcon: classified.icon,
+      statusColor: classified.color,
+      activity,
+      vmCount: vmCounts.total,
+      unhealthyVmCount: vmCounts.unhealthy,
+    };
+  });
+
+  // 3. Compute / worker nodes health & memory/CPU capacity
+  const workerNodes = snapshot.nodes.filter((n) => n.role === "worker");
+  const usesMemoryGiB = workerNodes.some(
+    (n) => n.capacityMemoryGiB !== undefined && n.capacityMemoryGiB > 0,
+  );
+  const workerUnit: "GiB" | "units" = usesMemoryGiB ? "GiB" : "units";
+  const hasAnyPendingPods = snapshot.pods.some((p) => p.phase === "pending");
+
+  const podStatsByNode = new Map<Id, { active: number; suspect: number; crashed: number }>();
+  for (const pod of snapshot.pods) {
+    if (!pod.nodeId || pod.phase === "pending") continue;
+    let stat = podStatsByNode.get(pod.nodeId);
+    if (!stat) {
+      stat = { active: 0, suspect: 0, crashed: 0 };
+      podStatsByNode.set(pod.nodeId, stat);
+    }
+    if (pod.suspect) {
+      stat.suspect++;
+    } else if (pod.phase === "crashed") {
+      stat.crashed++;
+    } else {
+      stat.active++;
+    }
+  }
+
+  let workerHealthyCount = 0;
+  let workerUnhealthyCount = 0;
+  let workerEmptyHealthyCount = 0;
+  let fleetCap = 0;
+  let fleetAlloc = 0;
+
+  const zoneBuckets = new Map<
+    string,
+    { totalNodes: number; healthyNodes: number; cap: number; alloc: number }
+  >();
+
+  const workers: SelfHealWorkerNodeViewModel[] = workerNodes.map((node) => {
+    const isFailed =
+      node.lifecycle === "failed" ||
+      node.lifecycle === "not-ready" ||
+      node.power === "off" ||
+      node.power === "faulted" ||
+      Boolean(node.unreachable);
+    const isHealthy = !isFailed && node.lifecycle === "ready";
+    const isAvailableForCapacity = isHealthy && node.schedulable;
+
+    if (isHealthy) workerHealthyCount++;
+    else if (isFailed) workerUnhealthyCount++;
+
+    const cap = usesMemoryGiB ? Math.max(0, node.capacityMemoryGiB ?? 0) : Math.max(0, node.capacityCpu);
+    const alloc = usesMemoryGiB
+      ? Math.max(0, node.allocatedMemoryGiB ?? 0)
+      : Math.max(0, node.allocatedCpu);
+    const free = isAvailableForCapacity ? Math.max(0, cap - alloc) : 0;
+    const usedPct = cap > 0 && isAvailableForCapacity ? Math.round(clamp01(alloc / cap) * 100) : 0;
+    const freePct = cap > 0 && isAvailableForCapacity ? Math.max(0, 100 - usedPct) : 0;
+
+    if (isAvailableForCapacity) {
+      fleetCap += cap;
+      fleetAlloc += alloc;
+    }
+
+    if (node.zone) {
+      let zb = zoneBuckets.get(node.zone);
+      if (!zb) {
+        zb = { totalNodes: 0, healthyNodes: 0, cap: 0, alloc: 0 };
+        zoneBuckets.set(node.zone, zb);
+      }
+      zb.totalNodes++;
+      if (isHealthy) zb.healthyNodes++;
+      if (isAvailableForCapacity) {
+        zb.cap += cap;
+        zb.alloc += alloc;
+      }
+    }
+
+    const podStat = podStatsByNode.get(node.id) ?? { active: 0, suspect: 0, crashed: 0 };
+    const totalInstancesOnNode = podStat.active + podStat.crashed;
+    const isEmptyHealthy = isAvailableForCapacity && totalInstancesOnNode === 0 && podStat.suspect === 0;
+    if (isEmptyHealthy) workerEmptyHealthyCount++;
+
+    let stateTone: SelfHealWorkerNodeViewModel["stateTone"] = "ok";
+    let stateIcon: StatusIconKind = "check";
+    let stateColor: string = STATUS_COLORS.newVersion;
+    let stateLabel = "Ready";
+
+    if (isFailed) {
+      stateTone = "error";
+      stateIcon = "error";
+      stateColor = STATUS_COLORS.failed;
+      stateLabel = node.lifecycle === "not-ready" ? "Not Ready" : "Failed";
+    } else if (node.lifecycle !== "ready") {
+      stateTone = "active";
+      stateIcon = getNodeLifecycleIcon(node.lifecycle, false);
+      stateColor = node.lifecycle === "cordoned" ? STATUS_COLORS.cordoned : STATUS_COLORS.working;
+      stateLabel = describeNodeLifecycle(
+        node.lifecycle,
+        false,
+        snapshot.vocabulary,
+        Boolean(node.activity?.trim()),
+      );
+    } else if (!node.schedulable) {
+      stateTone = "active";
+      stateIcon = "cordon";
+      stateColor = STATUS_COLORS.cordoned;
+      stateLabel = "Cordoned";
+    }
+
+    const progressPct =
+      node.progress !== undefined &&
+      (node.lifecycle === "updating" ||
+        node.lifecycle === "post" ||
+        node.lifecycle === "draining" ||
+        node.lifecycle === "stopping" ||
+        node.lifecycle === "recreating" ||
+        node.lifecycle === "starting")
+        ? Math.round(clamp01(node.progress) * 100)
+        : undefined;
+
+    const unitSuffix = workerUnit === "GiB" ? " GiB" : "";
+    const capacityText = isAvailableForCapacity
+      ? `${formatCapacityNumber(alloc)}/${formatCapacityNumber(cap)}${unitSuffix}`
+      : "offline";
+    const freeText = isAvailableForCapacity
+      ? `${formatCapacityNumber(free)}${unitSuffix} free`
+      : "unavailable";
+    const barColor = !isAvailableForCapacity
+      ? STATUS_COLORS.off
+      : usedPct >= 90
+        ? STATUS_COLORS.failed
+        : usedPct >= 70
+          ? STATUS_COLORS.working
+          : "#38bdf8";
+
+    const hostLayout = node.hostServerId ? serverById.get(node.hostServerId) : undefined;
+
+    return {
+      id: node.id,
+      name: node.name,
+      zone: node.zone,
+      hostName: hostLayout?.name ?? node.hostServerId,
+      lifecycle: node.lifecycle,
+      stateLabel,
+      stateTone,
+      stateIcon,
+      stateColor,
+      ledColor: getHealthLedColor(node.healthLed),
+      activity: node.activity?.trim() || undefined,
+      progressPct,
+      instanceCount: totalInstancesOnNode,
+      suspectInstanceCount: podStat.suspect,
+      crashedInstanceCount: podStat.crashed,
+      isEmptyHealthy,
+      isAvailableForCapacity,
+      capacity: cap,
+      allocated: alloc,
+      free,
+      usedPct,
+      freePct,
+      unit: workerUnit,
+      capacityText,
+      freeText,
+      barColor,
+    };
+  });
+
+  const fleetFree = Math.max(0, fleetCap - fleetAlloc);
+  const fleetUsedPct = fleetCap > 0 ? Math.round(clamp01(fleetAlloc / fleetCap) * 100) : 0;
+  const fleetFreePct = fleetCap > 0 ? Math.max(0, 100 - fleetUsedPct) : 0;
+  const fleetCapClass = classifyCapacityTone(fleetFreePct, hasAnyPendingPods);
+  const unitSuffix = workerUnit === "GiB" ? " GiB" : "";
+  const fleetFreeText =
+    fleetCap > 0
+      ? `${fleetFreePct}% free (${formatCapacityNumber(fleetFree)}/${formatCapacityNumber(fleetCap)}${unitSuffix})`
+      : "No capacity";
+
+  const zones: SelfHealZoneCapacityViewModel[] = [...zoneBuckets.entries()].map(([zone, zb]) => {
+    const zFree = Math.max(0, zb.cap - zb.alloc);
+    const zUsedPct = zb.cap > 0 ? Math.round(clamp01(zb.alloc / zb.cap) * 100) : 0;
+    const zFreePct = zb.cap > 0 ? Math.max(0, 100 - zUsedPct) : 0;
+    const zTone =
+      zb.healthyNodes === 0
+        ? { tone: "error" as const, barColor: STATUS_COLORS.failed }
+        : classifyCapacityTone(zFreePct, false);
+    return {
+      zone,
+      totalNodes: zb.totalNodes,
+      healthyNodes: zb.healthyNodes,
+      used: zb.alloc,
+      capacity: zb.cap,
+      free: zFree,
+      freePct: zFreePct,
+      usedPct: zUsedPct,
+      unit: workerUnit,
+      freeText: zb.healthyNodes === 0 ? "offline" : `${zFreePct}% free`,
+      tone: zTone.tone,
+      barColor: zTone.barColor,
+    };
+  });
+
+  // 4. Non-worker nodes currently unhealthy (e.g. control-plane / infra VMs on a dead host or AZ)
+  const unhealthyOtherNodes: SelfHealOtherNodeIssueViewModel[] = [];
+  for (const node of snapshot.nodes) {
+    if (node.role === "worker") continue;
+    const isDown =
+      node.lifecycle === "failed" ||
+      node.lifecycle === "not-ready" ||
+      node.power === "off" ||
+      node.power === "faulted" ||
+      Boolean(node.unreachable);
+    if (!isDown) continue;
+    unhealthyOtherNodes.push({
+      id: node.id,
+      name: node.name,
+      zone: node.zone,
+      stateLabel: node.lifecycle === "not-ready" ? "Not Ready" : "Failed",
+      activity: node.activity?.trim() || undefined,
+    });
+  }
+
+  const alerts = summarizeAlerts(snapshot);
+
+  // Overall panel header badge
+  let overallLabel = system ? system.stateLabel : "Healthy";
+  let overallIcon: StatusIconKind = system ? system.stateIcon : "check";
+  let overallColor: string = system ? system.stateColor : STATUS_COLORS.newVersion;
+  let overallTone: SelfHealingSummaryViewModel["overallTone"] = "ok";
+
+  if (system) {
+    if (system.stateTone === "meltdown") overallTone = "error";
+    else if (system.stateTone === "blocked") overallTone = "warning";
+    else if (system.stateTone === "active") overallTone = "active";
+    else if (system.stateTone === "disabled") overallTone = "disabled";
+    else overallTone = "ok";
+  } else if (hostsFaultedCount > 0 || hostsOffCount > 0) {
+    overallLabel = `${hostsFaultedCount + hostsOffCount} Faulted`;
+    overallIcon = "error";
+    overallColor = STATUS_COLORS.failed;
+    overallTone = "error";
+  } else if (hostsWithActivityCount > 0) {
+    overallLabel = "Recovering";
+    overallIcon = "working";
+    overallColor = STATUS_COLORS.working;
+    overallTone = "active";
+  }
+
+  return {
+    panelTitle: system ? "Self-Healing" : pluralize(hostVocab),
+    system,
+    overallLabel,
+    overallIcon,
+    overallColor,
+    overallTone,
+    hosts,
+    hostsTotal: hosts.length,
+    hostsOnCount,
+    hostsFaultedCount,
+    hostsOffCount,
+    hostsWithActivityCount,
+    workers,
+    workerTotal: workers.length,
+    workerHealthyCount,
+    workerUnhealthyCount,
+    workerEmptyHealthyCount,
+    workerUnit,
+    fleetFreePct,
+    fleetUsedPct,
+    fleetFreeText,
+    fleetCapacityTone: fleetCapClass.tone,
+    zones,
+    unhealthyOtherNodes,
+    alerts,
+    nodeVocab,
+    hostVocab,
+    instanceVocab,
   };
 }
 

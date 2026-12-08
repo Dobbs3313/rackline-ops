@@ -9,13 +9,7 @@ const lesson = (
   platformId: string,
   note: string,
   cat?: { platform: string; activity: LessonActivity; level: "Introductory" | "Intermediate" | "Advanced" },
-): SampleLesson => ({
-  id,
-  title,
-  platformId,
-  note,
-  ...(cat ? { catalog: { ...cat, minutes: 20, objectives: [], skills: [] } } : {}),
-});
+): SampleLesson => ({ id, title, platformId, note, ...(cat ? { catalog: { ...cat, minutes: 20, objectives: [], skills: [] } } : {}) });
 
 const GALLERY_LESSONS: SampleLesson[] = [
   lesson("openshift-upgrade", "OpenShift 4.x Cluster Upgrade", "openshift", "Lesson 1 · openshift × upgrade", { platform: "OpenShift", activity: "upgrade", level: "Introductory" }),
@@ -26,6 +20,7 @@ const GALLERY_LESSONS: SampleLesson[] = [
   lesson("openshift-virt", "OpenShift Virtualization: VMs & Pods Upgrade", "openshift-virt", "Lesson 6 · openshift-virt × virtualization", { platform: "OpenShift", activity: "virtualization", level: "Intermediate" }),
   lesson("network-maintenance", "Data-Center Network Maintenance (Lesson 7)", "openshift", "Lesson 7 · openshift × networking", { platform: "OpenShift", activity: "networking", level: "Intermediate" }),
   lesson("storage-disk-failure", "When a Disk Dies (ODF / Ceph, Lesson 8)", "openshift", "Lesson 8 · openshift × storage", { platform: "OpenShift", activity: "storage", level: "Intermediate" }),
+  lesson("cloudfoundry-cell-failure", "When a Diego Cell Dies (Lesson 9)", "cloudfoundry", "Lesson 9 · cloudfoundry × self-healing", { platform: "Cloud Foundry", activity: "self-healing", level: "Intermediate" }),
   lesson("network-maintenance-fallback", "Network Maintenance (No Catalog Fallback)", "openshift", "Missing catalog → operations"),
   lesson("custom-platform-fallback", "Unknown Platform Operations Fallback", "custom-baremetal", "Unknown platform fallback"),
 ];
@@ -44,6 +39,7 @@ const MATRIX_ACTIVITIES: readonly LessonActivity[] = [
   "virtualization",
   "networking",
   "storage",
+  "self-healing",
   "operations",
 ];
 
