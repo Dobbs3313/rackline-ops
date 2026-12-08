@@ -784,11 +784,20 @@ export interface LessonCatalogInfo {
 
 export type CameraPreset = "room" | "control-plane" | "workers" | "network" | "storage";
 
+/**
+ * How the data hall around the racks is drawn. "daylight": a bright modern data hall with windows
+ * (default); "simple": the same light room without decoration, environment map or shadows (slow
+ * laptops); "night": the original dark room (dark venues, some projectors).
+ */
+export type RoomStyle = "daylight" | "simple" | "night";
+
 export interface PlaybackState {
   playing: boolean;
   speed: number; // simulated seconds per real second, e.g. 1, 10, 60, 300
   captionsOn: boolean;
   autoFollow: boolean;
+  /** The room style in use; main.ts keeps it and passes it to the scene. */
+  roomStyle?: RoomStyle;
 }
 
 export interface SceneController {
@@ -800,6 +809,8 @@ export interface SceneController {
   setAutoFollow(on: boolean): void;
   /** Animations should stay readable at high sim speeds (cap or compress them). */
   setPlaybackSpeed(speed: number): void;
+  /** Switch how the room around the racks is drawn (see RoomStyle). */
+  setRoomStyle?(style: RoomStyle): void;
   dispose(): void;
 }
 
@@ -815,6 +826,8 @@ export interface UICallbacks {
   onCameraPreset(preset: CameraPreset): void;
   onToggleAutoFollow(): void;
   onToggleCaptions(): void;
+  /** The player picked a room style in the view settings. */
+  onSetRoomStyle?(style: RoomStyle): void;
 }
 
 export interface UIController {
