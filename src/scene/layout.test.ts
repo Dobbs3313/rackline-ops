@@ -1,12 +1,14 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import type { ClusterSnapshot, NodeState, PodState } from "../core/contracts";
+import type { ClusterSnapshot, DatastoreState, NodeState, PodState } from "../core/contracts";
 import {
   CAMERA_FOV_DEG,
   POD_SIZE,
   RACK_WIDTH,
   VM_POD_SIZE,
   VM_SHELF_WIDTH,
+  classifyBareMetalProvisionStage,
+  classifyDatastoreMember,
   computeAllPodTargets,
   computeAutoFollowFraming,
   computeDatacenterLayout,
@@ -19,6 +21,7 @@ import {
   computeVmPlacements,
   computeVmPodPosition,
   evaluateFlightArc,
+  findDatastoreMemberForNode,
   formatActiveFocusLabel,
   getDefaultSafeInsets,
   hasCommandOperationLog,
@@ -730,5 +733,160 @@ describe("scene/layout", () => {
       );
       expect(followedCenter.y).toBeLessThan(1 - cmdInsets.bottom);
     }
+  });
+
+  it("classifies datastore member badges cleanly (leader, healthy, unhealthy, removed) and hides them when datastore is absent", () => {
+    expect(findDatastoreMemberForNode(undefined, "cp-0")).toBeNull();
+
+    const datastore: DatastoreState = {
+      kind: "etcd",
+      quorum: "no-tolerance",
+      message: "2 of 3 members are available, cp-1 is unhealthy",
+      members: [
+        { nodeId: "cp-0", name: "etcd-cp-0", healthy: true, isLeader: true },
+        { nodeId: "cp-1", name: "etcd-cp-1", healthy: false, isLeader: false },
+        { nodeId: "cp-2", name: "etcd-cp-2", healthy: true, isLeader: false },
+      ],
+    };
+
+    const leader = findDatastoreMemberForNode(datastore, "cp-0")!;
+    const unhealthy = findDatastoreMemberForNode(datastore, "cp-1")!;
+    const healthy = findDatastoreMemberForNode(datastore, "cp-2")!;
+    const nonMember = findDatastoreMemberForNode(datastore, "worker-0");
+
+    expect(leader.status).toBe("leader");
+    expect(leader.isLeader).toBe(true);
+    expect(leader.badgeText).toContain("LEADER");
+
+    expect(unhealthy.status).toBe("unhealthy");
+    expect(unhealthy.isLeader).toBe(false);
+    expect(unhealthy.badgeText).toContain("UNHEALTHY");
+
+    expect(healthy.status).toBe("healthy");
+    expect(healthy.isLeader).toBe(false);
+    expect(healthy.badgeText).toContain("HEALTHY");
+
+    expect(nonMember).toBeNull();
+
+    // Removed overrides leader/healthy so ghosted removed member never looks active
+    const removed = classifyDatastoreMember("etcd", {
+      nodeId: "cp-1",
+      name: "etcd-cp-1",
+      healthy: true,
+      isLeader: true,
+      removed: true,
+    });
+    expect(removed.status).toBe("removed");
+    expect(removed.isLeader).toBe(false);
+    expect(removed.badgeText).toContain("REMOVED");
+  });
+
+  it("places control-plane datastore badges without overlapping lower servers and keeps them readable at room and control-plane presets", () => {
+    const snap = makeTestSnapshot();
+    snap.datacenter.servers = [
+      { id: "cp-0", rackId: "rack-a", slotU: 28, formFactor: "1U", model: "1U" },
+      { id: "cp-1", rackId: "rack-a", slotU: 24, formFactor: "1U", model: "1U" },
+      { id: "cp-2", rackId: "rack-a", slotU: 20, formFactor: "1U", model: "1U" },
+      { id: "worker-0", rackId: "rack-b", slotU: 28, formFactor: "2U", model: "2U" },
+      { id: "worker-1", rackId: "rack-b", slotU: 22, formFactor: "2U", model: "2U" },
+      { id: "worker-2", rackId: "rack-b", slotU: 16, formFactor: "2U", model: "2U" },
+      { id: "worker-3", rackId: "rack-c", slotU: 28, formFactor: "2U", model: "2U" },
+      { id: "worker-4", rackId: "rack-c", slotU: 22, formFactor: "2U", model: "2U" },
+      { id: "worker-5", rackId: "rack-c", slotU: 16, formFactor: "2U", model: "2U" },
+    ];
+    snap.nodes = [
+      makeNode({ id: "cp-0", role: "control-plane", schedulable: false }),
+      makeNode({ id: "cp-1", role: "control-plane", schedulable: false }),
+      makeNode({ id: "cp-2", role: "control-plane", schedulable: false }),
+      makeNode({ id: "worker-0", role: "worker" }),
+      makeNode({ id: "worker-1", role: "worker" }),
+      makeNode({ id: "worker-2", role: "worker" }),
+      makeNode({ id: "worker-3", role: "worker" }),
+      makeNode({ id: "worker-4", role: "worker" }),
+      makeNode({ id: "worker-5", role: "worker" }),
+    ];
+
+    const layout = computeDatacenterLayout(snap.datacenter.racks, snap.datacenter.servers);
+    const cp0 = layout.serverById.get("cp-0")!;
+    const cp1 = layout.serverById.get("cp-1")!;
+    const badgeHeight = 0.195;
+    const cp0BadgeCenterY = cp0.centerY - cp0.chassisHeight * 0.5 - 0.105;
+    const cp0BadgeBottomY = cp0BadgeCenterY - badgeHeight * 0.5;
+    // Generous vertical clearance above cp-1 top
+    expect(cp0BadgeBottomY).toBeGreaterThan(cp1.topY + 0.25);
+
+    const cpCam = computePresetCameraFraming("control-plane", layout, snap.nodes, 1920 / 1080, undefined, {
+      hasOperationLog: true,
+      hasCommandLog: true,
+    });
+    const topProj = projectWorldToScreenFrac(
+      new THREE.Vector3(cp0.centerX, cp0BadgeCenterY + badgeHeight * 0.5, cp0.frontZ + 0.048),
+      cpCam,
+      1920 / 1080,
+    );
+    const botProj = projectWorldToScreenFrac(
+      new THREE.Vector3(cp0.centerX, cp0BadgeCenterY - badgeHeight * 0.5, cp0.frontZ + 0.048),
+      cpCam,
+      1920 / 1080,
+    );
+    const badgePx = Math.abs(botProj.y - topProj.y) * 1080;
+    expect(badgePx).toBeGreaterThanOrEqual(30);
+  });
+
+  it("classifies bare-metal re-provisioning stages while leaving Lesson 1-3 upgrade states untouched", () => {
+    // Standard Lesson 1 upgrade states must return "none"
+    expect(classifyBareMetalProvisionStage(makeNode({ id: "cp-0", lifecycle: "ready" }))).toBe("none");
+    expect(classifyBareMetalProvisionStage(makeNode({ id: "cp-0", lifecycle: "cordoned", schedulable: false }))).toBe("none");
+    expect(classifyBareMetalProvisionStage(makeNode({ id: "cp-0", lifecycle: "draining", schedulable: false }))).toBe("none");
+    expect(classifyBareMetalProvisionStage(makeNode({ id: "cp-0", lifecycle: "updating", progress: 0.5 }))).toBe("none");
+    expect(classifyBareMetalProvisionStage(makeNode({ id: "cp-0", lifecycle: "rebooting", power: "off" }))).toBe("none");
+    expect(classifyBareMetalProvisionStage(makeNode({ id: "cp-0", lifecycle: "post", power: "post", progress: 0.4 }))).toBe("none");
+    expect(classifyBareMetalProvisionStage(makeNode({ id: "cp-0", lifecycle: "not-ready", power: "on" }))).toBe("none");
+
+    // VM nodes (Lesson 2) must always return "none"
+    expect(
+      classifyBareMetalProvisionStage(
+        makeNode({ id: "vm-0", hostServerId: "esxi-a1", lifecycle: "starting", activity: "starting jobs" }),
+        true,
+      ),
+    ).toBe("none");
+
+    // Bare-metal hardware replacement / re-provisioning sequence
+    expect(
+      classifyBareMetalProvisionStage(
+        makeNode({ id: "cp-1", lifecycle: "not-ready", power: "off" }),
+      ),
+    ).toBe("powered-off");
+    expect(
+      classifyBareMetalProvisionStage(
+        makeNode({ id: "cp-1", lifecycle: "not-ready", power: "off", activity: "BMC power-on via iLO Redfish" }),
+      ),
+    ).toBe("bmc-power-on");
+    expect(
+      classifyBareMetalProvisionStage(
+        makeNode({ id: "cp-1", lifecycle: "post", power: "post", progress: 0.35 }),
+        true,
+      ),
+    ).toBe("post-sweep");
+    expect(
+      classifyBareMetalProvisionStage(
+        makeNode({ id: "cp-1", lifecycle: "updating", power: "on", progress: 0.5, activity: "Installing RHCOS image" }),
+      ),
+    ).toBe("reimaging");
+    expect(
+      classifyBareMetalProvisionStage(
+        makeNode({ id: "cp-1", lifecycle: "starting", power: "on" }),
+      ),
+    ).toBe("joining");
+    expect(
+      classifyBareMetalProvisionStage(
+        makeNode({ id: "cp-1", lifecycle: "not-ready", power: "on", activity: "Joining cluster and syncing etcd member" }),
+      ),
+    ).toBe("joining");
+
+    // Rewind & dissolve visual durations remain readable even at 300x speed
+    const fast = computeVisualDurations(300);
+    expect(fast.restoreRewindSeconds).toBeGreaterThanOrEqual(1.8);
+    expect(fast.restoreDissolveSeconds).toBeGreaterThanOrEqual(2.4);
   });
 });

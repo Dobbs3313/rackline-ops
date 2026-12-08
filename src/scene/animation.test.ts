@@ -483,4 +483,186 @@ describe("scene/animation", () => {
     anim.syncSnapshot(snap0, layout, targets0);
     expect(anim.getFocusFlashStrength("worker-0")).toBe(0);
   });
+
+  it("animates cluster-restored rewind pulse and dissolves removed workloads with readable labels at normal and high speeds", () => {
+    for (const speed of [1, 300]) {
+      const anim = new SceneAnimationState();
+      anim.setPlaybackSpeed(speed);
+
+      const snapBefore = makeSnapshot(120);
+      snapBefore.backups = [
+        {
+          id: "bak-1",
+          label: "snapshot_2026-12-07_190035.db",
+          takenAtSimSeconds: 30,
+          version: "4.22.24",
+          location: "off-cluster",
+          usable: true,
+        },
+      ];
+      snapBefore.workloads.push({
+        id: "new-promo-app",
+        name: "promo-api",
+        kind: "app",
+        replicas: 2,
+        cpuPerReplica: 2,
+        colorIndex: 3,
+        availableReplicas: 2,
+        createdAtSimSeconds: 90,
+      });
+      snapBefore.pods.push(
+        { id: "p-promo-0", workloadId: "new-promo-app", nodeId: "worker-0", phase: "running" },
+        { id: "p-promo-1", workloadId: "new-promo-app", nodeId: "worker-1", phase: "running" },
+      );
+
+      const layout = computeDatacenterLayout(snapBefore.datacenter.racks, snapBefore.datacenter.servers);
+      const targetsBefore = computeAllPodTargets(snapBefore, layout);
+      anim.syncSnapshot(snapBefore, layout, targetsBefore);
+      anim.step(0.016, snapBefore, targetsBefore);
+
+      // Emit cluster-restored BEFORE post-restore snapshot sync (exact main.ts order)
+      anim.handleEvents(
+        [
+          {
+            type: "cluster-restored",
+            at: 180,
+            backupId: "bak-1",
+            removedWorkloadIds: ["new-promo-app"],
+          },
+        ],
+        snapBefore,
+        layout,
+      );
+
+      // Sync post-restore snapshot where new-promo-app and its pods are gone
+      const snapAfter = makeSnapshot(180);
+      snapAfter.backups = snapBefore.backups;
+      const targetsAfter = computeAllPodTargets(snapAfter, layout);
+      anim.syncSnapshot(snapAfter, layout, targetsAfter);
+
+      // Advance 0.3s in realistic 0.1s frame steps (step clamps dt to 0.1s)
+      anim.step(0.1, snapAfter, targetsAfter);
+      anim.step(0.1, snapAfter, targetsAfter);
+      const early = anim.step(0.1, snapAfter, targetsAfter);
+      const rewind = anim.getRestoreRewindState();
+      expect(rewind).not.toBeNull();
+      expect(rewind!.backupId).toBe("bak-1");
+      expect(rewind!.backupLabel).toBe("snapshot_2026-12-07_190035.db");
+      expect(rewind!.strength).toBeGreaterThan(0);
+
+      // Right-to-left wave hits right rack before left rack early in the pulse
+      const leftX = layout.racks[0]!.centerX;
+      const rightX = layout.racks[1]!.centerX;
+      expect(anim.getRestoreWaveIntensity(rightX)).toBeGreaterThanOrEqual(
+        anim.getRestoreWaveIntensity(leftX),
+      );
+
+      // Both removed pods dissolve visibly with floating "created after the backup — gone" labels
+      expect(early.dissolvingPods).toHaveLength(2);
+      expect(early.dissolvingPods.every((p) => p.workloadName === "promo-api")).toBe(true);
+      expect(early.dissolvingPods[0]!.opacity).toBeGreaterThan(0.5);
+      expect(early.dissolvingLabels.length).toBeGreaterThanOrEqual(1);
+      expect(early.dissolvingLabels[0]!.workloadName).toBe("promo-api");
+      expect(early.dissolvingLabels[0]!.labelText).toContain("created after the backup");
+      expect(early.dissolvingLabels[0]!.opacity).toBeGreaterThan(0.8);
+
+      // Mid-dissolve: opacity drops as pods float upward and fade out
+      for (let i = 0; i < 15; i++) {
+        anim.step(0.1, snapAfter, targetsAfter);
+      }
+      const mid = anim.step(0.05, snapAfter, targetsAfter);
+      expect(mid.dissolvingPods.length).toBe(2);
+      expect(mid.dissolvingPods[0]!.opacity).toBeLessThan(early.dissolvingPods[0]!.opacity);
+
+      // After full dissolve duration, dissolving pods, labels, and rewind pulse clear cleanly
+      for (let i = 0; i < 30; i++) {
+        anim.step(0.1, snapAfter, targetsAfter);
+      }
+      const done = anim.step(0.05, snapAfter, targetsAfter);
+      expect(done.dissolvingPods).toHaveLength(0);
+      expect(done.dissolvingLabels).toHaveLength(0);
+      expect(anim.getRestoreRewindState()).toBeNull();
+    }
+  });
+
+  it("tracks bare-metal re-provisioning transitions after hardware failure without affecting normal Lesson 1 upgrades", () => {
+    const anim = new SceneAnimationState();
+    const snap0 = makeSnapshot(0);
+    snap0.nodes = [
+      makeNode({ id: "worker-0", lifecycle: "ready", power: "on" }),
+      makeNode({ id: "worker-1", lifecycle: "ready", power: "on" }),
+    ];
+    const layout = computeDatacenterLayout(snap0.datacenter.racks, snap0.datacenter.servers);
+    const targets = computeAllPodTargets(snap0, layout);
+    anim.syncSnapshot(snap0, layout, targets);
+
+    // Normal Lesson 1 upgrade on worker-0: ready -> updating -> rebooting -> post -> not-ready -> ready
+    for (const [simT, lifecycle, power] of [
+      [10, "updating", "on"],
+      [20, "rebooting", "off"],
+      [30, "post", "post"],
+      [40, "not-ready", "on"],
+      [50, "ready", "on"],
+    ] as const) {
+      const s = makeSnapshot(simT);
+      s.nodes = [
+        makeNode({ id: "worker-0", lifecycle, power }),
+        makeNode({ id: "worker-1", lifecycle: "ready", power: "on" }),
+      ];
+      anim.syncSnapshot(s, layout, targets);
+      expect(anim.isNodeReprovisioning("worker-0")).toBe(false);
+    }
+
+    // Bare-metal failure & replacement on worker-1: failed -> power off -> post -> updating -> starting -> ready
+    const sFail = makeSnapshot(60);
+    sFail.nodes = [
+      makeNode({ id: "worker-0" }),
+      makeNode({ id: "worker-1", lifecycle: "failed", power: "faulted", healthLed: "red" }),
+    ];
+    anim.handleEvents(
+      [{ type: "node-lifecycle", at: 60, nodeId: "worker-1", from: "ready", to: "failed" }],
+      sFail,
+      layout,
+    );
+    anim.syncSnapshot(sFail, layout, targets);
+    expect(anim.isNodeReprovisioning("worker-1")).toBe(false);
+
+    const sPost = makeSnapshot(90);
+    sPost.nodes = [
+      makeNode({ id: "worker-0" }),
+      makeNode({ id: "worker-1", lifecycle: "post", power: "post", progress: 0.45, healthLed: "amber" }),
+    ];
+    anim.handleEvents(
+      [{ type: "node-lifecycle", at: 90, nodeId: "worker-1", from: "failed", to: "post" }],
+      sPost,
+      layout,
+    );
+    anim.syncSnapshot(sPost, layout, targets);
+    anim.step(0.1, sPost, targets);
+    expect(anim.isNodeReprovisioning("worker-1")).toBe(true);
+    expect(anim.getNodeProgress("worker-1", 0.45)).toBeGreaterThan(0.1);
+
+    const sJoin = makeSnapshot(120);
+    sJoin.nodes = [
+      makeNode({ id: "worker-0" }),
+      makeNode({ id: "worker-1", lifecycle: "starting", power: "on", progress: 0.8 }),
+    ];
+    anim.syncSnapshot(sJoin, layout, targets);
+    anim.step(0.1, sJoin, targets);
+    expect(anim.isNodeReprovisioning("worker-1")).toBe(true);
+
+    const sReady = makeSnapshot(150);
+    sReady.nodes = [
+      makeNode({ id: "worker-0" }),
+      makeNode({ id: "worker-1", lifecycle: "ready", power: "on", healthLed: "green" }),
+    ];
+    anim.handleEvents(
+      [{ type: "node-lifecycle", at: 150, nodeId: "worker-1", from: "starting", to: "ready" }],
+      sReady,
+      layout,
+    );
+    anim.syncSnapshot(sReady, layout, targets);
+    expect(anim.isNodeReprovisioning("worker-1")).toBe(false);
+    expect(anim.getReadyFlashStrength("worker-1")).toBeGreaterThan(0);
+  });
 });

@@ -1,13 +1,15 @@
 import * as THREE from "three";
-import type {
-  CameraPreset,
-  ClusterSnapshot,
-  Id,
-  NodeLifecycle,
-  NodeState,
-  PodState,
-  RackLayout,
-  ServerLayout,
+import {
+  STATUS_COLORS,
+  type CameraPreset,
+  type ClusterSnapshot,
+  type DatastoreState,
+  type Id,
+  type NodeLifecycle,
+  type NodeState,
+  type PodState,
+  type RackLayout,
+  type ServerLayout,
 } from "../core/contracts";
 
 // ---------------------------------------------------------------------------
@@ -65,6 +67,8 @@ export interface VisualDurations {
   drainPulseSeconds: number;
   vmRecreateSeconds: number;
   vmMaterializeSeconds: number;
+  restoreRewindSeconds: number;
+  restoreDissolveSeconds: number;
   postBlinkHz: number;
   progressLerpRate: number;
   cameraPresetSeconds: number;
@@ -86,6 +90,8 @@ export function computeVisualDurations(speed: number): VisualDurations {
     drainPulseSeconds: clamp(1.1 - 0.24 * logSpeed, 0.35, 1.1),
     vmRecreateSeconds: clamp(1.3 - 0.30 * logSpeed, 0.42, 1.3),
     vmMaterializeSeconds: clamp(0.65 - 0.16 * logSpeed, 0.24, 0.65),
+    restoreRewindSeconds: clamp(2.8 - 0.35 * logSpeed, 1.8, 2.8),
+    restoreDissolveSeconds: clamp(3.6 - 0.45 * logSpeed, 2.4, 3.6),
     // Keep LED blink rate in real-time bounds so it never aliases on 60Hz screens.
     postBlinkHz: clamp(1.9 + 0.35 * logSpeed, 1.9, 3.0),
     progressLerpRate: clamp(7 + 7 * logSpeed, 7, 28),
@@ -168,6 +174,165 @@ export function isNodeFailedState(node: NodeState): boolean {
     node.power === "faulted" ||
     Boolean(node.activity && /\bfail/i.test(node.activity))
   );
+}
+
+export type DatastoreMemberVisualStatus =
+  | "leader"
+  | "healthy"
+  | "unhealthy"
+  | "removed";
+
+export interface DatastoreMemberBadgeInfo {
+  nodeId: Id;
+  kind: string;
+  memberName: string;
+  status: DatastoreMemberVisualStatus;
+  isLeader: boolean;
+  badgeText: string;
+  accentHex: string;
+}
+
+/**
+ * Platform-neutral classification of a consensus datastore member for 3D badges.
+ */
+export function classifyDatastoreMember(
+  kind: string,
+  member: DatastoreState["members"][number],
+): DatastoreMemberBadgeInfo {
+  const cleanKind = kind.trim() || "datastore";
+  if (member.removed) {
+    return {
+      nodeId: member.nodeId,
+      kind: cleanKind,
+      memberName: member.name,
+      status: "removed",
+      isLeader: false,
+      badgeText: `${cleanKind} · REMOVED`,
+      accentHex: "#64748b",
+    };
+  }
+  if (!member.healthy) {
+    return {
+      nodeId: member.nodeId,
+      kind: cleanKind,
+      memberName: member.name,
+      status: "unhealthy",
+      isLeader: false,
+      badgeText: `${cleanKind} · UNHEALTHY`,
+      accentHex: STATUS_COLORS.failed,
+    };
+  }
+  if (member.isLeader) {
+    return {
+      nodeId: member.nodeId,
+      kind: cleanKind,
+      memberName: member.name,
+      status: "leader",
+      isLeader: true,
+      badgeText: `${cleanKind} ★ LEADER`,
+      accentHex: "#f59e0b",
+    };
+  }
+  return {
+    nodeId: member.nodeId,
+    kind: cleanKind,
+    memberName: member.name,
+    status: "healthy",
+    isLeader: false,
+    badgeText: `${cleanKind} · HEALTHY`,
+    accentHex: STATUS_COLORS.newVersion,
+  };
+}
+
+export function findDatastoreMemberForNode(
+  datastore: DatastoreState | undefined,
+  nodeId: Id,
+): DatastoreMemberBadgeInfo | null {
+  if (!datastore) {
+    return null;
+  }
+  const member = datastore.members.find((m) => m.nodeId === nodeId);
+  if (!member) {
+    return null;
+  }
+  return classifyDatastoreMember(datastore.kind, member);
+}
+
+export type BareMetalProvisionStage =
+  | "none"
+  | "powered-off"
+  | "bmc-power-on"
+  | "post-sweep"
+  | "reimaging"
+  | "joining";
+
+const BMC_POWER_ACT_RE =
+  /\b(bmc|power[\s-]?on|redfish|ilo|ipmi|provisioning\s+host|inspecting|baremetalhost|metal)\b/i;
+const POST_ACT_RE = /\b(post|firmware|bios|uefi|booting\s+hardware)\b/i;
+const REIMAGE_ACT_RE =
+  /\b(install|re-?imag|provision|pxe|boot\s+iso|deploying\s+os|writing\s+image|flashing|rhcos|ignition)\b/i;
+const JOIN_ACT_RE =
+  /\b(join|rejoin|csr|register|etcd\s+member|syncing|member\s+add|bootstrapping|starting\s+cluster)\b/i;
+
+/**
+ * Classify bare-metal replacement / re-provisioning stages strictly from
+ * platform-neutral NodeState fields and whether this node recently left a
+ * faulted / powered-off state. Returns "none" for normal upgrade transitions so
+ * existing Lesson 1-3 visuals stay untouched.
+ */
+export function classifyBareMetalProvisionStage(
+  node: NodeState,
+  inReprovisionSequence = false,
+): BareMetalProvisionStage {
+  if (
+    isVmNode(node) ||
+    isNodeFailedState(node) ||
+    node.lifecycle === "ready" ||
+    node.lifecycle === "cordoned" ||
+    node.lifecycle === "draining"
+  ) {
+    return "none";
+  }
+
+  const act = node.activity?.trim() ?? "";
+  const hasBmcPowerAct = Boolean(act && BMC_POWER_ACT_RE.test(act));
+  const hasPostAct = Boolean(act && POST_ACT_RE.test(act));
+  const hasReimageAct = Boolean(act && REIMAGE_ACT_RE.test(act));
+  const hasJoinAct = Boolean(act && JOIN_ACT_RE.test(act));
+
+  if (node.power === "off" && node.lifecycle !== "rebooting") {
+    return hasBmcPowerAct ? "bmc-power-on" : "powered-off";
+  }
+
+  if (node.power === "post" || node.lifecycle === "post") {
+    if (inReprovisionSequence || hasBmcPowerAct || hasPostAct || hasReimageAct) {
+      return "post-sweep";
+    }
+    return "none";
+  }
+
+  if (node.lifecycle === "updating") {
+    if (inReprovisionSequence || hasReimageAct || hasBmcPowerAct) {
+      return "reimaging";
+    }
+    return "none";
+  }
+
+  if (node.lifecycle === "starting") {
+    return hasBmcPowerAct ? "bmc-power-on" : "joining";
+  }
+
+  if (node.lifecycle === "not-ready") {
+    if (inReprovisionSequence || hasJoinAct) {
+      return "joining";
+    }
+    if (hasBmcPowerAct) {
+      return "bmc-power-on";
+    }
+    return "none";
+  }
+
+  return "none";
 }
 
 /**

@@ -6,6 +6,7 @@ import {
   type NodeLifecycle,
   type NodeState,
   type PodPhase,
+  type PowerState,
   type SimEvent,
 } from "../core/contracts";
 import {
@@ -14,10 +15,12 @@ import {
   computePodShelfPosition,
   computeVisualDurations,
   computeVmPodPosition,
+  easeInOutCubic,
   evaluateFlightArc,
   isNodeActiveFocus,
   isNodeFailedState,
   isNodeUpdatingOrFaulted,
+  isVmNode,
   type ActiveMoveEndpoint,
   type DatacenterLayout,
   type VmLayoutData,
@@ -88,6 +91,66 @@ export interface VmAnimVisualState {
   pulse: number;
 }
 
+export interface RenderedDissolvingPod {
+  podId: Id;
+  workloadId: Id;
+  workloadName: string;
+  colorHex: string;
+  position: THREE.Vector3;
+  scale: number;
+  opacity: number;
+  progress: number;
+}
+
+export interface RenderedDissolvingLabel {
+  id: string;
+  workloadId: Id;
+  workloadName: string;
+  colorHex: string;
+  position: THREE.Vector3;
+  opacity: number;
+  progress: number;
+  labelText: string;
+}
+
+export interface RestoreRewindState {
+  backupId: Id;
+  backupLabel?: string;
+  progress: number;
+  strength: number;
+  removedWorkloadCount: number;
+}
+
+interface DissolvingPodEntry {
+  podId: Id;
+  workloadId: Id;
+  workloadName: string;
+  colorHex: string;
+  originPos: THREE.Vector3;
+  baseScale: number;
+  elapsed: number;
+  duration: number;
+}
+
+interface DissolvingLabelEntry {
+  id: string;
+  workloadId: Id;
+  workloadName: string;
+  colorHex: string;
+  anchorPos: THREE.Vector3;
+  elapsed: number;
+  duration: number;
+  labelText: string;
+}
+
+interface RestoreRewindEntry {
+  backupId: Id;
+  backupLabel?: string;
+  startRealTime: number;
+  duration: number;
+  removedWorkloadCount: number;
+}
+
 interface EvacuationOrigin {
   workloadId: Id;
   sourcePodId: Id;
@@ -110,7 +173,9 @@ export class SceneAnimationState {
   private lastPodPhase = new Map<Id, PodPhase>();
   private lastNodeVersion = new Map<Id, string>();
   private lastNodeLifecycle = new Map<Id, NodeLifecycle>();
+  private lastNodePower = new Map<Id, PowerState>();
   private lastNodeActivity = new Map<Id, string>();
+  private lastWorkloadMeta = new Map<Id, { name: string; colorHex: string }>();
   private evacuationOrigins: EvacuationOrigin[] = [];
 
   private arrivalBounceUntil = new Map<Id, number>();
@@ -125,6 +190,14 @@ export class SceneAnimationState {
   private fallbackUpdatingElapsed = new Map<Id, number>();
   private recreateElapsed = new Map<Id, number>();
   private materializeFlashUntil = new Map<Id, { until: number; duration: number }>();
+
+  private reprovisionEligible = new Set<Id>();
+  private reprovisioningNodes = new Set<Id>();
+
+  private restoreRewind: RestoreRewindEntry | null = null;
+  private dissolvingPods = new Map<Id, DissolvingPodEntry>();
+  private dissolvingLabels: DissolvingLabelEntry[] = [];
+  private dissolvingWorkloadIds = new Set<Id>();
 
   private recentActiveNodes: Id[] = [];
   private finishedWaveStart: number | null = null;
@@ -150,7 +223,9 @@ export class SceneAnimationState {
     this.lastPodPhase.clear();
     this.lastNodeVersion.clear();
     this.lastNodeLifecycle.clear();
+    this.lastNodePower.clear();
     this.lastNodeActivity.clear();
+    this.lastWorkloadMeta.clear();
     this.evacuationOrigins = [];
     this.arrivalBounceUntil.clear();
     this.versionFlashUntil.clear();
@@ -164,6 +239,12 @@ export class SceneAnimationState {
     this.fallbackUpdatingElapsed.clear();
     this.recreateElapsed.clear();
     this.materializeFlashUntil.clear();
+    this.reprovisionEligible.clear();
+    this.reprovisioningNodes.clear();
+    this.restoreRewind = null;
+    this.dissolvingPods.clear();
+    this.dissolvingLabels = [];
+    this.dissolvingWorkloadIds.clear();
     this.recentActiveNodes = [];
     this.finishedWaveStart = null;
     this.lastSimSeconds = -1;
@@ -204,14 +285,32 @@ export class SceneAnimationState {
               this.realTime + durations.versionFlashSeconds,
             );
           }
+          if (ev.to === "failed") {
+            this.reprovisionEligible.add(ev.nodeId);
+            this.reprovisioningNodes.delete(ev.nodeId);
+          }
+          if (
+            (ev.from === "failed" || this.reprovisionEligible.has(ev.nodeId)) &&
+            (ev.to === "post" ||
+              ev.to === "updating" ||
+              ev.to === "starting" ||
+              ev.to === "not-ready")
+          ) {
+            this.reprovisioningNodes.add(ev.nodeId);
+          }
           if (ev.to === "ready" && ev.from !== "ready") {
             this.readyFlashUntil.set(
               ev.nodeId,
               this.realTime + durations.readyFlashSeconds,
             );
             this.drainBlockByNode.delete(ev.nodeId);
+            this.reprovisionEligible.delete(ev.nodeId);
+            this.reprovisioningNodes.delete(ev.nodeId);
           }
-          if (ev.to === "updating" && ev.from !== "updating") {
+          if (
+            (ev.to === "updating" || ev.to === "post" || ev.to === "starting") &&
+            ev.from !== ev.to
+          ) {
             this.smoothedNodeProgress.set(ev.nodeId, 0);
             this.fallbackUpdatingElapsed.set(ev.nodeId, 0);
           }
@@ -520,6 +619,19 @@ export class SceneAnimationState {
           break;
         }
 
+        case "cluster-restored": {
+          this.triggerClusterRestored(
+            ev.backupId,
+            ev.removedWorkloadIds,
+            snapshot,
+            layout,
+            vmLayout,
+            durations.restoreRewindSeconds,
+            durations.restoreDissolveSeconds,
+          );
+          break;
+        }
+
         case "finished": {
           if (ev.success) {
             this.finishedWaveStart = this.realTime;
@@ -557,6 +669,13 @@ export class SceneAnimationState {
     const durations = computeVisualDurations(this.playbackSpeed);
     const workloadColorById = buildWorkloadColorMap(snapshot);
 
+    for (const wl of snapshot.workloads) {
+      this.lastWorkloadMeta.set(wl.id, {
+        name: wl.name,
+        colorHex: workloadColorById.get(wl.id) ?? WORKLOAD_PALETTE[0],
+      });
+    }
+
     // Prune expired evacuation origins
     this.evacuationOrigins = this.evacuationOrigins.filter(
       (o) => o.expiresAt > this.realTime,
@@ -574,6 +693,34 @@ export class SceneAnimationState {
       this.lastNodeVersion.set(node.id, node.version);
 
       const prevLifecycle = this.lastNodeLifecycle.get(node.id);
+      const prevPower = this.lastNodePower.get(node.id);
+      if (!isVmNode(node)) {
+        if (
+          node.lifecycle === "failed" ||
+          node.power === "faulted" ||
+          (node.power === "off" && node.lifecycle !== "rebooting")
+        ) {
+          this.reprovisionEligible.add(node.id);
+          if (node.lifecycle === "failed" || node.power === "faulted") {
+            this.reprovisioningNodes.delete(node.id);
+          }
+        } else if (
+          (this.reprovisionEligible.has(node.id) ||
+            prevPower === "faulted" ||
+            (prevPower === "off" && prevLifecycle !== "rebooting")) &&
+          (node.lifecycle === "post" ||
+            node.lifecycle === "updating" ||
+            node.lifecycle === "starting" ||
+            node.lifecycle === "not-ready")
+        ) {
+          this.reprovisioningNodes.add(node.id);
+        } else if (node.lifecycle === "ready") {
+          this.reprovisionEligible.delete(node.id);
+          this.reprovisioningNodes.delete(node.id);
+        }
+      }
+      this.lastNodePower.set(node.id, node.power);
+
       if (prevLifecycle !== undefined && prevLifecycle !== node.lifecycle) {
         if (isNodeUpdatingOrFaulted(node)) {
           this.pushRecentActiveNode(node.id);
@@ -591,7 +738,11 @@ export class SceneAnimationState {
             this.realTime + durations.versionFlashSeconds,
           );
         }
-        if (node.lifecycle === "updating") {
+        if (
+          node.lifecycle === "updating" ||
+          node.lifecycle === "post" ||
+          node.lifecycle === "starting"
+        ) {
           this.smoothedNodeProgress.set(node.id, node.progress ?? 0);
           this.fallbackUpdatingElapsed.set(node.id, 0);
         }
@@ -787,16 +938,24 @@ export class SceneAnimationState {
   ): {
     pods: RenderedPodInstance[];
     flightArcs: ActiveFlightArc[];
+    dissolvingPods: RenderedDissolvingPod[];
+    dissolvingLabels: RenderedDissolvingLabel[];
   } {
     const dt = clamp(Number.isFinite(dtReal) ? dtReal : 0, 0, 0.1);
     this.realTime += dt;
 
     const durations = computeVisualDurations(this.playbackSpeed);
 
-    // Smooth OS-write progress bars and VM recreate timers
+    // Smooth OS-write / re-provisioning progress bars and VM recreate timers
     if (snapshot) {
       for (const node of snapshot.nodes) {
-        if (node.lifecycle === "updating") {
+        const trackProgress =
+          node.lifecycle === "updating" ||
+          ((node.lifecycle === "post" ||
+            node.lifecycle === "starting" ||
+            node.lifecycle === "not-ready") &&
+            (node.progress !== undefined || this.reprovisioningNodes.has(node.id)));
+        if (trackProgress) {
           const fallbackPrev = this.fallbackUpdatingElapsed.get(node.id) ?? 0;
           this.fallbackUpdatingElapsed.set(node.id, fallbackPrev + dt);
 
@@ -891,6 +1050,7 @@ export class SceneAnimationState {
       const lerpAlpha = clamp(dt * 14, 0, 1);
 
       for (const pod of snapshot.pods) {
+        if (this.dissolvingPods.has(pod.id)) continue;
         const colorHex =
           workloadColorById.get(pod.workloadId) ?? WORKLOAD_PALETTE[0];
         const activeFlight = this.flights.get(pod.id);
@@ -1007,7 +1167,73 @@ export class SceneAnimationState {
       }
     }
 
-    return { pods, flightArcs };
+    // Advance cluster-restored dissolving pods & floating labels
+    const dissolvingPods: RenderedDissolvingPod[] = [];
+    for (const [podId, entry] of [...this.dissolvingPods]) {
+      entry.elapsed += dt;
+      const progress = clamp(entry.elapsed / Math.max(0.1, entry.duration), 0, 1);
+      if (progress >= 1) {
+        this.dissolvingPods.delete(podId);
+        continue;
+      }
+      const eased = easeInOutCubic(progress);
+      const wobble = Math.sin(this.realTime * 16 + entry.originPos.x * 3) * 0.024 * (1 - progress);
+      const pos = entry.originPos
+        .clone()
+        .add(new THREE.Vector3(wobble, 0.36 * eased, 0.24 * eased));
+      const scale = Math.max(0.12, entry.baseScale * (1 - 0.58 * eased));
+      const opacity = clamp(1 - Math.max(0, (progress - 0.14) / 0.86), 0, 1);
+      dissolvingPods.push({
+        podId: entry.podId,
+        workloadId: entry.workloadId,
+        workloadName: entry.workloadName,
+        colorHex: entry.colorHex,
+        position: pos,
+        scale,
+        opacity,
+        progress,
+      });
+    }
+
+    const dissolvingLabels: RenderedDissolvingLabel[] = [];
+    const remainingLabels: DissolvingLabelEntry[] = [];
+    for (const lbl of this.dissolvingLabels) {
+      lbl.elapsed += dt;
+      const progress = clamp(lbl.elapsed / Math.max(0.1, lbl.duration), 0, 1);
+      if (progress >= 1) {
+        continue;
+      }
+      remainingLabels.push(lbl);
+      const pos = lbl.anchorPos
+        .clone()
+        .add(new THREE.Vector3(0, 0.24 * easeInOutCubic(progress), 0));
+      const fadeIn = clamp(progress / 0.06, 0, 1);
+      const fadeOut = clamp((1 - progress) / 0.28, 0, 1);
+      dissolvingLabels.push({
+        id: lbl.id,
+        workloadId: lbl.workloadId,
+        workloadName: lbl.workloadName,
+        colorHex: lbl.colorHex,
+        position: pos,
+        opacity: Math.min(fadeIn, fadeOut),
+        progress,
+        labelText: lbl.labelText,
+      });
+    }
+    this.dissolvingLabels = remainingLabels;
+    if (this.dissolvingPods.size === 0 && this.dissolvingLabels.length === 0) {
+      this.dissolvingWorkloadIds.clear();
+    }
+
+    // Expire finished restore rewind pulse
+    if (
+      this.restoreRewind &&
+      this.realTime - this.restoreRewind.startRealTime > this.restoreRewind.duration
+    ) {
+      this.restoreRewind = null;
+    }
+
+    return { pods, flightArcs, dissolvingPods, dissolvingLabels };
   }
 
   getVmVisualState(node: NodeState): VmAnimVisualState {
@@ -1238,6 +1464,224 @@ export class SceneAnimationState {
     const waveCenter = -4.5 + elapsed * 4.8;
     const dist = Math.abs(rackX - waveCenter);
     return clamp(1 - dist / 2.4, 0, 1);
+  }
+
+  isNodeReprovisioning(nodeId: Id): boolean {
+    return this.reprovisioningNodes.has(nodeId);
+  }
+
+  isWorkloadDissolving(workloadId: Id): boolean {
+    return this.dissolvingWorkloadIds.has(workloadId);
+  }
+
+  getRestoreRewindState(): RestoreRewindState | null {
+    if (!this.restoreRewind) return null;
+    const elapsed = this.realTime - this.restoreRewind.startRealTime;
+    if (elapsed < 0 || elapsed > this.restoreRewind.duration) {
+      if (elapsed > this.restoreRewind.duration) {
+        this.restoreRewind = null;
+      }
+      return null;
+    }
+    const progress = clamp(elapsed / Math.max(0.1, this.restoreRewind.duration), 0, 1);
+    const fadeIn = clamp(progress / 0.14, 0, 1);
+    const fadeOut = clamp((1 - progress) / 0.30, 0, 1);
+    return {
+      backupId: this.restoreRewind.backupId,
+      backupLabel: this.restoreRewind.backupLabel,
+      progress,
+      strength: Math.min(fadeIn, fadeOut),
+      removedWorkloadCount: this.restoreRewind.removedWorkloadCount,
+    };
+  }
+
+  /**
+   * Right-to-left rewind wave intensity across world X (reverse direction of
+   * the left-to-right finished wave to visually convey rolling back in time).
+   */
+  getRestoreWaveIntensity(worldX: number): number {
+    const state = this.getRestoreRewindState();
+    if (!state) return 0;
+    const waveCenter = 5.5 - state.progress * 11.0;
+    const dist = Math.abs(worldX - waveCenter);
+    const wave = clamp(1 - dist / 2.9, 0, 1);
+    return Math.max(wave, state.strength * 0.25);
+  }
+
+  private triggerClusterRestored(
+    backupId: Id,
+    removedWorkloadIds: readonly Id[],
+    snapshot: ClusterSnapshot | null,
+    layout: DatacenterLayout | null,
+    vmLayout: VmLayoutData | null,
+    rewindSeconds: number,
+    dissolveSeconds: number,
+  ): void {
+    const backupLabel = snapshot?.backups?.find((b) => b.id === backupId)?.label;
+    this.restoreRewind = {
+      backupId,
+      backupLabel,
+      startRealTime: this.realTime,
+      duration: rewindSeconds,
+      removedWorkloadCount: removedWorkloadIds.length,
+    };
+
+    if (removedWorkloadIds.length === 0) {
+      return;
+    }
+
+    const removedSet = new Set<Id>(removedWorkloadIds);
+    const workloadColorById = buildWorkloadColorMap(snapshot);
+    const workloadNameById = new Map<Id, string>();
+    if (snapshot) {
+      for (const wl of snapshot.workloads) {
+        workloadNameById.set(wl.id, wl.name);
+      }
+    }
+
+    const resolveMeta = (wlId: Id): { name: string; colorHex: string } => {
+      const saved = this.lastWorkloadMeta.get(wlId);
+      const name = workloadNameById.get(wlId) ?? saved?.name ?? wlId;
+      const colorHex =
+        workloadColorById.get(wlId) ?? saved?.colorHex ?? WORKLOAD_PALETTE[0];
+      return { name, colorHex };
+    };
+
+    const capturedPodIds = new Set<Id>();
+    const groupAccum = new Map<
+      string,
+      {
+        workloadId: Id;
+        workloadName: string;
+        colorHex: string;
+        sumX: number;
+        maxY: number;
+        maxZ: number;
+        count: number;
+      }
+    >();
+
+    const addDissolvingPod = (
+      podId: Id,
+      workloadId: Id,
+      nodeId: Id | null,
+      pos: THREE.Vector3,
+      scale: number,
+    ) => {
+      if (capturedPodIds.has(podId)) return;
+      capturedPodIds.add(podId);
+      this.flights.delete(podId);
+      this.dissolvingWorkloadIds.add(workloadId);
+
+      const meta = resolveMeta(workloadId);
+      this.dissolvingPods.set(podId, {
+        podId,
+        workloadId,
+        workloadName: meta.name,
+        colorHex: meta.colorHex,
+        originPos: pos.clone(),
+        baseScale: scale,
+        elapsed: 0,
+        duration: dissolveSeconds,
+      });
+
+      const rackId =
+        (nodeId && layout?.serverById.get(nodeId)?.rackId) ??
+        (nodeId && vmLayout?.vmById.get(nodeId)?.rackId) ??
+        "pending";
+      const groupKey = `${workloadId}|${rackId}`;
+      const existing = groupAccum.get(groupKey);
+      if (existing) {
+        existing.sumX += pos.x;
+        existing.maxY = Math.max(existing.maxY, pos.y);
+        existing.maxZ = Math.max(existing.maxZ, pos.z);
+        existing.count += 1;
+      } else {
+        groupAccum.set(groupKey, {
+          workloadId,
+          workloadName: meta.name,
+          colorHex: meta.colorHex,
+          sumX: pos.x,
+          maxY: pos.y,
+          maxZ: pos.z,
+          count: 1,
+        });
+      }
+    };
+
+    // Capture pods from the current (pre-restore) snapshot first
+    if (snapshot) {
+      for (const pod of snapshot.pods) {
+        if (!removedSet.has(pod.workloadId)) continue;
+        const pos =
+          this.renderedPodPos.get(pod.id)?.clone() ??
+          (pod.nodeId ? this.estimateNodeSlot(pod.nodeId, layout, vmLayout) : null) ??
+          layout?.pendingOrigin.clone().add(new THREE.Vector3(0, 0.25, 0)) ??
+          new THREE.Vector3(0, 2.5, 1.0);
+        const scale =
+          this.renderedPodScale.get(pod.id) ??
+          (pod.nodeId ? this.resolveNodePodScale(pod.nodeId, vmLayout) : 1);
+        addDissolvingPod(pod.id, pod.workloadId, pod.nodeId, pos, scale);
+      }
+    }
+
+    // Fallback: capture any pods still tracked in lastPodWorkload (if syncSnapshot ran first)
+    for (const [podId, wlId] of this.lastPodWorkload) {
+      if (!removedSet.has(wlId) || capturedPodIds.has(podId)) continue;
+      const locKey = this.lastPodLocationKey.get(podId);
+      const nodeId = locKey && locKey !== "__pending__" ? locKey : null;
+      const pos =
+        this.renderedPodPos.get(podId)?.clone() ??
+        (nodeId ? this.estimateNodeSlot(nodeId, layout, vmLayout) : null) ??
+        layout?.pendingOrigin.clone().add(new THREE.Vector3(0, 0.25, 0)) ??
+        new THREE.Vector3(0, 2.5, 1.0);
+      const scale =
+        this.renderedPodScale.get(podId) ??
+        (nodeId ? this.resolveNodePodScale(nodeId, vmLayout) : 1);
+      addDissolvingPod(podId, wlId, nodeId, pos, scale);
+    }
+
+    const representedWorkloads = new Set<Id>();
+    for (const [groupKey, grp] of groupAccum) {
+      representedWorkloads.add(grp.workloadId);
+      this.dissolvingLabels.push({
+        id: `${groupKey}@${this.realTime.toFixed(3)}`,
+        workloadId: grp.workloadId,
+        workloadName: grp.workloadName,
+        colorHex: grp.colorHex,
+        anchorPos: new THREE.Vector3(
+          grp.sumX / Math.max(1, grp.count),
+          grp.maxY + 0.36,
+          grp.maxZ + 0.18,
+        ),
+        elapsed: 0,
+        duration: dissolveSeconds,
+        labelText: "created after the backup — gone",
+      });
+    }
+
+    // If a removed workload had zero live pods captured, still show a clear floating label
+    let fallbackIdx = 0;
+    for (const wlId of removedWorkloadIds) {
+      if (representedWorkloads.has(wlId)) continue;
+      this.dissolvingWorkloadIds.add(wlId);
+      const meta = resolveMeta(wlId);
+      const fallbackRack =
+        layout?.racks[Math.min(1, Math.max(0, (layout?.racks.length ?? 1) - 1))];
+      const anchorX = fallbackRack ? fallbackRack.centerX : 0;
+      const anchorY = (fallbackRack ? fallbackRack.occupiedMaxY : 4.2) + 0.3 + fallbackIdx * 0.46;
+      this.dissolvingLabels.push({
+        id: `${wlId}|fallback@${this.realTime.toFixed(3)}`,
+        workloadId: wlId,
+        workloadName: meta.name,
+        colorHex: meta.colorHex,
+        anchorPos: new THREE.Vector3(anchorX, anchorY, 1.15),
+        elapsed: 0,
+        duration: dissolveSeconds,
+        labelText: "created after the backup — gone",
+      });
+      fallbackIdx++;
+    }
   }
 
   private pushRecentActiveNode(nodeId: Id): void {
