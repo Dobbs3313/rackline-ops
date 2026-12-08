@@ -8,7 +8,17 @@ import {
   type PodPhase,
   type PowerState,
   type SimEvent,
+  type TrustLink,
 } from "../core/contracts";
+import {
+  classifyCaGenerations,
+  classifyNodeTrust,
+  createCaGenerationMemory,
+  getTrustLinkStatusColor,
+  resetCaGenerationMemory,
+  type CaClassificationResult,
+  type CaGenerationMemory,
+} from "./trust";
 import {
   VM_POD_SCALE,
   clamp,
@@ -202,6 +212,24 @@ export class SceneAnimationState {
   private recentActiveNodes: Id[] = [];
   private finishedWaveStart: number | null = null;
 
+  private caMemory: CaGenerationMemory = createCaGenerationMemory();
+  private lastCaClassification: CaClassificationResult | null = null;
+  private lastNodeTrustSig = new Map<Id, string>();
+  private trustFlashUntil = new Map<
+    Id,
+    { until: number; duration: number; colorHex: string }
+  >();
+  private trustLinkVisuals = new Map<
+    Id,
+    {
+      color: THREE.Color;
+      targetColor: THREE.Color;
+      radiusScale: number;
+      targetRadiusScale: number;
+      lastStatus: TrustLink["status"];
+    }
+  >();
+
   setPlaybackSpeed(speed: number): void {
     this.playbackSpeed = Number.isFinite(speed) ? Math.max(1, speed) : 1;
   }
@@ -248,6 +276,11 @@ export class SceneAnimationState {
     this.recentActiveNodes = [];
     this.finishedWaveStart = null;
     this.lastSimSeconds = -1;
+    resetCaGenerationMemory(this.caMemory);
+    this.lastCaClassification = null;
+    this.lastNodeTrustSig.clear();
+    this.trustFlashUntil.clear();
+    this.trustLinkVisuals.clear();
   }
 
   handleEvents(
@@ -783,6 +816,76 @@ export class SceneAnimationState {
       }
     }
 
+    // Track certificate CA generations, per-node trust changes, and trust-link state transitions
+    const hasTrustData =
+      Boolean(snapshot.certificates && snapshot.certificates.length > 0) ||
+      snapshot.nodes.some((n) => Boolean(n.trust));
+    if (hasTrustData) {
+      this.lastCaClassification = classifyCaGenerations(
+        snapshot.certificates,
+        snapshot.simSeconds,
+        this.caMemory,
+      );
+      const currentTrustNodeIds = new Set<Id>();
+      for (const node of snapshot.nodes) {
+        if (!node.trust) continue;
+        currentTrustNodeIds.add(node.id);
+        const info = classifyNodeTrust(node, this.lastCaClassification, this.caMemory);
+        if (!info) continue;
+        const sig = `${info.trustMode}|${info.leafGeneration}|${info.hasExpiredCa ? "1" : "0"}|${info.leafExpired ? "1" : "0"}`;
+        const prevSig = this.lastNodeTrustSig.get(node.id);
+        if (!isFirstSnapshot && !isRewind && prevSig !== undefined && prevSig !== sig) {
+          this.trustFlashUntil.set(node.id, {
+            until: this.realTime + durations.versionFlashSeconds,
+            duration: durations.versionFlashSeconds,
+            colorHex: info.accentHex,
+          });
+        }
+        this.lastNodeTrustSig.set(node.id, sig);
+      }
+      for (const nodeId of [...this.lastNodeTrustSig.keys()]) {
+        if (!currentTrustNodeIds.has(nodeId)) {
+          this.lastNodeTrustSig.delete(nodeId);
+          this.trustFlashUntil.delete(nodeId);
+        }
+      }
+    } else {
+      this.lastCaClassification = null;
+      this.lastNodeTrustSig.clear();
+      this.trustFlashUntil.clear();
+    }
+
+    if (snapshot.trustLinks && snapshot.trustLinks.length > 0) {
+      const seenLinkIds = new Set<Id>();
+      for (const link of snapshot.trustLinks) {
+        seenLinkIds.add(link.id);
+        const targetHex = getTrustLinkStatusColor(link.status);
+        const targetScale =
+          link.status === "broken" ? 1.2 : link.status === "transition" ? 1.08 : 1.0;
+        const existing = this.trustLinkVisuals.get(link.id);
+        if (!existing) {
+          this.trustLinkVisuals.set(link.id, {
+            color: new THREE.Color(targetHex),
+            targetColor: new THREE.Color(targetHex),
+            radiusScale: targetScale,
+            targetRadiusScale: targetScale,
+            lastStatus: link.status,
+          });
+        } else if (existing.lastStatus !== link.status) {
+          existing.lastStatus = link.status;
+          existing.targetColor.set(targetHex);
+          existing.targetRadiusScale = targetScale;
+        }
+      }
+      for (const linkId of [...this.trustLinkVisuals.keys()]) {
+        if (!seenLinkIds.has(linkId)) {
+          this.trustLinkVisuals.delete(linkId);
+        }
+      }
+    } else {
+      this.trustLinkVisuals.clear();
+    }
+
     // Reconcile pods & active flights
     const currentPodsById = new Map(snapshot.pods.map((p) => [p.id, p]));
     const evacuatingPods = snapshot.pods.filter((p) => p.phase === "evacuating");
@@ -1233,6 +1336,15 @@ export class SceneAnimationState {
       this.restoreRewind = null;
     }
 
+    // Smooth trust-link color & radius transitions in real-time bounds
+    if (this.trustLinkVisuals.size > 0) {
+      const linkAlpha = clamp(1 - Math.exp(-dt * durations.progressLerpRate), 0, 1);
+      for (const entry of this.trustLinkVisuals.values()) {
+        entry.color.lerp(entry.targetColor, linkAlpha);
+        entry.radiusScale += (entry.targetRadiusScale - entry.radiusScale) * linkAlpha;
+      }
+    }
+
     return { pods, flightArcs, dissolvingPods, dissolvingLabels };
   }
 
@@ -1357,6 +1469,49 @@ export class SceneAnimationState {
       return 0;
     }
     return clamp(rem / 0.6, 0, 1);
+  }
+
+  getCaClassification(snapshot: ClusterSnapshot): CaClassificationResult {
+    if (this.lastCaClassification) {
+      return this.lastCaClassification;
+    }
+    this.lastCaClassification = classifyCaGenerations(
+      snapshot.certificates,
+      snapshot.simSeconds,
+      this.caMemory,
+    );
+    return this.lastCaClassification;
+  }
+
+  getCaMemory(): CaGenerationMemory {
+    return this.caMemory;
+  }
+
+  getTrustFlash(nodeId: Id): { strength: number; colorHex: string } | null {
+    const entry = this.trustFlashUntil.get(nodeId);
+    if (!entry) return null;
+    const rem = entry.until - this.realTime;
+    if (rem <= 0) {
+      this.trustFlashUntil.delete(nodeId);
+      return null;
+    }
+    return {
+      strength: clamp(rem / Math.max(0.15, entry.duration), 0, 1),
+      colorHex: entry.colorHex,
+    };
+  }
+
+  getTrustLinkVisualState(
+    linkId: Id,
+    fallbackColorHex: string,
+    outColor = new THREE.Color(),
+  ): { color: THREE.Color; radiusScale: number } {
+    const entry = this.trustLinkVisuals.get(linkId);
+    if (!entry) {
+      return { color: outColor.set(fallbackColorHex), radiusScale: 1 };
+    }
+    outColor.copy(entry.color);
+    return { color: outColor, radiusScale: entry.radiusScale };
   }
 
   getDrainBlockStrength(nodeId: Id): number {

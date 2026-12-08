@@ -77,6 +77,8 @@ import {
   createRewindBannerTexture,
   createServerFrontTexture,
   createStatusTagTexture,
+  createTrustBadgeTexture,
+  createTrustLinkReasonTexture,
   createVmActivityTexture,
   createVmBlockTexture,
   drawDatastoreBadge,
@@ -86,15 +88,28 @@ import {
   drawNodePlate,
   drawPendingSign,
   drawRewindBanner,
+  drawTrustBadge,
+  drawTrustLinkReasonLabel,
   drawVmActivityTag,
   drawVmBlockPlate,
   type DynamicCanvasTexture,
 } from "./textures";
+import {
+  MAX_TRUST_REASON_LABELS,
+  classifyNodeTrust,
+  computeTrustLinkGeometries,
+  computeTrustLinkReasonLabels,
+  evaluateCubicBezier,
+  type ResolvedTrustLink,
+  type TrustReasonLabelPlacement,
+} from "./trust";
 
 const FLIGHT_ARC_POOL_SIZE = 32;
 const FLIGHT_ARC_POINTS = 18;
 const FLIGHT_ARC_SEGMENTS = FLIGHT_ARC_POINTS - 1;
 const FLIGHT_ARC_RADIUS = 0.032;
+const INITIAL_TRUST_LINK_CAPACITY = 96;
+const TRUST_LINK_SEGMENTS = 12;
 const EVAC_OUTLINE_POOL_SIZE = 32;
 const DISSOLVE_POD_POOL_SIZE = 24;
 const DISSOLVE_LABEL_POOL_SIZE = 8;
@@ -124,6 +139,10 @@ interface VmVisual {
   activityMat: THREE.MeshBasicMaterial;
   activityTexture: DynamicCanvasTexture;
   lastActivityKey: string;
+  trustBadgeMesh: THREE.Mesh;
+  trustBadgeMat: THREE.MeshBasicMaterial;
+  trustBadgeTexture: DynamicCanvasTexture | null;
+  lastTrustBadgeKey: string;
   hitMesh: THREE.Mesh;
 }
 
@@ -160,6 +179,10 @@ interface ServerVisual {
   datastoreBadgeMat: THREE.MeshBasicMaterial;
   datastoreBadgeTexture: DynamicCanvasTexture;
   lastDatastoreBadgeKey: string;
+  trustBadgeMesh: THREE.Mesh;
+  trustBadgeMat: THREE.MeshBasicMaterial;
+  trustBadgeTexture: DynamicCanvasTexture | null;
+  lastTrustBadgeKey: string;
   leaderRimGroup: THREE.Group;
   leaderRimMats: THREE.MeshBasicMaterial[];
   shelfGroup: THREE.Group;
@@ -179,6 +202,13 @@ interface DissolveLabelPoolSlot {
   sprite: THREE.Sprite;
   mat: THREE.SpriteMaterial;
   texture: DynamicCanvasTexture;
+  lastKey: string;
+}
+
+interface TrustReasonLabelSlot {
+  sprite: THREE.Sprite;
+  mat: THREE.SpriteMaterial;
+  texture: DynamicCanvasTexture | null;
   lastKey: string;
 }
 
@@ -546,6 +576,88 @@ export function createScene(
   const vmLayerGroup = new THREE.Group();
   scene.add(vmLayerGroup);
 
+  // Trust link visualization layer (hidden and zero-cost when snapshot.trustLinks is absent)
+  const trustLinkGroup = new THREE.Group();
+  trustLinkGroup.visible = false;
+  scene.add(trustLinkGroup);
+
+  const trustQuietHubMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.30,
+    depthWrite: false,
+  });
+  const trustActiveMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.84,
+    depthWrite: false,
+  });
+  const trustBrokenMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.96,
+    depthWrite: false,
+  });
+  const trustPulseBeadMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.95,
+    depthWrite: false,
+  });
+
+  let trustLinkCapacity = INITIAL_TRUST_LINK_CAPACITY;
+  let trustQuietHubMesh = createDynamicInstancedMesh(
+    arcSegmentGeo,
+    trustQuietHubMat,
+    trustLinkCapacity * TRUST_LINK_SEGMENTS,
+    6,
+  );
+  let trustActiveMesh = createDynamicInstancedMesh(
+    arcSegmentGeo,
+    trustActiveMat,
+    trustLinkCapacity * TRUST_LINK_SEGMENTS,
+    10,
+  );
+  let trustBrokenMesh = createDynamicInstancedMesh(
+    arcSegmentGeo,
+    trustBrokenMat,
+    trustLinkCapacity * TRUST_LINK_SEGMENTS,
+    14,
+  );
+  let trustPulseBeadMesh = createDynamicInstancedMesh(
+    flightHeadGeo,
+    trustPulseBeadMat,
+    trustLinkCapacity,
+    15,
+  );
+  trustLinkGroup.add(
+    trustQuietHubMesh,
+    trustActiveMesh,
+    trustBrokenMesh,
+    trustPulseBeadMesh,
+  );
+
+  const trustReasonLabelPool: TrustReasonLabelSlot[] = [];
+  for (let i = 0; i < MAX_TRUST_REASON_LABELS; i++) {
+    const mat = new THREE.SpriteMaterial({
+      transparent: true,
+      opacity: 0.98,
+      depthTest: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.scale.set(2.45, 2.45 * (136 / 768), 1);
+    sprite.renderOrder = 34;
+    sprite.visible = false;
+    trustLinkGroup.add(sprite);
+    trustReasonLabelPool.push({
+      sprite,
+      mat,
+      texture: null,
+      lastKey: "",
+    });
+  }
+
   // Cluster-restored rewind banner + dissolving pod / floating label pools
   const dissolveGroup = new THREE.Group();
   scene.add(dissolveGroup);
@@ -648,6 +760,9 @@ export function createScene(
   let lastViewportAspect = initialWidth / initialHeight;
 
   let renderedPodsCache: RenderedPodInstance[] = [];
+  let resolvedTrustLinksCache: ResolvedTrustLink[] = [];
+  let trustReasonLabelsCache: TrustReasonLabelPlacement[] = [];
+  let lastTrustLinksKey = "";
 
   const handleControlsStart = () => {
     cameraTween = null;
@@ -763,8 +878,20 @@ export function createScene(
             const hostSuffix = hostLabel
               ? ` · on ${hostLabel}${node.zone ? ` (${node.zone})` : ""}`
               : "";
-            const text = `${node.name} · ${node.version} · ${node.lifecycle}${activitySuffix}${hostSuffix}`;
-            showTooltip(text, badgeColor, localX, localY);
+            const trustInfo = node.trust
+              ? classifyNodeTrust(
+                  node,
+                  anim.getCaClassification(currentSnapshot),
+                  anim.getCaMemory(),
+                )
+              : null;
+            const trustSuffix = trustInfo
+              ? ` · Trust: ${trustInfo.trustedNames.join(", ") || "none"}${
+                  trustInfo.leafSignerName ? ` · Leaf: ${trustInfo.leafSignerName}` : ""
+                }`
+              : "";
+            const text = `${node.name} · ${node.version} · ${node.lifecycle}${activitySuffix}${trustSuffix}${hostSuffix}`;
+            showTooltip(text, trustInfo ? trustInfo.accentHex : badgeColor, localX, localY);
             return;
           }
         }
@@ -802,8 +929,20 @@ export function createScene(
           const dsSuffix = dsMember
             ? ` · ${dsMember.kind}: ${dsMember.status}`
             : "";
-          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle}${activitySuffix}${dsSuffix} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
-          showTooltip(text, badgeColor, localX, localY);
+          const trustInfo = bareMetalNode.trust
+            ? classifyNodeTrust(
+                bareMetalNode,
+                anim.getCaClassification(currentSnapshot),
+                anim.getCaMemory(),
+              )
+            : null;
+          const trustSuffix = trustInfo
+            ? ` · Trust: ${trustInfo.trustedNames.join(", ") || "none"}${
+                trustInfo.leafSignerName ? ` · Leaf: ${trustInfo.leafSignerName}` : ""
+              }`
+            : "";
+          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle}${activitySuffix}${dsSuffix}${trustSuffix} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
+          showTooltip(text, trustInfo ? trustInfo.accentHex : badgeColor, localX, localY);
           return;
         }
         const srv = currentSnapshot.datacenter.servers.find(
@@ -870,6 +1009,7 @@ export function createScene(
       vv.plateTexture.texture.dispose();
       vv.activityTexture.texture.dispose();
       vv.followMarkerTexture.texture.dispose();
+      vv.trustBadgeTexture?.texture.dispose();
     }
     for (const d of disposableVmObjects) {
       d.dispose();
@@ -883,10 +1023,22 @@ export function createScene(
 
   function clearTopology(): void {
     clearVmLayer();
+    resolvedTrustLinksCache = [];
+    trustReasonLabelsCache = [];
+    lastTrustLinksKey = "";
+    trustLinkGroup.visible = false;
+    trustQuietHubMesh.count = 0;
+    trustActiveMesh.count = 0;
+    trustBrokenMesh.count = 0;
+    trustPulseBeadMesh.count = 0;
+    for (const slot of trustReasonLabelPool) {
+      slot.sprite.visible = false;
+    }
     for (const sv of serverVisuals.values()) {
       sv.plateTexture.texture.dispose();
       sv.followMarkerTexture.texture.dispose();
       sv.datastoreBadgeTexture.texture.dispose();
+      sv.trustBadgeTexture?.texture.dispose();
     }
     for (const rv of rackVisuals.values()) {
       rv.headerTex?.dispose();
@@ -1214,6 +1366,7 @@ export function createScene(
         sv.followGlowGroup.visible = false;
         sv.followMarkerMesh.visible = false;
         sv.datastoreBadgeMesh.visible = false;
+        sv.trustBadgeMesh.visible = false;
         sv.leaderRimGroup.visible = false;
         continue;
       }
@@ -1660,6 +1813,50 @@ export function createScene(
         sv.leaderRimGroup.visible = false;
       }
 
+      // Bare-metal trust badge (hidden unless node.trust is present)
+      if (node.trust) {
+        const caClass = anim.getCaClassification(snapshot);
+        const trustInfo = classifyNodeTrust(node, caClass, anim.getCaMemory());
+        if (trustInfo) {
+          if (!sv.trustBadgeTexture) {
+            sv.trustBadgeTexture = createTrustBadgeTexture(anisotropy);
+            sv.trustBadgeMat.map = sv.trustBadgeTexture.texture;
+            sv.trustBadgeMat.needsUpdate = true;
+          }
+          sv.trustBadgeMesh.visible = true;
+          const trustKey = `${trustInfo.trustMode}|${trustInfo.leafGeneration}|${trustInfo.hasExpiredCa ? "1" : "0"}|${trustInfo.leafExpired ? "1" : "0"}|${trustInfo.trustLabel}|${trustInfo.leafLabel}`;
+          if (sv.lastTrustBadgeKey !== trustKey) {
+            sv.lastTrustBadgeKey = trustKey;
+            drawTrustBadge(sv.trustBadgeTexture, trustInfo);
+          }
+          const yOffset = dsMember ? -0.30 : -0.105;
+          if (sv.shelfGroup.visible) {
+            sv.trustBadgeMesh.position.set(
+              0,
+              sv.placement.shelfCenterY - sv.placement.centerY + yOffset,
+              sv.placement.shelfCenterZ + POD_SHELF_DEPTH * 0.5 + 0.025,
+            );
+          } else {
+            sv.trustBadgeMesh.position.set(
+              0,
+              -sv.placement.chassisHeight * 0.5 + yOffset,
+              sv.placement.frontZ + 0.048,
+            );
+          }
+          const tFlash = anim.getTrustFlash(serverId);
+          const expPulse =
+            trustInfo.hasExpiredCa || trustInfo.leafExpired
+              ? 0.03 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 7.5))
+              : 0;
+          const badgeScale = 1 + (tFlash ? tFlash.strength * 0.10 : 0) + expPulse;
+          sv.trustBadgeMesh.scale.set(badgeScale, badgeScale, 1);
+        } else {
+          sv.trustBadgeMesh.visible = false;
+        }
+      } else {
+        sv.trustBadgeMesh.visible = false;
+      }
+
       // Pod shelf accent edge
       const rackWave = anim.getFinishedWaveIntensity(sv.placement.centerX);
       if (isFailed) {
@@ -1757,6 +1954,9 @@ export function createScene(
   function applyVmStates(snapshot: ClusterSnapshot): void {
     if (vmVisuals.size === 0) return;
     const nodeById = new Map(snapshot.nodes.map((n) => [n.id, n]));
+    const hasAnyVmTrust = snapshot.nodes.some((n) => Boolean(n.hostServerId && n.trust));
+    const caClassification = hasAnyVmTrust ? anim.getCaClassification(snapshot) : null;
+    const caMemory = anim.getCaMemory();
 
     for (const [nodeId, vv] of vmVisuals) {
       const node = nodeById.get(nodeId);
@@ -1769,8 +1969,13 @@ export function createScene(
       );
       const isFailed = isNodeFailedState(node);
       const isActive = !isFailed && node.lifecycle !== "ready";
+      const trustInfo =
+        node.trust && caClassification
+          ? classifyNodeTrust(node, caClassification, caMemory)
+          : null;
+      const compactForTrust = Boolean(trustInfo);
 
-      const plateKey = `${node.name}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}|${isFailed ? "1" : "0"}`;
+      const plateKey = `${node.name}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}|${isFailed ? "1" : "0"}|${compactForTrust ? "T" : "V"}`;
       if (vv.lastPlateKey !== plateKey) {
         vv.lastPlateKey = plateKey;
         drawVmBlockPlate(
@@ -1780,19 +1985,49 @@ export function createScene(
           isNew,
           node.lifecycle,
           isFailed,
+          compactForTrust,
         );
       }
 
       const vmAnim = anim.getVmVisualState(node);
       const vFlash = anim.getVersionFlashStrength(nodeId);
       const rFlash = anim.getReadyFlashStrength(nodeId);
+      const trustFlash = anim.getTrustFlash(nodeId);
       const moveHl = anim.getNodeMoveHighlight(nodeId);
       const popScale =
-        1 + vFlash * 0.1 + (moveHl ? moveHl.strength * 0.055 : 0);
+        1 +
+        vFlash * 0.1 +
+        (trustFlash ? trustFlash.strength * 0.08 : 0) +
+        (moveHl ? moveHl.strength * 0.055 : 0);
 
       vv.bodyGroup.scale.setScalar(vmAnim.scale * popScale);
       vv.bodyMat.opacity = vmAnim.opacity;
       vv.plateMat.opacity = vmAnim.opacity;
+
+      // Per-VM Trust Badge (hidden and zero-texture-cost when node.trust is absent)
+      if (trustInfo) {
+        if (!vv.trustBadgeTexture) {
+          vv.trustBadgeTexture = createTrustBadgeTexture(anisotropy);
+          vv.trustBadgeMat.map = vv.trustBadgeTexture.texture;
+          vv.trustBadgeMat.needsUpdate = true;
+        }
+        vv.trustBadgeMesh.visible = true;
+        const trustKey = `${trustInfo.trustMode}|${trustInfo.leafGeneration}|${trustInfo.hasExpiredCa ? "1" : "0"}|${trustInfo.leafExpired ? "1" : "0"}|${trustInfo.trustLabel}|${trustInfo.leafLabel}`;
+        if (vv.lastTrustBadgeKey !== trustKey) {
+          vv.lastTrustBadgeKey = trustKey;
+          drawTrustBadge(vv.trustBadgeTexture, trustInfo);
+        }
+        vv.trustBadgeMat.opacity = vmAnim.opacity;
+        const expPulse =
+          trustInfo.hasExpiredCa || trustInfo.leafExpired
+            ? 0.045 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 8))
+            : 0;
+        const badgeScale =
+          1 + (trustFlash ? trustFlash.strength * 0.13 : 0) + expPulse;
+        vv.trustBadgeMesh.scale.set(badgeScale, badgeScale, 1);
+      } else {
+        vv.trustBadgeMesh.visible = false;
+      }
 
       if (isFailed) {
         vv.bodyMat.color.set("#42141a");
@@ -1860,6 +2095,20 @@ export function createScene(
         vv.outlineGroup.visible = true;
         for (const m of vv.outlineMats) {
           m.color.set(STATUS_COLORS.newVersion);
+        }
+      } else if (trustFlash) {
+        vv.outlineGroup.visible = true;
+        for (const m of vv.outlineMats) {
+          m.color.set(trustFlash.colorHex);
+        }
+      } else if (trustInfo && (trustInfo.hasExpiredCa || trustInfo.leafExpired)) {
+        vv.outlineGroup.visible = true;
+        const col = new THREE.Color(STATUS_COLORS.failed).lerp(
+          new THREE.Color("#7f1d1d"),
+          1 - vmAnim.pulse,
+        );
+        for (const m of vv.outlineMats) {
+          m.color.copy(col);
         }
       } else {
         vv.outlineGroup.visible = false;
@@ -2092,6 +2341,264 @@ export function createScene(
     }
   }
 
+  function ensureTrustLinkCapacity(neededLinks: number): void {
+    if (neededLinks <= trustLinkCapacity) return;
+    const nextCapacity = Math.max(neededLinks * 2, trustLinkCapacity * 2);
+    trustLinkGroup.remove(
+      trustQuietHubMesh,
+      trustActiveMesh,
+      trustBrokenMesh,
+      trustPulseBeadMesh,
+    );
+    trustQuietHubMesh.dispose();
+    trustActiveMesh.dispose();
+    trustBrokenMesh.dispose();
+    trustPulseBeadMesh.dispose();
+    trustLinkCapacity = nextCapacity;
+    trustQuietHubMesh = createDynamicInstancedMesh(
+      arcSegmentGeo,
+      trustQuietHubMat,
+      trustLinkCapacity * TRUST_LINK_SEGMENTS,
+      6,
+    );
+    trustActiveMesh = createDynamicInstancedMesh(
+      arcSegmentGeo,
+      trustActiveMat,
+      trustLinkCapacity * TRUST_LINK_SEGMENTS,
+      10,
+    );
+    trustBrokenMesh = createDynamicInstancedMesh(
+      arcSegmentGeo,
+      trustBrokenMat,
+      trustLinkCapacity * TRUST_LINK_SEGMENTS,
+      14,
+    );
+    trustPulseBeadMesh = createDynamicInstancedMesh(
+      flightHeadGeo,
+      trustPulseBeadMat,
+      trustLinkCapacity,
+      15,
+    );
+    trustLinkGroup.add(
+      trustQuietHubMesh,
+      trustActiveMesh,
+      trustBrokenMesh,
+      trustPulseBeadMesh,
+    );
+  }
+
+  function refreshTrustLinksCache(snapshot: ClusterSnapshot): void {
+    const links = snapshot.trustLinks;
+    if (!links || links.length === 0 || !currentLayout) {
+      if (resolvedTrustLinksCache.length > 0 || lastTrustLinksKey !== "") {
+        resolvedTrustLinksCache = [];
+        trustReasonLabelsCache = [];
+        lastTrustLinksKey = "";
+      }
+      trustLinkGroup.visible = false;
+      trustQuietHubMesh.count = 0;
+      trustActiveMesh.count = 0;
+      trustBrokenMesh.count = 0;
+      trustPulseBeadMesh.count = 0;
+      for (const slot of trustReasonLabelPool) {
+        slot.sprite.visible = false;
+      }
+      return;
+    }
+
+    const key = `${currentTopologyKey}|${currentVmTopologyKey}|${links
+      .map((l) => `${l.id}:${l.fromNodeId}>${l.toNodeId}:${l.status}:${l.reason ?? ""}`)
+      .join(";")}`;
+    if (key === lastTrustLinksKey) {
+      return;
+    }
+    lastTrustLinksKey = key;
+    resolvedTrustLinksCache = computeTrustLinkGeometries(
+      links,
+      currentLayout,
+      currentVmLayout,
+    );
+    trustReasonLabelsCache = computeTrustLinkReasonLabels(resolvedTrustLinksCache);
+    ensureTrustLinkCapacity(resolvedTrustLinksCache.length);
+  }
+
+  const tempTrustColor = new THREE.Color();
+  const tempHighlightColor = new THREE.Color();
+
+  function renderTrustLinks(): void {
+    if (resolvedTrustLinksCache.length === 0) {
+      trustLinkGroup.visible = false;
+      return;
+    }
+    trustLinkGroup.visible = true;
+
+    const realTime = anim.getRealTime();
+    const brokenPulse = 0.5 + 0.5 * Math.sin(realTime * 7.2);
+    const transPulse = 0.5 + 0.5 * Math.sin(realTime * 4.8);
+    // Keep pulse bead motion smoothly bounded in real time across 1x-300x speeds
+    const beadCycleHz = clamp(0.45 + 0.14 * Math.log10(Math.max(1, playbackSpeed)), 0.45, 0.85);
+
+    let quietSegIdx = 0;
+    let activeSegIdx = 0;
+    let brokenSegIdx = 0;
+    let beadIdx = 0;
+
+    for (let i = 0; i < resolvedTrustLinksCache.length; i++) {
+      const rl = resolvedTrustLinksCache[i]!;
+      const visual = anim.getTrustLinkVisualState(
+        rl.link.id,
+        rl.baseColorHex,
+        tempTrustColor,
+      );
+
+      let radius = rl.baseRadius * visual.radiusScale;
+      if (rl.link.status === "broken") {
+        radius *= 0.94 + 0.24 * brokenPulse;
+        tempHighlightColor.set("#fecaca");
+        tempTrustColor.lerp(tempHighlightColor, 0.18 * brokenPulse);
+      } else if (rl.link.status === "transition") {
+        radius *= 0.96 + 0.14 * transPulse;
+        tempHighlightColor.set("#fef08a");
+        tempTrustColor.lerp(tempHighlightColor, 0.15 * transPulse);
+      }
+
+      const targetMesh =
+        rl.layer === "broken"
+          ? trustBrokenMesh
+          : rl.layer === "active"
+            ? trustActiveMesh
+            : trustQuietHubMesh;
+
+      for (let sIdx = 0; sIdx < TRUST_LINK_SEGMENTS; sIdx++) {
+        const t0 = sIdx / TRUST_LINK_SEGMENTS;
+        const t1 = (sIdx + 1) / TRUST_LINK_SEGMENTS;
+        evaluateCubicBezier(rl.p0, rl.p1, rl.p2, rl.p3, t0, tempArcVec);
+        evaluateCubicBezier(rl.p0, rl.p1, rl.p2, rl.p3, t1, tempArcNextVec);
+        tempArcDir.subVectors(tempArcNextVec, tempArcVec);
+        const segLen = tempArcDir.length();
+        if (segLen < 1e-4) continue;
+
+        tempArcMid.addVectors(tempArcVec, tempArcNextVec).multiplyScalar(0.5);
+        tempArcDir.divideScalar(segLen);
+        tempArcQuat.setFromUnitVectors(UP_AXIS, tempArcDir);
+        tempScaleVec.set(radius, segLen + radius * 0.4, radius);
+        tempMatrix.compose(tempArcMid, tempArcQuat, tempScaleVec);
+
+        let writeIdx: number;
+        if (rl.layer === "broken") {
+          writeIdx = brokenSegIdx++;
+        } else if (rl.layer === "active") {
+          writeIdx = activeSegIdx++;
+        } else {
+          writeIdx = quietSegIdx++;
+        }
+        targetMesh.setMatrixAt(writeIdx, tempMatrix);
+        targetMesh.setColorAt(writeIdx, tempTrustColor);
+      }
+
+      // Animated pulse beads for transitioning links, broken link midpoint beacons,
+      // and subtle flow dots on active peer links.
+      if (beadIdx < trustLinkCapacity) {
+        if (rl.link.status === "broken") {
+          dummyObj.position.copy(rl.midpoint);
+          dummyObj.rotation.set(0, 0, 0);
+          dummyObj.scale.setScalar(radius * (2.0 + 0.7 * brokenPulse));
+          dummyObj.updateMatrix();
+          trustPulseBeadMesh.setMatrixAt(beadIdx, dummyObj.matrix);
+          tempHighlightColor.set("#ffffff");
+          tempTrustColor.lerp(tempHighlightColor, 0.28 + 0.32 * brokenPulse);
+          trustPulseBeadMesh.setColorAt(beadIdx, tempTrustColor);
+          beadIdx++;
+        } else if (rl.link.status === "transition") {
+          const tBead = (realTime * beadCycleHz + i * 0.13) % 1;
+          evaluateCubicBezier(rl.p0, rl.p1, rl.p2, rl.p3, tBead, tempArcVec);
+          dummyObj.position.copy(tempArcVec);
+          dummyObj.rotation.set(0, 0, 0);
+          dummyObj.scale.setScalar(radius * 2.1);
+          dummyObj.updateMatrix();
+          trustPulseBeadMesh.setMatrixAt(beadIdx, dummyObj.matrix);
+          tempHighlightColor.set("#fef9c3");
+          trustPulseBeadMesh.setColorAt(beadIdx, tempHighlightColor);
+          beadIdx++;
+        } else if (rl.kind === "peer") {
+          const tBead = (realTime * (beadCycleHz * 0.65) + i * 0.21) % 1;
+          evaluateCubicBezier(rl.p0, rl.p1, rl.p2, rl.p3, tBead, tempArcVec);
+          dummyObj.position.copy(tempArcVec);
+          dummyObj.rotation.set(0, 0, 0);
+          dummyObj.scale.setScalar(radius * 1.75);
+          dummyObj.updateMatrix();
+          trustPulseBeadMesh.setMatrixAt(beadIdx, dummyObj.matrix);
+          tempHighlightColor.set("#a7f3d0");
+          trustPulseBeadMesh.setColorAt(beadIdx, tempHighlightColor);
+          beadIdx++;
+        }
+      }
+    }
+
+    trustQuietHubMesh.count = quietSegIdx;
+    if (quietSegIdx > 0) {
+      trustQuietHubMesh.instanceMatrix.needsUpdate = true;
+      if (trustQuietHubMesh.instanceColor) {
+        trustQuietHubMesh.instanceColor.needsUpdate = true;
+      }
+    }
+
+    trustActiveMesh.count = activeSegIdx;
+    if (activeSegIdx > 0) {
+      trustActiveMesh.instanceMatrix.needsUpdate = true;
+      if (trustActiveMesh.instanceColor) {
+        trustActiveMesh.instanceColor.needsUpdate = true;
+      }
+    }
+
+    trustBrokenMesh.count = brokenSegIdx;
+    if (brokenSegIdx > 0) {
+      trustBrokenMesh.instanceMatrix.needsUpdate = true;
+      if (trustBrokenMesh.instanceColor) {
+        trustBrokenMesh.instanceColor.needsUpdate = true;
+      }
+    }
+
+    trustPulseBeadMesh.count = beadIdx;
+    if (beadIdx > 0) {
+      trustPulseBeadMesh.instanceMatrix.needsUpdate = true;
+      if (trustPulseBeadMesh.instanceColor) {
+        trustPulseBeadMesh.instanceColor.needsUpdate = true;
+      }
+    }
+
+    // Floating deduplicated reason labels for broken / transitioning links
+    const labelCount = Math.min(
+      trustReasonLabelPool.length,
+      trustReasonLabelsCache.length,
+    );
+    for (let i = 0; i < trustReasonLabelPool.length; i++) {
+      const slot = trustReasonLabelPool[i]!;
+      if (i < labelCount) {
+        const lbl = trustReasonLabelsCache[i]!;
+        if (!slot.texture) {
+          slot.texture = createTrustLinkReasonTexture(anisotropy);
+          slot.mat.map = slot.texture.texture;
+          slot.mat.needsUpdate = true;
+        }
+        const key = `${lbl.key}|${lbl.count}|${lbl.linkLabel ?? ""}|${lbl.text}`;
+        if (slot.lastKey !== key) {
+          slot.lastKey = key;
+          drawTrustLinkReasonLabel(slot.texture, lbl);
+        }
+        slot.sprite.visible = true;
+        const bob = Math.sin(realTime * 4.2 + i * 1.1) * 0.025;
+        slot.sprite.position.set(
+          lbl.position.x,
+          lbl.position.y + bob,
+          lbl.position.z,
+        );
+      } else {
+        slot.sprite.visible = false;
+      }
+    }
+  }
+
   function renderDissolveEffects(
     dissolvingPods: readonly RenderedDissolvingPod[],
     dissolvingLabels: readonly RenderedDissolvingLabel[],
@@ -2235,6 +2742,7 @@ export function createScene(
       applyVmStates(currentSnapshot);
     }
     renderPodsAndArcs(pods, flightArcs);
+    renderTrustLinks();
     renderDissolveEffects(dissolvingPods, dissolvingLabels);
 
     renderer.render(scene, camera);
@@ -2324,8 +2832,10 @@ export function createScene(
       }
 
       updatePendingVisuals(snapshot);
+      refreshTrustLinksCache(snapshot);
       applyServerStates(snapshot);
       applyVmStates(snapshot);
+      renderTrustLinks();
       checkAutoFollow();
     },
 
@@ -2489,6 +2999,19 @@ export function createScene(
       flightArcSegmentMesh.dispose();
       flightHeadMesh.dispose();
 
+      trustQuietHubMat.dispose();
+      trustActiveMat.dispose();
+      trustBrokenMat.dispose();
+      trustPulseBeadMat.dispose();
+      trustQuietHubMesh.dispose();
+      trustActiveMesh.dispose();
+      trustBrokenMesh.dispose();
+      trustPulseBeadMesh.dispose();
+      for (const slot of trustReasonLabelPool) {
+        slot.mat.dispose();
+        slot.texture?.texture.dispose();
+      }
+
       renderer.dispose();
       wrapper.remove();
     },
@@ -2511,6 +3034,18 @@ function createPodInstancedMesh(
   if (mesh.instanceColor) {
     mesh.instanceColor.needsUpdate = true;
   }
+  return mesh;
+}
+
+function createDynamicInstancedMesh(
+  geo: THREE.BufferGeometry,
+  mat: THREE.Material,
+  capacity: number,
+  renderOrder: number,
+): THREE.InstancedMesh {
+  const mesh = createPodInstancedMesh(geo, mat, capacity);
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  mesh.renderOrder = renderOrder;
   return mesh;
 }
 
@@ -2863,6 +3398,19 @@ function createVmVisual(
   group.add(activityMesh);
   disposables.push(activityGeo, activityMat);
 
+  // Dedicated VM Trust Badge overlay on bottom half of VM face (lazy texture, hidden unless node.trust is present)
+  const trustBadgeGeo = new THREE.PlaneGeometry(vp.width * 0.94, vp.height * 0.46);
+  const trustBadgeMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    opacity: 1,
+  });
+  const trustBadgeMesh = new THREE.Mesh(trustBadgeGeo, trustBadgeMat);
+  trustBadgeMesh.position.set(0, -vp.height * 0.22, vp.depth * 0.5 + 0.011);
+  trustBadgeMesh.renderOrder = 8;
+  trustBadgeMesh.visible = false;
+  bodyGroup.add(trustBadgeMesh);
+  disposables.push(trustBadgeGeo, trustBadgeMat);
+
   // Invisible hit-test plane for hover tooltip
   const hitGeo = new THREE.PlaneGeometry(vp.width + 0.04, vp.height + 0.04);
   const hitMat = new THREE.MeshBasicMaterial({ visible: false });
@@ -2880,7 +3428,7 @@ function createVmVisual(
     bodyMat,
     plateMat,
     plateTexture,
-    lastPlateKey: `${node.name}|${node.version}|${initIsNew ? "1" : "0"}|${node.lifecycle}|${initFailed ? "1" : "0"}`,
+    lastPlateKey: `${node.name}|${node.version}|${initIsNew ? "1" : "0"}|${node.lifecycle}|${initFailed ? "1" : "0"}|V`,
     ghostLine,
     ghostMat,
     outlineGroup,
@@ -2895,6 +3443,10 @@ function createVmVisual(
     activityMat,
     activityTexture,
     lastActivityKey: "",
+    trustBadgeMesh,
+    trustBadgeMat,
+    trustBadgeTexture: null,
+    lastTrustBadgeKey: "",
     hitMesh,
   };
 }
@@ -3177,6 +3729,26 @@ function createServerVisual(
   group.add(datastoreBadgeMesh);
   disposables.push(dsBadgeGeo, datastoreBadgeMat);
 
+  // Bare-metal trust badge (lazy texture, hidden unless node.trust is present)
+  const serverTrustBadgeGeo = new THREE.PlaneGeometry(1.38, 0.23);
+  const serverTrustBadgeMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    opacity: 1,
+  });
+  const serverTrustBadgeMesh = new THREE.Mesh(
+    serverTrustBadgeGeo,
+    serverTrustBadgeMat,
+  );
+  serverTrustBadgeMesh.position.set(
+    0,
+    -sp.chassisHeight * 0.5 - 0.105,
+    sp.frontZ + 0.048,
+  );
+  serverTrustBadgeMesh.renderOrder = 12;
+  serverTrustBadgeMesh.visible = false;
+  group.add(serverTrustBadgeMesh);
+  disposables.push(serverTrustBadgeGeo, serverTrustBadgeMat);
+
   // Luminous golden trim rim highlighting the active datastore leader at room & control-plane presets
   const leaderRimGroup = new THREE.Group();
   leaderRimGroup.position.z = sp.frontZ + 0.028;
@@ -3278,6 +3850,10 @@ function createServerVisual(
     datastoreBadgeMat,
     datastoreBadgeTexture,
     lastDatastoreBadgeKey: "",
+    trustBadgeMesh: serverTrustBadgeMesh,
+    trustBadgeMat: serverTrustBadgeMat,
+    trustBadgeTexture: null,
+    lastTrustBadgeKey: "",
     leaderRimGroup,
     leaderRimMats,
     shelfGroup,
