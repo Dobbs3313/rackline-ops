@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { LessonDefinition } from "../../core/contracts";
 import {
+  ACTIVITY_CHIPS,
+  ACTIVITY_LABELS,
   createEmptyFilters,
   filterLessons,
   findStarterLesson,
@@ -165,5 +167,54 @@ describe("catalog model", () => {
     expect(findStarterLesson([firstAvail, secondAvail])?.id).toBe("l1");
     expect(findStarterLesson([firstUnavail, secondAvail])).toBeNull();
     expect(findStarterLesson([])).toBeNull();
+  });
+
+  it("exposes a Storage activity chip and filters storage lessons cleanly", () => {
+    expect(ACTIVITY_CHIPS).toContainEqual({ id: "storage", label: "Storage" });
+    expect(ACTIVITY_LABELS.storage).toBe("Storage");
+
+    const storageLesson = makeLesson({
+      id: "storage-disk-failure",
+      title: "When a disk dies",
+      platformId: "openshift",
+      summary: "ODF / Ceph disk failure and recovery on bare-metal racks.",
+      catalog: {
+        platform: "OpenShift",
+        activity: "storage",
+        level: "Intermediate",
+        minutes: 20,
+        objectives: [],
+        skills: ["Ceph", "ODF"],
+      },
+    });
+    const upgradeLesson = makeLesson({
+      id: "ocp-upgrade",
+      title: "OpenShift Upgrade",
+      platformId: "openshift",
+      catalog: {
+        platform: "OpenShift",
+        activity: "upgrade",
+        level: "Introductory",
+        minutes: 8,
+        objectives: [],
+        skills: [],
+      },
+    });
+
+    const resolved = resolveLessonCatalog(storageLesson);
+    expect(resolved.activity).toBe("storage");
+    expect(resolved.activityLabel).toBe("Storage");
+
+    const filtered = filterLessons([upgradeLesson, storageLesson], {
+      ...createEmptyFilters(),
+      activity: "storage",
+    });
+    expect(filtered.map((l) => l.id)).toEqual(["storage-disk-failure"]);
+
+    const bySearch = filterLessons([upgradeLesson, storageLesson], {
+      ...createEmptyFilters(),
+      query: "storage",
+    });
+    expect(bySearch.map((l) => l.id)).toEqual(["storage-disk-failure"]);
   });
 });

@@ -16,6 +16,11 @@ import { createCatalogController } from "./catalog";
 import { createIcon, type UiIconName } from "./icons";
 import "./styles.css";
 import {
+  buildStoragePanelContent,
+  buildStoragePanelMemoKey,
+  type StoragePanelUiState,
+} from "./storagePanel";
+import {
   buildDebriefViewModel,
   clamp01,
   formatClock,
@@ -25,6 +30,7 @@ import {
   parseShellPrompt,
   pluralize,
   resolveKeyAction,
+  resolveNetworkOverlayDefault,
   summarizeAlerts,
   summarizeBackups,
   summarizeCertificates,
@@ -34,6 +40,7 @@ import {
   summarizeMigrations,
   summarizeNetwork,
   summarizeOperationLog,
+  summarizeStorage,
   summarizeTerminalSessions,
   summarizeTrustLinks,
   summarizeVirtualMachines,
@@ -60,6 +67,7 @@ const CAMERA_PRESETS: readonly { id: CameraPreset; label: string }[] = [
   { id: "control-plane", label: "Control plane" },
   { id: "workers", label: "Workers" },
   { id: "network", label: "Network" },
+  { id: "storage", label: "Storage" },
 ];
 
 interface EventLogEntry {
@@ -185,6 +193,10 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   let cwCollapsed = false;
   let netDevicesCollapsed = false;
   let netBondsCollapsed = false;
+  const storagePanelState: StoragePanelUiState = {
+    osdsCollapsed: false,
+    toggledChecks: new Set<string>(),
+  };
   let eventLogCollapsed = true;
   let decisionMinimized = false;
   let commandDecisionId: Id = "";
@@ -202,6 +214,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   let lastComponentsKey = "";
   let lastCertsKey = "";
   let lastNetworkKey = "";
+  let lastStorageKey = "";
   let lastVmsKey = "";
   let lastMigrationsKey = "";
   let lastTrustLinksKey = "";
@@ -297,8 +310,9 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const leftTitle = el("h2", "hud-panel-title", "Control Plane");
   const leftCertsBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftNetBadge = el("span", "ui-badge ui-mono ui-hidden");
+  const leftStorageBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftVocabBadge = el("span", "ui-badge");
-  leftTitleGroup.append(leftTitle, leftCertsBadge, leftNetBadge);
+  leftTitleGroup.append(leftTitle, leftCertsBadge, leftNetBadge, leftStorageBadge);
 
   const leftHeaderActions = el("div", "hud-panel-actions");
   const leftExpandBtn = el("button", "ui-btn ui-btn-compact");
@@ -321,6 +335,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   datastoreCard.setAttribute("aria-label", "Consensus Datastore Quorum");
   const networkPanelWrap = el("div", "network-panel ui-hidden");
   networkPanelWrap.setAttribute("aria-label", "Network");
+  const storagePanelWrap = el("div", "storage-panel ui-hidden");
+  storagePanelWrap.setAttribute("aria-label", "Storage");
   const vmsSection = el("section", "section-block vms-section ui-hidden");
   vmsSection.setAttribute("aria-label", "Virtual Machines");
   const compGroupsContainer = el("div", "section-block hud-left-details");
@@ -331,6 +347,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     cpSummaryBox,
     datastoreCard,
     networkPanelWrap,
+    storagePanelWrap,
     vmsSection,
     compGroupsContainer,
     certsPanelWrap,
@@ -726,9 +743,10 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const cameraButtons = new Map<CameraPreset, HTMLButtonElement>();
   const cameraGroup = el("div", "controls-group");
   for (const preset of CAMERA_PRESETS) {
-    const btn = el("button", "ui-btn ui-btn-compact");
+    const btn = el("button", preset.id === "storage" ? "ui-btn ui-btn-compact ui-hidden" : "ui-btn ui-btn-compact");
     btn.type = "button";
     btn.title = `Camera preset: ${preset.label}`;
+    btn.setAttribute("data-camera-preset", preset.id);
     btn.append(createIcon("camera"), el("span", undefined, preset.label));
     btn.addEventListener("click", (ev) => {
       blurOnMouseClick(btn, ev);
@@ -807,6 +825,15 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       btn.classList.toggle("ui-btn-active", id === activeCameraPreset);
       btn.setAttribute("aria-pressed", String(id === activeCameraPreset));
     }
+  }
+
+  function syncStorageCameraButton(snapshot: ClusterSnapshot): void {
+    const storageBtn = cameraButtons.get("storage");
+    if (!storageBtn) return;
+    const hasStorageView = Boolean(
+      snapshot.storage || (snapshot.datacenter.disks && snapshot.datacenter.disks.length > 0),
+    );
+    storageBtn.classList.toggle("ui-hidden", !hasStorageView);
   }
 
   function syncNetworkOverlayButton(): void {
@@ -1606,6 +1633,64 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     }
 
     networkPanelWrap.replaceChildren(fragments);
+  }
+
+  function renderStoragePanel(snapshot: ClusterSnapshot): void {
+    const hasCerts = Boolean(snapshot.certificates && snapshot.certificates.length > 0);
+    const vm = hasCerts ? null : summarizeStorage(snapshot);
+    if (!vm) {
+      hudLayer.classList.remove("hud-has-storage");
+      leftPanel.classList.remove("hud-panel-storage");
+      storagePanelWrap.classList.add("ui-hidden");
+      leftStorageBadge.classList.add("ui-hidden");
+      lastStorageKey = "";
+      return;
+    }
+
+    hudLayer.classList.add("hud-has-storage");
+    leftPanel.classList.add("hud-panel-storage");
+    storagePanelWrap.classList.remove("ui-hidden");
+    leftStorageBadge.classList.remove("ui-hidden");
+
+    if (!snapshot.network) {
+      leftSubHeader.classList.add("ui-hidden");
+      cpSummaryBox.classList.add("ui-hidden");
+      const hasClusterComponents =
+        groupComponents(snapshot.components, snapshot.toVersion, snapshot.nodes).length > 0;
+      compGroupsContainer.classList.toggle("ui-hidden", !hasClusterComponents);
+      leftTitle.textContent = "Storage";
+      leftExpandBtn.title = "Expand or compact storage panel ([)";
+      leftCollapseBtn.title = "Collapse or restore storage panel";
+    }
+
+    const key = buildStoragePanelMemoKey(vm, storagePanelState);
+    if (key === lastStorageKey) return;
+    lastStorageKey = key;
+
+    leftStorageBadge.replaceChildren(
+      createIcon(vm.healthIcon),
+      el("span", undefined, vm.health),
+    );
+    leftStorageBadge.style.borderColor = vm.healthColor;
+    leftStorageBadge.style.color = vm.healthColor;
+
+    const fragments = buildStoragePanelContent(vm, storagePanelState, {
+      onToggleOsds: () => {
+        storagePanelState.osdsCollapsed = !storagePanelState.osdsCollapsed;
+        lastStorageKey = "";
+        if (lastSnapshot) renderStoragePanel(lastSnapshot);
+      },
+      onToggleCheckDetail: (code) => {
+        if (storagePanelState.toggledChecks.has(code)) {
+          storagePanelState.toggledChecks.delete(code);
+        } else {
+          storagePanelState.toggledChecks.add(code);
+        }
+        lastStorageKey = "";
+        if (lastSnapshot) renderStoragePanel(lastSnapshot);
+      },
+    });
+    storagePanelWrap.replaceChildren(fragments);
   }
 
   function renderVirtualMachines(snapshot: ClusterSnapshot): void {
@@ -3400,12 +3485,14 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
         w.controller ?? "",
         w.availableReplicas,
         w.replicas,
+        w.runningCount,
         w.startingCount,
         w.evacuatingCount,
         w.terminatingCount,
         w.unreachableCount,
         w.pendingCount,
         w.pendingReasons,
+        w.storageBlocked,
         w.affectedPods.map((p) => [p.id, p.phase, p.unreachable, p.nodeName ?? ""]),
         w.disruptionText ?? "",
       ]),
@@ -3416,12 +3503,14 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     const totalPending = workloads.reduce((sum, w) => sum + w.pendingCount, 0);
     const totalUnreachable = workloads.reduce((sum, w) => sum + w.unreachableCount, 0);
     const totalTerminating = workloads.reduce((sum, w) => sum + w.terminatingCount, 0);
+    const totalStorageBlocked = workloads.filter((w) => w.storageBlocked).length;
     const baseTitle = hasGuestVms
       ? "Container Workloads"
       : snapshot.vocabulary.workloadInstance
         ? `${pluralize(snapshot.vocabulary.workloadInstance)} & Capacity`
         : "Workloads & Capacity";
     const summaryParts: string[] = [];
+    if (totalStorageBlocked > 0) summaryParts.push(`${totalStorageBlocked} I/O blocked`);
     if (totalUnreachable > 0) summaryParts.push(`${totalUnreachable} unreachable`);
     if (totalTerminating > 0 && (hasNetwork || totalUnreachable > 0)) {
       summaryParts.push(`${totalTerminating} Terminating`);
@@ -3432,7 +3521,13 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
 
     const fragments = document.createDocumentFragment();
     for (const w of workloads) {
-      const chip = el("div", "workload-chip");
+      const chip = el(
+        "div",
+        w.storageBlocked ? "workload-chip workload-chip-storage-blocked" : "workload-chip",
+      );
+      if (w.storageBlocked) {
+        chip.setAttribute("data-storage-blocked", "true");
+      }
       const head = el("div", "workload-chip-head");
       const swatch = el("span", "workload-swatch");
       swatch.style.backgroundColor = w.color;
@@ -3449,6 +3544,20 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
 
       const alertsWrap = el("div", "workload-phase-alerts");
       let hasPhaseAlert = false;
+      if (w.storageBlocked) {
+        hasPhaseAlert = true;
+        alertsWrap.appendChild(
+          makeBadge("lock", "I/O blocked", STATUS_COLORS.failed, "workload-blocked-badge"),
+        );
+        if (w.runningCount > 0) {
+          const frozenRun = el("span", "workload-phase-item workload-phase-frozen ui-mono");
+          frozenRun.append(
+            createIcon("pause"),
+            el("span", undefined, `${w.runningCount} running · I/O frozen`),
+          );
+          alertsWrap.appendChild(frozenRun);
+        }
+      }
       if (w.unreachableCount > 0) {
         hasPhaseAlert = true;
         const unr = el("span", "workload-phase-item workload-phase-unreachable ui-mono");
@@ -4377,6 +4486,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
         lessons = [lesson, ...lessons];
       }
       if (isFreshRun) {
+        activeCameraPreset = "room";
+        syncCameraPresetButtons();
         leftPanelMode = mode === "walkthrough" ? "compact" : "expanded";
         rightPanelMode = mode === "walkthrough" ? "compact" : "expanded";
         opLogMode = mode === "walkthrough" ? "compact" : "expanded";
@@ -4388,6 +4499,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
         syncOpLogMode();
         syncNetworkOverlayButton();
       }
+      cameraButtons.get("storage")?.classList.add("ui-hidden");
       opLogIsTerminal = false;
       selectedOpLogHost = "all";
       lastRestoredBackupId = null;
@@ -4407,9 +4519,12 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       cwCollapsed = false;
       netDevicesCollapsed = false;
       netBondsCollapsed = false;
+      storagePanelState.osdsCollapsed = false;
+      storagePanelState.toggledChecks.clear();
       lastComponentsKey = "";
       lastCertsKey = "";
       lastNetworkKey = "";
+      lastStorageKey = "";
       lastVmsKey = "";
       lastMigrationsKey = "";
       lastTrustLinksKey = "";
@@ -4423,12 +4538,14 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       lastBackupsKey = "";
       lastDecisionKey = "";
       lastScenarioSelectKey = "";
-      hudLayer.classList.remove("hud-has-certs", "hud-has-virt", "hud-has-network");
-      leftPanel.classList.remove("hud-panel-certs", "hud-panel-virt", "hud-panel-network");
+      hudLayer.classList.remove("hud-has-certs", "hud-has-virt", "hud-has-network", "hud-has-storage");
+      leftPanel.classList.remove("hud-panel-certs", "hud-panel-virt", "hud-panel-network", "hud-panel-storage");
       certsPanelWrap.classList.add("ui-hidden");
       leftCertsBadge.classList.add("ui-hidden");
       networkPanelWrap.classList.add("ui-hidden");
       leftNetBadge.classList.add("ui-hidden");
+      storagePanelWrap.classList.add("ui-hidden");
+      leftStorageBadge.classList.add("ui-hidden");
       vmsSection.classList.add("ui-hidden");
       migrationsSection.classList.add("ui-hidden");
       trustLinksSection.classList.add("ui-hidden");
@@ -4464,12 +4581,13 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       }
 
       if (!networkOverlayExplicit) {
-        const defaultOn = Boolean(snapshot.network);
+        const defaultOn = resolveNetworkOverlayDefault(snapshot);
         if (defaultOn !== networkOverlayOn) {
           networkOverlayOn = defaultOn;
           syncNetworkOverlayButton();
         }
       }
+      syncStorageCameraButton(snapshot);
       renderScenarioSelect();
       renderTopBar(snapshot);
       if (snapshot.certificates && snapshot.certificates.length > 0) {
@@ -4480,6 +4598,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       }
       renderDatastore(snapshot);
       renderNetworkPanel(snapshot);
+      renderStoragePanel(snapshot);
       renderVirtualMachines(snapshot);
       renderTrustLinks(snapshot);
       renderGroups(snapshot);

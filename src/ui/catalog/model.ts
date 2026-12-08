@@ -41,6 +41,7 @@ export const ACTIVITY_CHIPS: readonly ActivityChipOption[] = [
   { id: "certificates", label: "Certificates" },
   { id: "virtualization", label: "Virtualization" },
   { id: "networking", label: "Networking" },
+  { id: "storage", label: "Storage" },
 ];
 
 export const LEVEL_CHIPS: readonly LessonLevel[] = [

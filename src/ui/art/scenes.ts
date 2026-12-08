@@ -21,6 +21,7 @@ import {
   renderBackdrop,
   type BackdropIds,
   type BladeTone,
+  type DriveBaySlot,
   type Point2D,
 } from "./primitives";
 
@@ -353,7 +354,66 @@ function renderNetworking(p: PlatformPalette, ids: BackdropIds, variant: "card" 
   return { defs: bg.defs, body: bg.layer + out.join("") };
 }
 
-/** Scene 6: Operations (fallback when lesson.catalog is absent) — calm steady rack scene. */
+/** Scene 6: Storage — bare-metal drive bays, a failed disk, and data copies rebuilding across racks. */
+function renderStorage(p: PlatformPalette, ids: BackdropIds, variant: "card" | "header") {
+  const bg = renderBackdrop(ids, p, variant, [240, 126]);
+  const ox = 236;
+  const oy = 212;
+  const out: string[] = [];
+  const ok: DriveBaySlot[][] = [[["next", 0.48], ["old", 0.45], ["next", 0.52]], [["next", 0.54], ["next", 0.5], ["old", 0.46]], [["old", 0.48], ["next", 0.55], ["next", 0.5]]];
+  const midB: DriveBaySlot[][] = [[["next", 0.54], ["next", 0.52], ["next", 0.58]], [["fail", 0, 8], ["cyan", 0.78], ["next", 0.56]], [["next", 0.52], ["cyan", 0.68], ["next", 0.5]]];
+  const okC: DriveBaySlot[][] = [ok[2]!, ok[0]!, ok[1]!];
+  const isCf = p.family === "cloudfoundry";
+  const isK8s = p.family === "kubernetes";
+  const shardZ = isCf ? 82 : isK8s ? 80 : 118;
+  const tetherZ = isCf ? 52 : isK8s ? 46 : 90;
+  const pos: readonly [number, number][] = [[56, -86], [-18, -12], [-92, 62]];
+
+  if (isCf) {
+    const vms: readonly [BladeTone, BladeTone][] = [["next", "accent"], ["cyan", "next"], ["next", "old"]];
+    const rows = [okC[1]!, midB[1]!, ok[1]!];
+    pos.forEach(([x, y], i) => {
+      out.push(
+        isoRack(ox, oy, x - 2, y, p, { w: 50, d: 34, h: 24, topAccent: i === 1 ? ART_STATUS.work : ART_STATUS.next, shelves: [rows[i]!] }),
+        isoVmTile(ox, oy, x + 4, y + 8, 30, p, { size: 17, h: 8, tone: vms[i]![0], tetherZ: 24 }),
+        isoVmTile(ox, oy, x + 26, y + 8, 30, p, { size: 17, h: 8, tone: vms[i]![1], tetherZ: 24 }),
+      );
+    });
+  } else if (isK8s) {
+    const pairs: readonly [DriveBaySlot[], DriveBaySlot[]][] = [[okC[0]!, okC[2]!], [midB[0]!, midB[1]!], [ok[0]!, ok[2]!]];
+    pos.forEach(([x, y], i) => {
+      out.push(
+        isoRack(ox, oy, x, y, p, { w: 48, d: 30, h: 20, topAccent: ART_STATUS.next, shelves: [pairs[i]![0]] }),
+        isoRack(ox, oy, x, y, p, { w: 48, d: 30, h: 20, z: 24, shadow: false, topAccent: i === 1 ? ART_STATUS.work : ART_STATUS.next, shelves: [pairs[i]![1]] }),
+      );
+    });
+    out.push(isoTerminal(20, 14, 102, 58, p, [{ prompt: true, width: 62, color: p.accentSoft }, { width: 48, color: ART_STATUS.fail }, { width: 66, color: ART_STATUS.cyan }]));
+  } else {
+    [okC, midB, ok].forEach((shelves, i) =>
+      out.push(isoRack(ox, oy, pos[i]![0], pos[i]![1], p, { w: 48, d: 30, h: 90, topAccent: i === 1 ? ART_STATUS.work : ART_STATUS.next, shelves })),
+    );
+  }
+
+  const arcY = isCf || isK8s ? 116 : 82;
+  const peakY = isCf || isK8s ? 72 : 38;
+  out.push(
+    isoFaultMarker(isCf ? 189 : 191, isCf ? 210 : isK8s ? 189 : 178, 8.8),
+    ...pos.map(([x, y], i) => isoVmTile(ox, oy, x + 14, y + 5, shardZ, p, { size: 20, h: 11, tone: i === 1 ? "cyan" : "next", tetherZ, striped: true, syncing: i === 1, op: i === 1 ? 0.92 : 1 })),
+    isoCheckBadge(92, arcY - 12, 6.5, ART_STATUS.next),
+    isoCheckBadge(385, arcY - 12, 6.5, ART_STATUS.next),
+    isoCable(`M126 ${arcY} Q174 ${peakY} 218 ${arcY - 5}`, { color: ART_STATUS.cyan, width: 2.5, glow: true }),
+    isoCable(`M351 ${arcY} Q303 ${peakY} 259 ${arcY - 5}`, { color: ART_STATUS.cyan, width: 2.5, glow: true }),
+    isoArrowHead(220, arcY - 3, 34, 6.8, ART_STATUS.cyan),
+    isoArrowHead(257, arcY - 3, 146, 6.8, ART_STATUS.cyan),
+    ...[[159, peakY + 23.5], [187, peakY + 22], [318, peakY + 23.5], [290, peakY + 22], [239, arcY + 28]].map(
+      ([bx, by]) => `<circle cx="${bx}" cy="${by}" r="3.1" fill="#0b111d" stroke="${ART_STATUS.cyan}" stroke-width="1.8"/>`,
+    ),
+    `<g transform="translate(239 34)"><rect x="-31" y="-10" width="62" height="20" rx="10" fill="#0b111d" fill-opacity="0.88" stroke="${p.rackStroke}" stroke-opacity="0.7" stroke-width="1"/><circle cx="-18" cy="0" r="4.2" fill="${ART_STATUS.next}"/><circle cx="0" cy="0" r="4.6" fill="none" stroke="${ART_STATUS.cyan}" stroke-dasharray="3 2" stroke-width="1.6"/><circle cx="0" cy="0" r="1.9" fill="${ART_STATUS.work}"/><circle cx="18" cy="0" r="4.2" fill="${ART_STATUS.next}"/></g>`,
+  );
+  return { defs: bg.defs, body: bg.layer + out.join("") };
+}
+
+/** Scene 7: Operations (fallback when lesson.catalog is absent) — calm steady rack scene. */
 function renderOperations(p: PlatformPalette, ids: BackdropIds, variant: "card" | "header") {
   const bg = renderBackdrop(ids, p, variant, [240, 140]);
   const ox = 240;
@@ -415,7 +475,9 @@ export function composeSceneSvg(input: SceneRenderInput, className?: string): st
     case "networking":
       res = renderNetworking(input.palette, ids, input.variant);
       break;
-    case "storage": // TODO(lesson 8 artist): its own motif; generic rack scene until then
+    case "storage":
+      res = renderStorage(input.palette, ids, input.variant);
+      break;
     case "operations":
       res = renderOperations(input.palette, ids, input.variant);
       break;

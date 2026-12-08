@@ -25,6 +25,7 @@ const GALLERY_LESSONS: SampleLesson[] = [
   lesson("cloudfoundry-cert-rotation", "Tanzu Foundation Certificate Rotation", "cloudfoundry-certs", "Lesson 5 · cloudfoundry-certs × certificates", { platform: "Cloud Foundry", activity: "certificates", level: "Advanced" }),
   lesson("openshift-virt", "OpenShift Virtualization: VMs & Pods Upgrade", "openshift-virt", "Lesson 6 · openshift-virt × virtualization", { platform: "OpenShift", activity: "virtualization", level: "Intermediate" }),
   lesson("network-maintenance", "Data-Center Network Maintenance (Lesson 7)", "openshift", "Lesson 7 · openshift × networking", { platform: "OpenShift", activity: "networking", level: "Intermediate" }),
+  lesson("storage-disk-failure", "When a Disk Dies (ODF / Ceph, Lesson 8)", "openshift", "Lesson 8 · openshift × storage", { platform: "OpenShift", activity: "storage", level: "Intermediate" }),
   lesson("network-maintenance-fallback", "Network Maintenance (No Catalog Fallback)", "openshift", "Missing catalog → operations"),
   lesson("custom-platform-fallback", "Unknown Platform Operations Fallback", "custom-baremetal", "Unknown platform fallback"),
 ];
@@ -42,6 +43,7 @@ const MATRIX_ACTIVITIES: readonly LessonActivity[] = [
   "certificates",
   "virtualization",
   "networking",
+  "storage",
   "operations",
 ];
 

@@ -7,6 +7,8 @@ import {
   type ClusterSnapshot,
   type ComponentState,
   type DatastoreState,
+  type DiskLayout,
+  type DiskState,
   type Id,
   type LogLine,
   type MigrationState,
@@ -18,11 +20,14 @@ import {
   type NetworkLinkState,
   type NodeLifecycle,
   type NodeState,
+  type OsdState,
   type PlatformVocabulary,
   type PodPhase,
   type ScenarioDefinition,
   type ScoreReport,
   type Severity,
+  type StorageClusterState,
+  type StorageHealthCheck,
   type TrustLink,
   type UpdateGroupState,
   type VirtualMachineInfo,
@@ -238,6 +243,7 @@ export interface WorkloadViewModel {
   sloTargetText?: string;
   isVm: boolean;
   memoryPerReplicaGiB?: number;
+  storageBlocked: boolean;
 }
 
 export interface VirtualMachineRowViewModel {
@@ -676,6 +682,161 @@ export interface NetworkSummaryViewModel {
   changeWindow: ChangeWindowViewModel | null;
 }
 
+export type StorageThresholdTone = "ok" | "nearfull" | "backfillfull" | "full";
+export type StoragePgTone = "clean" | "recovering" | "degraded" | "blocked";
+
+export interface StorageHealthCheckViewModel {
+  code: string;
+  severity: StorageHealthCheck["severity"];
+  severityTag: "WRN" | "ERR";
+  icon: StatusIconKind;
+  color: string;
+  summary: string;
+  detail: string[];
+}
+
+export interface StorageMonitorViewModel {
+  name: string;
+  nodeId: Id;
+  nodeName: string;
+  inQuorum: boolean;
+  statusLabel: "In quorum" | "Down";
+  statusIcon: StatusIconKind;
+  statusColor: string;
+}
+
+export interface StoragePgStateViewModel {
+  state: string;
+  count: number;
+  pct: number;
+  tone: StoragePgTone;
+  icon: StatusIconKind;
+  color: string;
+}
+
+export interface StorageDegradedObjectsViewModel {
+  degraded: number;
+  total: number;
+  pct: number;
+  text: string;
+}
+
+export interface StorageUsageViewModel {
+  usedTiB: number;
+  totalTiB: number;
+  usedFraction: number;
+  usedPct: number;
+  usedText: string;
+  pctText: string;
+  ratios: StorageClusterState["ratios"];
+  nearfullPct: number;
+  backfillfullPct: number;
+  fullPct: number;
+  thresholdStatus: StorageThresholdTone;
+  thresholdLabel: "Normal" | "Nearfull" | "Backfillfull" | "Full";
+  thresholdIcon: StatusIconKind;
+  thresholdColor: string;
+  barColor: string;
+}
+
+export interface StorageRecoveryFlowViewModel {
+  fromNodeId: Id;
+  fromNodeName: string;
+  toNodeId: Id;
+  toNodeName: string;
+  pgs: number;
+}
+
+export interface StorageRecoveryViewModel {
+  bytesPerSec: number;
+  objectsPerSec: number;
+  rateText: string;
+  objectsText: string;
+  flowCount: number;
+  flowPgsTotal: number;
+  flows: StorageRecoveryFlowViewModel[];
+}
+
+export interface StorageOsdRowViewModel {
+  id: number;
+  label: string;
+  nodeId: Id;
+  nodeName: string;
+  rack?: string;
+  host: string;
+  crushLocation: string;
+  up: boolean;
+  in: boolean;
+  status: OsdState["status"];
+  statusIcon: StatusIconKind;
+  statusColor: string;
+  inOutLabel: "in" | "out";
+  usedFraction: number;
+  usedPct: number;
+  usedPctText: string;
+  usedTone: StorageThresholdTone;
+  usedColor: string;
+  pgCount?: number;
+  diskId?: Id;
+  diskBay?: number;
+  diskModel?: string;
+  diskHealth?: DiskState["health"];
+  diskHealthLabel?: string;
+  diskHealthIcon?: StatusIconKind;
+  diskHealthColor?: string;
+}
+
+export interface StorageUnassignedDiskViewModel {
+  id: Id;
+  serverId?: Id;
+  serverName?: string;
+  bay?: number;
+  model?: string;
+  health: DiskState["health"];
+  healthLabel: string;
+  healthIcon: StatusIconKind;
+  healthColor: string;
+}
+
+export interface StorageBucketFlagViewModel {
+  bucket: string;
+  flags: string[];
+}
+
+export interface StorageSummaryViewModel {
+  name: string;
+  health: StorageClusterState["health"];
+  healthIcon: StatusIconKind;
+  healthColor: string;
+  failureDomain: StorageClusterState["failureDomain"];
+  replicas: StorageClusterState["replicas"];
+  replicasLabel: string;
+  checks: StorageHealthCheckViewModel[];
+  flags: string[];
+  bucketFlags: StorageBucketFlagViewModel[];
+  monitors: StorageMonitorViewModel[];
+  monitorsSummaryText: string;
+  monitorsInQuorum: number;
+  monitorsTotal: number;
+  monitorsQuorumTone: "ok" | "warning" | "error";
+  monitorsQuorumIcon: StatusIconKind;
+  monitorsQuorumColor: string;
+  usage: StorageUsageViewModel;
+  pgTotal: number;
+  pgStates: StoragePgStateViewModel[];
+  degradedObjects?: StorageDegradedObjectsViewModel;
+  recovery?: StorageRecoveryViewModel;
+  osdTotal: number;
+  osdUpCount: number;
+  osdInCount: number;
+  osdDownCount: number;
+  osdOutCount: number;
+  osdDestroyedCount: number;
+  osdSummaryText: string;
+  osds: StorageOsdRowViewModel[];
+  unassignedDisks: StorageUnassignedDiskViewModel[];
+}
+
 export interface DebriefAvailabilityRow {
   workloadId: Id;
   name: string;
@@ -756,8 +917,10 @@ export function turnFollowOffOnManualCamera(state: FollowState): {
   };
 }
 
-export function resolveNetworkOverlayDefault(snapshot: Pick<ClusterSnapshot, "network">): boolean {
-  return Boolean(snapshot.network);
+export function resolveNetworkOverlayDefault(
+  snapshot: Pick<ClusterSnapshot, "network" | "storage">,
+): boolean {
+  return Boolean(snapshot.network || snapshot.storage);
 }
 
 export interface KeyContext {
@@ -1790,10 +1953,12 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
           : `${snapshot.vocabulary.disruptionRule}: maxUnavail ${w.disruption.value}`;
     }
 
+    const storageBlocked = Boolean(w.storageBlocked);
+
     let readyIcon: StatusIconKind = "check";
     let readyColor: string = STATUS_COLORS.newVersion;
-    if (w.availableReplicas === 0 && w.replicas > 0) {
-      readyIcon = "error";
+    if (storageBlocked || (w.availableReplicas === 0 && w.replicas > 0)) {
+      readyIcon = storageBlocked ? "lock" : "error";
       readyColor = STATUS_COLORS.failed;
     } else if (w.availableReplicas < w.replicas || counts.pending > 0 || counts.unreachable > 0) {
       readyIcon = "warning";
@@ -1825,6 +1990,7 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       sloTargetText: w.sloTarget !== undefined ? `${(w.sloTarget * 100).toFixed(1)}%` : undefined,
       isVm: Boolean(w.vm),
       memoryPerReplicaGiB: w.memoryPerReplicaGiB,
+      storageBlocked,
     };
   });
 }
@@ -3746,6 +3912,475 @@ export function summarizeNetwork(
     bonds,
     vips,
     changeWindow,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Software-Defined Storage (snapshot.storage)
+// ---------------------------------------------------------------------------
+
+export function formatBytesPerSec(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+    return "0 B/s";
+  }
+  const units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"] as const;
+  let value = bytesPerSec;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx++;
+  }
+  if (unitIdx === 0) {
+    return `${Math.round(value)} B/s`;
+  }
+  const rounded = value >= 100 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, "");
+  return `${rounded} ${units[unitIdx]}`;
+}
+
+export function formatStorageTiB(tib: number): string {
+  if (!Number.isFinite(tib) || tib <= 0) {
+    return "0 TiB";
+  }
+  if (tib < 1) {
+    const gib = tib * 1024;
+    const rounded = gib >= 100 ? String(Math.round(gib)) : gib.toFixed(1).replace(/\.0$/, "");
+    return `${rounded} GiB`;
+  }
+  const rounded = tib >= 100 ? String(Math.round(tib)) : tib.toFixed(1).replace(/\.0$/, "");
+  return `${rounded} TiB`;
+}
+
+export function parseCrushLocation(crushLocation: string): {
+  root?: string;
+  rack?: string;
+  host?: string;
+  zone?: string;
+} {
+  const out: { root?: string; rack?: string; host?: string; zone?: string } = {};
+  for (const part of crushLocation.split(",")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim().toLowerCase();
+    const val = part.slice(eq + 1).trim();
+    if (!val) continue;
+    if (key === "root") out.root = val;
+    else if (key === "rack") out.rack = val;
+    else if (key === "host") out.host = val;
+    else if (key === "zone") out.zone = val;
+  }
+  return out;
+}
+
+export function classifyPgStateTone(state: string): {
+  tone: StoragePgTone;
+  icon: StatusIconKind;
+  color: string;
+} {
+  const tokens = new Set(
+    state
+      .toLowerCase()
+      .split("+")
+      .map((t) => t.trim())
+      .filter(Boolean),
+  );
+  if (
+    tokens.has("down") ||
+    tokens.has("stale") ||
+    tokens.has("backfill_toofull") ||
+    tokens.has("inactive") ||
+    !tokens.has("active") ||
+    (tokens.has("peered") && !tokens.has("active"))
+  ) {
+    return { tone: "blocked", icon: "error", color: STATUS_COLORS.failed };
+  }
+  if (
+    tokens.has("backfilling") ||
+    tokens.has("recovering") ||
+    tokens.has("backfill_wait") ||
+    tokens.has("recovery_wait") ||
+    tokens.has("remapped")
+  ) {
+    return { tone: "recovering", icon: "working", color: "#38bdf8" };
+  }
+  if (tokens.has("undersized") || tokens.has("degraded")) {
+    return { tone: "degraded", icon: "warning", color: STATUS_COLORS.working };
+  }
+  return { tone: "clean", icon: "check", color: STATUS_COLORS.newVersion };
+}
+
+function classifyUsageThreshold(
+  fraction: number,
+  ratios: StorageClusterState["ratios"],
+): {
+  tone: StorageThresholdTone;
+  label: "Normal" | "Nearfull" | "Backfillfull" | "Full";
+  icon: StatusIconKind;
+  color: string;
+  barColor: string;
+} {
+  if (fraction >= ratios.full) {
+    return {
+      tone: "full",
+      label: "Full",
+      icon: "error",
+      color: STATUS_COLORS.failed,
+      barColor: STATUS_COLORS.failed,
+    };
+  }
+  if (fraction >= ratios.backfillfull) {
+    return {
+      tone: "backfillfull",
+      label: "Backfillfull",
+      icon: "error",
+      color: "#f97316",
+      barColor: "#f97316",
+    };
+  }
+  if (fraction >= ratios.nearfull) {
+    return {
+      tone: "nearfull",
+      label: "Nearfull",
+      icon: "warning",
+      color: STATUS_COLORS.working,
+      barColor: STATUS_COLORS.working,
+    };
+  }
+  return {
+    tone: "ok",
+    label: "Normal",
+    icon: "check",
+    color: STATUS_COLORS.newVersion,
+    barColor: "#38bdf8",
+  };
+}
+
+function classifyDiskHealth(health: DiskState["health"]): {
+  label: string;
+  icon: StatusIconKind;
+  color: string;
+} {
+  switch (health) {
+    case "ok":
+      return { label: "OK", icon: "check", color: STATUS_COLORS.newVersion };
+    case "failed":
+      return { label: "Failed", icon: "error", color: STATUS_COLORS.failed };
+    case "removed":
+      return { label: "Removed", icon: "cordon", color: "#94a3b8" };
+    case "new":
+      return { label: "New", icon: "info", color: "#38bdf8" };
+  }
+}
+
+export function summarizeStorage(
+  snapshot: ClusterSnapshot,
+): StorageSummaryViewModel | null {
+  const storage = snapshot.storage;
+  if (!storage) return null;
+
+  const nodeNameById = new Map<Id, string>();
+  for (const node of snapshot.nodes) {
+    nodeNameById.set(node.id, node.name);
+  }
+  for (const srv of snapshot.datacenter.servers) {
+    if (!nodeNameById.has(srv.id)) {
+      nodeNameById.set(srv.id, srv.name ?? srv.id);
+    }
+  }
+
+  const diskLayoutById = new Map<Id, DiskLayout>();
+  for (const dl of snapshot.datacenter.disks ?? []) {
+    diskLayoutById.set(dl.id, dl);
+  }
+
+  const diskStateById = new Map<Id, DiskState>();
+  const diskStateByOsdId = new Map<number, DiskState>();
+  for (const ds of storage.disks) {
+    diskStateById.set(ds.id, ds);
+    if (ds.osdId !== undefined) {
+      diskStateByOsdId.set(ds.osdId, ds);
+    }
+  }
+
+  let healthIcon: StatusIconKind = "check";
+  let healthColor: string = STATUS_COLORS.newVersion;
+  if (storage.health === "HEALTH_ERR") {
+    healthIcon = "error";
+    healthColor = STATUS_COLORS.failed;
+  } else if (storage.health === "HEALTH_WARN") {
+    healthIcon = "warning";
+    healthColor = STATUS_COLORS.working;
+  }
+
+  const checks: StorageHealthCheckViewModel[] = [...storage.checks]
+    .sort((a, b) => (a.code < b.code ? -1 : a.code > b.code ? 1 : 0)) // byte order, as Ceph prints them
+    .map((c) => {
+      const isErr = c.severity === "HEALTH_ERR";
+      return {
+        code: c.code,
+        severity: c.severity,
+        severityTag: isErr ? "ERR" : "WRN",
+        icon: isErr ? "error" : "warning",
+        color: isErr ? STATUS_COLORS.failed : STATUS_COLORS.working,
+        summary: c.summary,
+        detail: c.detail ? [...c.detail] : [],
+      };
+    });
+
+  const flags = storage.flags.filter((f) => f.trim().length > 0);
+  const bucketFlags: StorageBucketFlagViewModel[] = (storage.bucketFlags ?? [])
+    .filter((bf) => bf.flags.length > 0)
+    .map((bf) => ({ bucket: bf.bucket, flags: [...bf.flags] }));
+
+  // Monitors
+  const monitors: StorageMonitorViewModel[] = storage.monitors.map((m) => ({
+    name: m.name,
+    nodeId: m.nodeId,
+    nodeName: nodeNameById.get(m.nodeId) ?? m.nodeId,
+    inQuorum: m.inQuorum,
+    statusLabel: m.inQuorum ? "In quorum" : "Down",
+    statusIcon: m.inQuorum ? "check" : "error",
+    statusColor: m.inQuorum ? STATUS_COLORS.newVersion : STATUS_COLORS.failed,
+  }));
+  const monitorsTotal = monitors.length;
+  const inQuorumMons = monitors.filter((m) => m.inQuorum);
+  const monitorsInQuorum = inQuorumMons.length;
+  const majority = Math.floor(monitorsTotal / 2) + 1;
+  let monitorsQuorumTone: StorageSummaryViewModel["monitorsQuorumTone"] = "ok";
+  let monitorsQuorumIcon: StatusIconKind = "check";
+  let monitorsQuorumColor: string = STATUS_COLORS.newVersion;
+  if (monitorsTotal > 0 && monitorsInQuorum < majority) {
+    monitorsQuorumTone = "error";
+    monitorsQuorumIcon = "error";
+    monitorsQuorumColor = STATUS_COLORS.failed;
+  } else if (monitorsInQuorum < monitorsTotal) {
+    monitorsQuorumTone = "warning";
+    monitorsQuorumIcon = "warning";
+    monitorsQuorumColor = STATUS_COLORS.working;
+  }
+  const quorumNames = inQuorumMons.map((m) => m.name).join(",");
+  const monitorsSummaryText =
+    monitorsTotal === 0
+      ? "0 daemons"
+      : `${monitorsTotal} daemon${monitorsTotal === 1 ? "" : "s"}, quorum ${quorumNames || "none"}`;
+
+  // Cluster usage & dynamic ratios
+  const totalTiB = Math.max(0, storage.usage.totalTiB);
+  const usedTiB = Math.max(0, storage.usage.usedTiB);
+  const usedFraction = totalTiB > 0 ? clamp01(usedTiB / totalTiB) : 0;
+  const usedPct = Math.round(usedFraction * 1000) / 10;
+  const ratios = {
+    nearfull: clamp01(storage.ratios.nearfull),
+    backfillfull: clamp01(storage.ratios.backfillfull),
+    full: clamp01(storage.ratios.full),
+  };
+  const usageThreshold = classifyUsageThreshold(usedFraction, ratios);
+  const usage: StorageUsageViewModel = {
+    usedTiB,
+    totalTiB,
+    usedFraction,
+    usedPct,
+    usedText: `${formatStorageTiB(usedTiB)} / ${formatStorageTiB(totalTiB)}`,
+    pctText: `${usedPct.toFixed(1).replace(/\.0$/, "")}%`,
+    ratios,
+    nearfullPct: Math.round(ratios.nearfull * 100),
+    backfillfullPct: Math.round(ratios.backfillfull * 100),
+    fullPct: Math.round(ratios.full * 100),
+    thresholdStatus: usageThreshold.tone,
+    thresholdLabel: usageThreshold.label,
+    thresholdIcon: usageThreshold.icon,
+    thresholdColor: usageThreshold.color,
+    barColor: usageThreshold.barColor,
+  };
+
+  // PG states (descending by count, preserving exact state strings)
+  const pgCountSum = storage.pgStates.reduce((sum, s) => sum + Math.max(0, s.count), 0);
+  const pgTotal = storage.pgTotal > 0 ? storage.pgTotal : pgCountSum;
+  const pgStates: StoragePgStateViewModel[] = [...storage.pgStates]
+    .filter((s) => s.count > 0)
+    .sort((a, b) => b.count - a.count || a.state.localeCompare(b.state))
+    .map((s) => {
+      const toneInfo = classifyPgStateTone(s.state);
+      const pct = pgTotal > 0 ? Math.round((s.count / pgTotal) * 1000) / 10 : 0;
+      return {
+        state: s.state,
+        count: s.count,
+        pct,
+        tone: toneInfo.tone,
+        icon: toneInfo.icon,
+        color: toneInfo.color,
+      };
+    });
+
+  let degradedObjects: StorageDegradedObjectsViewModel | undefined;
+  if (storage.degradedObjects && storage.degradedObjects.degraded > 0) {
+    const degraded = Math.max(0, storage.degradedObjects.degraded);
+    const total = Math.max(degraded, storage.degradedObjects.total);
+    const pct = total > 0 ? (degraded / total) * 100 : 0;
+    degradedObjects = {
+      degraded,
+      total,
+      pct,
+      text: `${degraded}/${total} objects degraded (${pct.toFixed(3)}%)`,
+    };
+  }
+
+  // Recovery throughput & flows
+  let recovery: StorageRecoveryViewModel | undefined;
+  if (storage.recovery) {
+    const bytesPerSec = Math.max(0, storage.recovery.bytesPerSec);
+    const objectsPerSec = Math.max(0, storage.recovery.objectsPerSec);
+    const flows: StorageRecoveryFlowViewModel[] = storage.recovery.flows.map((f) => ({
+      fromNodeId: f.fromNodeId,
+      fromNodeName: nodeNameById.get(f.fromNodeId) ?? f.fromNodeId,
+      toNodeId: f.toNodeId,
+      toNodeName: nodeNameById.get(f.toNodeId) ?? f.toNodeId,
+      pgs: Math.max(0, f.pgs),
+    }));
+    const flowCount = flows.length;
+    const flowPgsTotal = flows.reduce((sum, f) => sum + f.pgs, 0);
+    if (bytesPerSec > 0 || objectsPerSec > 0 || flowCount > 0) {
+      recovery = {
+        bytesPerSec,
+        objectsPerSec,
+        rateText: formatBytesPerSec(bytesPerSec),
+        objectsText: `${Math.round(objectsPerSec)} object${Math.round(objectsPerSec) === 1 ? "" : "s"}/s`,
+        flowCount,
+        flowPgsTotal,
+        flows,
+      };
+    }
+  }
+
+  // OSDs + mapped disks
+  const matchedDiskIds = new Set<Id>();
+  let osdUpCount = 0;
+  let osdInCount = 0;
+  let osdDownCount = 0;
+  let osdOutCount = 0;
+  let osdDestroyedCount = 0;
+
+  const osds: StorageOsdRowViewModel[] = [...storage.osds]
+    .sort((a, b) => a.id - b.id)
+    .map((osd) => {
+      if (osd.up) osdUpCount++;
+      else osdDownCount++;
+      if (osd.in) osdInCount++;
+      else osdOutCount++;
+      if (osd.status === "destroyed") osdDestroyedCount++;
+
+      const parsed = parseCrushLocation(osd.crushLocation);
+      const nodeName = nodeNameById.get(osd.nodeId) ?? osd.nodeId;
+      const host = parsed.host ?? nodeName;
+
+      const diskState =
+        (osd.diskId ? diskStateById.get(osd.diskId) : undefined) ?? diskStateByOsdId.get(osd.id);
+      if (diskState) {
+        matchedDiskIds.add(diskState.id);
+      }
+      const resolvedDiskId = diskState?.id ?? osd.diskId;
+      const diskLayout = resolvedDiskId ? diskLayoutById.get(resolvedDiskId) : undefined;
+      const diskHealthInfo = diskState ? classifyDiskHealth(diskState.health) : undefined;
+
+      const osdUsedFraction = clamp01(osd.usedFraction);
+      const osdUsedPct = Math.round(osdUsedFraction * 100);
+      const osdThreshold = classifyUsageThreshold(osdUsedFraction, ratios);
+
+      let statusIcon: StatusIconKind = "check";
+      let statusColor: string = STATUS_COLORS.newVersion;
+      if (osd.status === "destroyed") {
+        statusIcon = "cordon";
+        statusColor = "#94a3b8";
+      } else if (!osd.up || osd.status === "down") {
+        statusIcon = "error";
+        statusColor = STATUS_COLORS.failed;
+      } else if (!osd.in) {
+        statusIcon = "warning";
+        statusColor = STATUS_COLORS.working;
+      }
+
+      return {
+        id: osd.id,
+        label: `osd.${osd.id}`,
+        nodeId: osd.nodeId,
+        nodeName,
+        rack: parsed.rack ?? parsed.zone,
+        host,
+        crushLocation: osd.crushLocation,
+        up: osd.up,
+        in: osd.in,
+        status: osd.status,
+        statusIcon,
+        statusColor,
+        inOutLabel: osd.in ? "in" : "out",
+        usedFraction: osdUsedFraction,
+        usedPct: osdUsedPct,
+        usedPctText: `${osdUsedPct}%`,
+        usedTone: osdThreshold.tone,
+        usedColor: osdThreshold.barColor,
+        pgCount: osd.pgCount,
+        diskId: resolvedDiskId,
+        diskBay: diskLayout?.bay,
+        diskModel: diskLayout?.model,
+        diskHealth: diskState?.health,
+        diskHealthLabel: diskHealthInfo?.label,
+        diskHealthIcon: diskHealthInfo?.icon,
+        diskHealthColor: diskHealthInfo?.color,
+      };
+    });
+
+  const unassignedDisks: StorageUnassignedDiskViewModel[] = [];
+  for (const ds of storage.disks) {
+    if (matchedDiskIds.has(ds.id)) continue;
+    const layout = diskLayoutById.get(ds.id);
+    const info = classifyDiskHealth(ds.health);
+    unassignedDisks.push({
+      id: ds.id,
+      serverId: layout?.serverId,
+      serverName: layout ? nodeNameById.get(layout.serverId) ?? layout.serverId : undefined,
+      bay: layout?.bay,
+      model: layout?.model,
+      health: ds.health,
+      healthLabel: info.label,
+      healthIcon: info.icon,
+      healthColor: info.color,
+    });
+  }
+
+  const osdTotal = osds.length;
+  const osdSummaryText = `${osdTotal} osds: ${osdUpCount} up, ${osdInCount} in`;
+
+  return {
+    name: storage.name,
+    health: storage.health,
+    healthIcon,
+    healthColor,
+    failureDomain: storage.failureDomain,
+    replicas: { ...storage.replicas },
+    replicasLabel: `size ${storage.replicas.size} / min_size ${storage.replicas.minSize}`,
+    checks,
+    flags,
+    bucketFlags,
+    monitors,
+    monitorsSummaryText,
+    monitorsInQuorum,
+    monitorsTotal,
+    monitorsQuorumTone,
+    monitorsQuorumIcon,
+    monitorsQuorumColor,
+    usage,
+    pgTotal,
+    pgStates,
+    degradedObjects,
+    recovery,
+    osdTotal,
+    osdUpCount,
+    osdInCount,
+    osdDownCount,
+    osdOutCount,
+    osdDestroyedCount,
+    osdSummaryText,
+    osds,
+    unassignedDisks,
   };
 }
 

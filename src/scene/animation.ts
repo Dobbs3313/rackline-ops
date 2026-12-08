@@ -79,6 +79,7 @@ export interface RenderedPodInstance {
   evacuating: boolean;
   unreachable: boolean;
   terminating: boolean;
+  storageBlocked: boolean;
 }
 
 export interface ActiveFlightArc {
@@ -680,6 +681,22 @@ export class SceneAnimationState {
           break;
         }
 
+        case "disk-status": {
+          const disk = snapshot?.datacenter.disks?.find((d) => d.id === ev.diskId);
+          if (disk) {
+            this.pushRecentActiveNode(disk.serverId);
+          }
+          break;
+        }
+
+        case "osd-status": {
+          const osd = snapshot?.storage?.osds.find((o) => o.id === ev.osdId);
+          if (osd) {
+            this.pushRecentActiveNode(osd.nodeId);
+          }
+          break;
+        }
+
         case "finished": {
           if (ev.success) {
             this.finishedWaveStart = this.realTime;
@@ -1183,6 +1200,12 @@ export class SceneAnimationState {
     const pods: RenderedPodInstance[] = [];
     if (snapshot) {
       const workloadColorById = buildWorkloadColorMap(snapshot);
+      const storageBlockedWorkloads = new Set<Id>();
+      for (const wl of snapshot.workloads) {
+        if (wl.storageBlocked) {
+          storageBlockedWorkloads.add(wl.id);
+        }
+      }
       const lerpAlpha = clamp(dt * 14, 0, 1);
 
       for (const pod of snapshot.pods) {
@@ -1228,9 +1251,14 @@ export class SceneAnimationState {
         }
 
         const evacuating = pod.phase === "evacuating";
+        const storageBlocked =
+          !inFlight &&
+          pod.phase !== "pending" &&
+          Boolean(pod.nodeId) &&
+          storageBlockedWorkloads.has(pod.workloadId);
 
         // Subtle lifecycle / bounce / evacuating / blocked-drain scale modulation
-        if (!inFlight) {
+        if (!inFlight && !storageBlocked) {
           if (evacuating) {
             const pulse = 0.5 + 0.5 * Math.sin(this.realTime * 8.5);
             scale = baseScale * (1.0 + pulse * 0.24);
@@ -1280,6 +1308,7 @@ export class SceneAnimationState {
           evacuating,
           unreachable: Boolean(pod.unreachable),
           terminating: pod.phase === "terminating",
+          storageBlocked,
         });
       }
 
@@ -1304,6 +1333,7 @@ export class SceneAnimationState {
           evacuating: false,
           unreachable: false,
           terminating: false,
+          storageBlocked: false,
         });
       }
     }

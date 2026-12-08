@@ -239,10 +239,14 @@ describe("scene/layout", () => {
     const room = computePresetCameraFraming("room", layout, snap.nodes, 16 / 9);
     const cp = computePresetCameraFraming("control-plane", layout, snap.nodes, 16 / 9);
     const workers = computePresetCameraFraming("workers", layout, snap.nodes, 16 / 9);
+    const storage = computePresetCameraFraming("storage", layout, snap.nodes, 16 / 9);
     const follow = computeNodeFollowFraming("worker-0", layout, 16 / 9)!;
 
     expect(room.position.distanceTo(room.target)).toBeGreaterThan(cp.position.distanceTo(cp.target));
     expect(cp.target.x).toBeLessThan(workers.target.x);
+    expect(storage.position.distanceTo(storage.target)).toBeLessThan(
+      room.position.distanceTo(room.target),
+    );
     expect(follow).not.toBeNull();
     expect(follow.target.x).toBeCloseTo(layout.serverById.get("worker-0")!.centerX, 1);
   });
