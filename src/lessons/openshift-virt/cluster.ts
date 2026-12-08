@@ -1,4 +1,5 @@
 import type { ClusterSpec, Id, WorkloadSpec } from "../../core/contracts";
+import { withRackNetwork } from "../../core/network";
 import { OPENSHIFT_UPGRADE_CLUSTER } from "../openshift-upgrade/cluster";
 
 /**
@@ -334,7 +335,7 @@ const VM_WORKLOADS: WorkloadSpec[] = [
 ];
 
 /** Reuses Lesson 1's bare-metal 3-rack hardware layout (cp-0..cp-2 + worker-0..worker-5). */
-export const OPENSHIFT_VIRT_CLUSTER: ClusterSpec = {
+export const OPENSHIFT_VIRT_CLUSTER: ClusterSpec = withRackNetwork({
   fromVersion: OPENSHIFT_UPGRADE_CLUSTER.fromVersion,
   toVersion: OPENSHIFT_UPGRADE_CLUSTER.toVersion,
   channel: OPENSHIFT_UPGRADE_CLUSTER.channel,
@@ -353,4 +354,4 @@ export const OPENSHIFT_VIRT_CLUSTER: ClusterSpec = {
     { id: "worker", name: "worker", maxUnavailable: 1 },
   ],
   workloads: [...CONTAINER_WORKLOADS, ...VM_WORKLOADS],
-};
+});

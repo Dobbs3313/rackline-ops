@@ -18,6 +18,7 @@ import {
   pluralize,
   resolveFollowForRun,
   resolveKeyAction,
+  resolveNetworkOverlayDefault,
   summarizeAlerts,
   summarizeBackups,
   summarizeCertificates,
@@ -1731,5 +1732,59 @@ describe("datastore quorum, backup markers, and per-host shell sessions", () => 
       launcherOutdated: true,
       sloMet: false,
     });
+  });
+});
+
+describe("network overlay toggle and keyboard shortcut", () => {
+  it("resolves N / n shortcut on run screen and defaults overlay from snapshot.network", () => {
+    const scenarios = [{ id: "happy", hotkey: "1", title: "Happy path", summary: "" }];
+    expect(
+      resolveKeyAction({
+        key: "n",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "run",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toEqual({ type: "toggle-network-overlay" });
+    expect(
+      resolveKeyAction({
+        key: "N",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "run",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toEqual({ type: "toggle-network-overlay" });
+    expect(
+      resolveKeyAction({
+        key: "n",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        screen: "title",
+        hasDecisionFocus: false,
+        isTypingTarget: false,
+        scenarios,
+      }),
+    ).toBeNull();
+
+    expect(resolveNetworkOverlayDefault(makeSnapshot())).toBe(false);
+    expect(
+      resolveNetworkOverlayDefault(
+        makeSnapshot({
+          network: { devices: [], links: [] },
+        }),
+      ),
+    ).toBe(true);
   });
 });

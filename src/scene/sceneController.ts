@@ -55,6 +55,7 @@ import {
   type ActiveMoveEndpoint,
   type CameraFraming,
   type DatacenterLayout,
+  type NetworkDevicePlacement,
   type RackPlacement,
   type ServerPlacement,
   type VmLayoutData,
@@ -65,12 +66,16 @@ import {
   createCordonTagTexture,
   createDatastoreBadgeTexture,
   createDissolveLabelTexture,
+  createDownLinkMarkerTexture,
   createFaultBadgeTexture,
   createFloorTexture,
   createFollowMarkerTexture,
   createGuestVmTileTexture,
   createHazardStripeTexture,
+  createNetworkDeviceFrontTexture,
+  createNoNetworkBadgeTexture,
   createNodePlateTexture,
+  createNodeTimerStripTexture,
   createPendingSignTexture,
   createPodTexture,
   createRackHeaderTexture,
@@ -78,24 +83,48 @@ import {
   createRewindBannerTexture,
   createServerFrontTexture,
   createStatusTagTexture,
+  createTaintBadgeTexture,
   createTrustBadgeTexture,
   createTrustLinkReasonTexture,
+  createUnreachablePodTexture,
+  createUpstreamWallTexture,
+  createVipFlagTexture,
   createVmActivityTexture,
   createVmBlockTexture,
+  createZoneModeBannerTexture,
   drawDatastoreBadge,
   drawDissolveLabel,
   drawFollowMarkerTag,
   drawGuestVmTile,
   drawHostPlate,
+  drawNetworkDeviceFront,
   drawNodePlate,
+  drawNodeTimerStrip,
   drawPendingSign,
   drawRewindBanner,
+  drawTaintBadge,
   drawTrustBadge,
   drawTrustLinkReasonLabel,
+  drawVipFlag,
   drawVmActivityTag,
   drawVmBlockPlate,
+  drawZoneModeBanner,
   type DynamicCanvasTexture,
 } from "./textures";
+import {
+  NETWORK_COLORS,
+  NetworkAnimationTracker,
+  buildCableSegments,
+  classifyNodeTimerTone,
+  computeResolvedNetworkLinks,
+  evaluatePolyline,
+  extractZoneModeBanner,
+  formatNodeTaintsSummary,
+  getBondSummaryForServer,
+  resolveNetworkDevices,
+  type ResolvedNetworkLink,
+  type UpstreamWallPlacement,
+} from "./network";
 import {
   MAX_TRUST_REASON_LABELS,
   classifyNodeTrust,
@@ -132,6 +161,10 @@ const EVAC_OUTLINE_POOL_SIZE = 32;
 const DISSOLVE_POD_POOL_SIZE = 24;
 const DISSOLVE_LABEL_POOL_SIZE = 8;
 const INITIAL_POD_CAPACITY = 256;
+const INITIAL_NETWORK_CABLE_ACTIVE_CAPACITY = 1024;
+const INITIAL_NETWORK_CABLE_DIM_CAPACITY = 512;
+const INITIAL_NETWORK_BEAD_CAPACITY = 256;
+const DOWN_LINK_MARKER_POOL_SIZE = 32;
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
 
 interface VmVisual {
@@ -203,8 +236,38 @@ interface ServerVisual {
   lastTrustBadgeKey: string;
   leaderRimGroup: THREE.Group;
   leaderRimMats: THREE.MeshBasicMaterial[];
+  noNetworkBadgeMesh: THREE.Mesh;
+  timerStripMesh: THREE.Mesh;
+  timerStripMat: THREE.MeshBasicMaterial;
+  timerStripTexture: DynamicCanvasTexture | null;
+  lastTimerStripKey: string;
+  taintBadgeMesh: THREE.Mesh;
+  taintBadgeMat: THREE.MeshBasicMaterial;
+  taintBadgeTexture: DynamicCanvasTexture | null;
+  lastTaintBadgeKey: string;
   shelfGroup: THREE.Group;
   shelfEdgeMat: THREE.MeshBasicMaterial;
+  hitMesh: THREE.Mesh;
+}
+
+interface NetworkDeviceVisual {
+  deviceId: Id;
+  placement: NetworkDevicePlacement;
+  group: THREE.Group;
+  chassisMat: THREE.MeshStandardMaterial;
+  frontTexture: DynamicCanvasTexture;
+  frontMat: THREE.MeshBasicMaterial;
+  lastDrawKey: string;
+  hitMesh: THREE.Mesh;
+}
+
+interface VipFlagVisual {
+  vipId: Id;
+  group: THREE.Group;
+  poleMat: THREE.MeshBasicMaterial;
+  flagMat: THREE.MeshBasicMaterial;
+  flagTexture: DynamicCanvasTexture;
+  lastFlagKey: string;
   hitMesh: THREE.Mesh;
 }
 
@@ -274,10 +337,15 @@ export interface SceneOptions {
   onUserCameraInteract?: () => void;
 }
 
+export interface ExtendedSceneController extends SceneController {
+  /** Toggle visibility of the 3D rack/cable network overlay. */
+  setNetworkOverlay(on: boolean): void;
+}
+
 export function createScene(
   container: HTMLElement,
   options?: SceneOptions,
-): SceneController {
+): ExtendedSceneController {
   const wrapper = document.createElement("div");
   wrapper.style.position = "relative";
   wrapper.style.width = "100%";
@@ -373,7 +441,10 @@ export function createScene(
   const cordonTagTex = createCordonTagTexture(anisotropy);
   const hazardStripeTex = createHazardStripeTexture(anisotropy);
   const faultBadgeTex = createFaultBadgeTexture(anisotropy);
+  const noNetworkBadgeTex = createNoNetworkBadgeTexture(anisotropy);
+  const downLinkMarkerTex = createDownLinkMarkerTexture(anisotropy);
   const podTex = createPodTexture(anisotropy);
+  const unreachablePodTex = createUnreachablePodTexture(anisotropy);
 
   const writingOsTagTex = createStatusTagTexture(
     "WRITING OS",
@@ -558,6 +629,44 @@ export function createScene(
   let podInstancedMesh = createPodInstancedMesh(podGeo, podMat, podCapacity);
   scene.add(podInstancedMesh);
 
+  // Ghosted hatched unreachable pods (with "?" marker) + fading outline terminating pods
+  const unreachablePodMat = new THREE.MeshStandardMaterial({
+    color: "#ffffff",
+    map: unreachablePodTex,
+    roughness: 0.45,
+    metalness: 0.08,
+    transparent: true,
+    opacity: 0.78,
+  });
+  let unreachablePodMesh = createPodInstancedMesh(podGeo, unreachablePodMat, podCapacity);
+  unreachablePodMesh.renderOrder = 8;
+  scene.add(unreachablePodMesh);
+
+  const terminatingPodMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.24,
+    depthWrite: false,
+  });
+  let terminatingPodMesh = createPodInstancedMesh(podGeo, terminatingPodMat, podCapacity);
+  terminatingPodMesh.renderOrder = 9;
+  scene.add(terminatingPodMesh);
+
+  const terminatingCageGeo = createWireframeBoxGeometry(POD_SIZE * 1.12, POD_SIZE * 0.11);
+  const terminatingCageMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.76,
+    depthWrite: false,
+  });
+  let terminatingCageMesh = createPodInstancedMesh(
+    terminatingCageGeo,
+    terminatingCageMat,
+    podCapacity,
+  );
+  terminatingCageMesh.renderOrder = 10;
+  scene.add(terminatingCageMesh);
+
   // Thick 3D tubular flight arc pool (instanced cylinders + nose spheres so arcs stay bold in room view)
   const arcSegmentGeo = new THREE.CylinderGeometry(1, 1, 1, 8, 1);
   const flightHeadGeo = new THREE.SphereGeometry(1, 8, 6);
@@ -683,6 +792,107 @@ export function createScene(
   const trustLinkGroup = new THREE.Group();
   trustLinkGroup.visible = false;
   scene.add(trustLinkGroup);
+
+  // Network cable overlay layer (hidden and zero-cost when overlay is off)
+  const networkOverlayGroup = new THREE.Group();
+  networkOverlayGroup.visible = false;
+  scene.add(networkOverlayGroup);
+
+  const networkCableGeo = new THREE.CylinderGeometry(1, 1, 1, 6, 1);
+  const networkBeadGeo = new THREE.SphereGeometry(1, 6, 5);
+  const networkCableActiveMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.94,
+    depthWrite: false,
+  });
+  const networkCableDimMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.40,
+    depthWrite: false,
+  });
+  const networkBeadMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.96,
+    depthWrite: false,
+  });
+
+  let networkCableActiveCapacity = INITIAL_NETWORK_CABLE_ACTIVE_CAPACITY;
+  let networkCableDimCapacity = INITIAL_NETWORK_CABLE_DIM_CAPACITY;
+  let networkBeadCapacity = INITIAL_NETWORK_BEAD_CAPACITY;
+  let networkCableActiveMesh = createDynamicInstancedMesh(
+    networkCableGeo,
+    networkCableActiveMat,
+    networkCableActiveCapacity,
+    13,
+  );
+  let networkCableDimMesh = createDynamicInstancedMesh(
+    networkCableGeo,
+    networkCableDimMat,
+    networkCableDimCapacity,
+    11,
+  );
+  let networkBeadMesh = createDynamicInstancedMesh(
+    networkBeadGeo,
+    networkBeadMat,
+    networkBeadCapacity,
+    16,
+  );
+  networkOverlayGroup.add(
+    networkCableDimMesh,
+    networkCableActiveMesh,
+    networkBeadMesh,
+  );
+
+  const downLinkMarkerMat = new THREE.SpriteMaterial({
+    map: downLinkMarkerTex,
+    transparent: true,
+    depthTest: false,
+  });
+  const downLinkMarkerPool: THREE.Sprite[] = [];
+  for (let i = 0; i < DOWN_LINK_MARKER_POOL_SIZE; i++) {
+    const sprite = new THREE.Sprite(downLinkMarkerMat);
+    sprite.scale.set(0.24, 0.24, 1);
+    sprite.renderOrder = 30;
+    sprite.visible = false;
+    networkOverlayGroup.add(sprite);
+    downLinkMarkerPool.push(sprite);
+  }
+
+  // "Upstream network" wall termination plate inside networkOverlayGroup
+  const upstreamGroup = new THREE.Group();
+  upstreamGroup.visible = false;
+  networkOverlayGroup.add(upstreamGroup);
+  const upstreamPlateGeo = new THREE.PlaneGeometry(1.16, 0.435);
+  const upstreamPlateMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+  });
+  const upstreamPlateMesh = new THREE.Mesh(upstreamPlateGeo, upstreamPlateMat);
+  upstreamPlateMesh.renderOrder = 14;
+  upstreamGroup.add(upstreamPlateMesh);
+  let upstreamWallTex: THREE.CanvasTexture | null = null;
+  let lastUpstreamLabel = "";
+
+  // VIP flags layer (API VIP / Ingress VIP; hidden and zero-cost unless snapshot.network?.vips is present)
+  const vipLayerGroup = new THREE.Group();
+  vipLayerGroup.visible = false;
+  scene.add(vipLayerGroup);
+
+  // Floating 3D zone-mode banner ("EVICTIONS PAUSED" in PartialDisruption / FullDisruption)
+  const zoneModeBannerGeo = new THREE.PlaneGeometry(3.45, 0.585);
+  const zoneModeBannerMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    opacity: 0.98,
+    depthTest: false,
+  });
+  const zoneModeBannerMesh = new THREE.Mesh(zoneModeBannerGeo, zoneModeBannerMat);
+  zoneModeBannerMesh.renderOrder = 36;
+  zoneModeBannerMesh.visible = false;
+  scene.add(zoneModeBannerMesh);
+  let zoneModeBannerTexture: DynamicCanvasTexture | null = null;
+  let lastZoneModeBannerKey = "";
 
   const trustQuietHubMat = new THREE.MeshBasicMaterial({
     color: "#ffffff",
@@ -837,6 +1047,7 @@ export function createScene(
   // Dynamic state
   const anim = new SceneAnimationState();
   const guestVmTracker = new GuestVmAnimationTracker();
+  const networkTracker = new NetworkAnimationTracker();
   let currentSnapshot: ClusterSnapshot | null = null;
   let currentLayout: DatacenterLayout | null = null;
   let currentVmLayout: VmLayoutData | null = null;
@@ -849,12 +1060,20 @@ export function createScene(
 
   const rackVisuals = new Map<Id, RackVisual>();
   const serverVisuals = new Map<Id, ServerVisual>();
+  const networkDeviceVisuals = new Map<Id, NetworkDeviceVisual>();
+  const vipFlagVisuals = new Map<Id, VipFlagVisual>();
   const vmVisuals = new Map<Id, VmVisual>();
   const guestVmTileMeshes = new Map<string, GuestVmTileMesh>();
   const guestVmStateByKey = new Map<string, GuestVmTileVisualState>();
   const disposableTopologyObjects: { dispose: () => void }[] = [];
   const disposableVmObjects: { dispose: () => void }[] = [];
   const disposableGuestShelfObjects: { dispose: () => void }[] = [];
+
+  let networkOverlayOn = false;
+  let networkOverlayExplicit = false;
+  let resolvedNetworkLinksCache: ResolvedNetworkLink[] = [];
+  let upstreamWallCache: UpstreamWallPlacement | null = null;
+  let lastNetworkLinksKey = "";
 
   let activePreset: CameraPreset = "room";
   let hasFramedInitial = false;
@@ -981,10 +1200,82 @@ export function createScene(
           ? `on ${podState.nodeId}`
           : "Pending";
       const phaseLabel = podState?.phase ?? "running";
+      const unreachSuffix = podState?.unreachable ? " · unreachable" : "";
       const reasonSuffix = podState?.reason ? ` · ${podState.reason}` : "";
-      const text = `${wl?.name ?? hitPod.workloadId} (${hitPod.podId}) · ${phaseLabel} · ${locLabel}${reasonSuffix}`;
+      const text = `${wl?.name ?? hitPod.workloadId} (${hitPod.podId}) · ${phaseLabel}${unreachSuffix} · ${locLabel}${reasonSuffix}`;
       showTooltip(text, hitPod.colorHex, localX, localY);
       return;
+    }
+
+    // Check VIP flags next if present
+    if (vipFlagVisuals.size > 0 && vipLayerGroup.visible) {
+      const vipHitMeshes: THREE.Object3D[] = [];
+      for (const vf of vipFlagVisuals.values()) {
+        if (vf.group.visible) vipHitMeshes.push(vf.hitMesh);
+      }
+      if (vipHitMeshes.length > 0) {
+        const vipHits = raycaster.intersectObjects(vipHitMeshes, false);
+        if (vipHits.length > 0) {
+          const vipId = vipHits[0]!.object.userData["vipId"] as Id | undefined;
+          const vip = vipId
+            ? currentSnapshot.network?.vips?.find((v) => v.id === vipId)
+            : undefined;
+          if (vip) {
+            const holderNode = vip.holderNodeId
+              ? currentSnapshot.nodes.find((n) => n.id === vip.holderNodeId)
+              : undefined;
+            const statusText = !holderNode
+              ? "no eligible node"
+              : holderNode.unreachable
+                ? `on ${holderNode.name} (unreachable)`
+                : `on ${holderNode.name}`;
+            const accent =
+              !holderNode || holderNode.unreachable
+                ? NETWORK_COLORS.vipOffline
+                : /api/i.test(vip.name)
+                  ? NETWORK_COLORS.apiVip
+                  : NETWORK_COLORS.ingressVip;
+            showTooltip(`${vip.name} · ${statusText}`, accent, localX, localY);
+            return;
+          }
+        }
+      }
+    }
+
+    // Check rack-mounted switches & routers
+    if (networkDeviceVisuals.size > 0) {
+      const devHitMeshes: THREE.Object3D[] = [];
+      for (const dv of networkDeviceVisuals.values()) {
+        devHitMeshes.push(dv.hitMesh);
+      }
+      const devHits = raycaster.intersectObjects(devHitMeshes, false);
+      if (devHits.length > 0) {
+        const devId = devHits[0]!.object.userData["networkDeviceId"] as Id | undefined;
+        const devLayout = devId
+          ? currentSnapshot.datacenter.networkDevices?.find((d) => d.id === devId)
+          : undefined;
+        if (devLayout) {
+          const devState = currentSnapshot.network?.devices.find((d) => d.id === devId);
+          const status = devState?.status ?? "up";
+          const fwSuffix = devState?.firmware ? ` · v${devState.firmware}` : "";
+          const actSuffix = devState?.activity ? ` · ${devState.activity}` : "";
+          const accent =
+            status === "down"
+              ? NETWORK_COLORS.statusDown
+              : status === "rebooting"
+                ? NETWORK_COLORS.statusRebooting
+                : status === "upgrading"
+                  ? NETWORK_COLORS.statusUpgrading
+                  : NETWORK_COLORS.rackNetAccent;
+          showTooltip(
+            `${devLayout.name} · ${devLayout.model} · ${status}${fwSuffix}${actSuffix}`,
+            accent,
+            localX,
+            localY,
+          );
+          return;
+        }
+      }
     }
 
     // Check VM blocks next (they sit in front of host servers)
@@ -1080,8 +1371,29 @@ export function createScene(
                 trustInfo.leafSignerName ? ` · Leaf: ${trustInfo.leafSignerName}` : ""
               }`
             : "";
-          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle}${activitySuffix}${dsSuffix}${trustSuffix} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
-          showTooltip(text, trustInfo ? trustInfo.accentHex : badgeColor, localX, localY);
+          const readySuffix =
+            bareMetalNode.readyCondition && bareMetalNode.readyCondition !== "True"
+              ? ` · Ready=${bareMetalNode.readyCondition}`
+              : "";
+          const unreachSuffix = bareMetalNode.unreachable ? " · no network" : "";
+          const taintSummary = formatNodeTaintsSummary(bareMetalNode.taints);
+          const taintSuffix = taintSummary ? ` · taint: ${taintSummary}` : "";
+          const bondSummary = getBondSummaryForServer(
+            currentSnapshot.network?.bonds,
+            bareMetalNode.id,
+          );
+          const bondSuffix = bondSummary ? ` · ${bondSummary}` : "";
+          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle}${readySuffix}${unreachSuffix}${taintSuffix}${bondSuffix}${activitySuffix}${dsSuffix}${trustSuffix} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
+          showTooltip(
+            text,
+            bareMetalNode.unreachable
+              ? STATUS_COLORS.failed
+              : trustInfo
+                ? trustInfo.accentHex
+                : badgeColor,
+            localX,
+            localY,
+          );
           return;
         }
         const srv = currentSnapshot.datacenter.servers.find(
@@ -1199,11 +1511,34 @@ export function createScene(
     for (const slot of trustReasonLabelPool) {
       slot.sprite.visible = false;
     }
+    resolvedNetworkLinksCache = [];
+    upstreamWallCache = null;
+    lastNetworkLinksKey = "";
+    networkCableActiveMesh.count = 0;
+    networkCableDimMesh.count = 0;
+    networkBeadMesh.count = 0;
+    upstreamGroup.visible = false;
+    for (const sprite of downLinkMarkerPool) {
+      sprite.visible = false;
+    }
+    for (const vf of vipFlagVisuals.values()) {
+      disposeVipFlagVisual(vf);
+      vipLayerGroup.remove(vf.group);
+    }
+    vipFlagVisuals.clear();
+    vipLayerGroup.visible = false;
+    zoneModeBannerMesh.visible = false;
+    for (const dv of networkDeviceVisuals.values()) {
+      dv.frontTexture.texture.dispose();
+    }
+    networkDeviceVisuals.clear();
     for (const sv of serverVisuals.values()) {
       sv.plateTexture.texture.dispose();
       sv.followMarkerTexture.texture.dispose();
       sv.datastoreBadgeTexture.texture.dispose();
       sv.trustBadgeTexture?.texture.dispose();
+      sv.timerStripTexture?.texture.dispose();
+      sv.taintBadgeTexture?.texture.dispose();
     }
     for (const rv of rackVisuals.values()) {
       rv.headerTex?.dispose();
@@ -1316,7 +1651,10 @@ export function createScene(
     currentLayout = computeDatacenterLayout(
       snapshot.datacenter.racks,
       snapshot.datacenter.servers,
-      { hasVms },
+      {
+        hasVms,
+        networkDevices: snapshot.datacenter.networkDevices,
+      },
     );
 
     // Position Pending area, supporting pedestal, and aisle strip
@@ -1410,6 +1748,7 @@ export function createScene(
           cordonTagTex,
           hazardStripeTex,
           faultBadgeTex,
+          noNetworkBadgeTex,
           writingOsTagTex,
           postTagTex,
           rebootTagTex,
@@ -1420,6 +1759,17 @@ export function createScene(
       );
       rackGroup.add(sv.group);
       serverVisuals.set(sp.server.id, sv);
+    }
+
+    // Build rack-mounted switches & routers
+    for (const nd of currentLayout.networkDevices) {
+      const dv = createNetworkDeviceVisual(
+        nd,
+        anisotropy,
+        disposableTopologyObjects,
+      );
+      rackGroup.add(dv.group);
+      networkDeviceVisuals.set(nd.device.id, dv);
     }
   }
 
@@ -1533,6 +1883,9 @@ export function createScene(
         sv.datastoreBadgeMesh.visible = false;
         sv.trustBadgeMesh.visible = false;
         sv.leaderRimGroup.visible = false;
+        sv.noNetworkBadgeMesh.visible = false;
+        sv.timerStripMesh.visible = false;
+        sv.taintBadgeMesh.visible = false;
         continue;
       }
 
@@ -1547,7 +1900,7 @@ export function createScene(
         snapshot.toVersion,
       );
       const plateName = sv.placement.server.name ?? node.name;
-      const plateKey = `${plateName}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}|${node.power}`;
+      const plateKey = `${plateName}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}|${node.power}|${node.readyCondition ?? ""}`;
       if (sv.lastPlateKey !== plateKey) {
         sv.lastPlateKey = plateKey;
         drawNodePlate(
@@ -1557,6 +1910,7 @@ export function createScene(
           isNew,
           node.lifecycle,
           node.power,
+          node.readyCondition,
         );
       }
 
@@ -1580,6 +1934,7 @@ export function createScene(
       const isOff = node.power === "off" || node.lifecycle === "rebooting";
       const isPost = node.power === "post" || node.lifecycle === "post";
       const isFailed = isNodeFailedState(node);
+      const isUnreachable = Boolean(node.unreachable);
       const isUpdating = node.lifecycle === "updating";
       const cordoned = isNodeCordoned(node);
 
@@ -1724,7 +2079,61 @@ export function createScene(
         sv.faultBadgeMesh.scale.set(faultScale, faultScale, 1);
       }
 
-      // Perimeter outline (Failed red > Cordon amber > Re-provisioning cyan/blue > Version/Ready green flash > Move highlight > Rewind pulse)
+      // Cut-off server "NO NETWORK" badge
+      sv.noNetworkBadgeMesh.visible = isUnreachable && !isFailed;
+      if (sv.noNetworkBadgeMesh.visible) {
+        const pulse = 1 + 0.035 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.5));
+        sv.noNetworkBadgeMesh.scale.set(pulse, pulse, 1);
+      }
+
+      // Per-node countdown timer strip above a cut-off server (e.g. "NotReady in 40 s")
+      const timerText = isUnreachable ? node.activity?.trim() ?? "" : "";
+      if (timerText) {
+        if (!sv.timerStripTexture) {
+          sv.timerStripTexture = createNodeTimerStripTexture(anisotropy);
+          sv.timerStripMat.map = sv.timerStripTexture.texture;
+          sv.timerStripMat.needsUpdate = true;
+        }
+        const tone = classifyNodeTimerTone(timerText);
+        const timerKey = `${timerText}|${tone}`;
+        if (sv.lastTimerStripKey !== timerKey) {
+          sv.lastTimerStripKey = timerKey;
+          drawNodeTimerStrip(sv.timerStripTexture, timerText, tone);
+        }
+        sv.timerStripMesh.visible = true;
+        sv.timerStripMesh.position.set(
+          -0.14,
+          sv.placement.chassisHeight * 0.5 + (cordoned ? 0.25 : 0.145),
+          sv.placement.frontZ + 0.072,
+        );
+      } else {
+        sv.timerStripMesh.visible = false;
+      }
+
+      // Node taint badge (e.g. "unreachable:NoSchedule" / "unreachable (NoSchedule, NoExecute)")
+      const taintSummary = formatNodeTaintsSummary(node.taints);
+      if (taintSummary) {
+        if (!sv.taintBadgeTexture) {
+          sv.taintBadgeTexture = createTaintBadgeTexture(anisotropy);
+          sv.taintBadgeMat.map = sv.taintBadgeTexture.texture;
+          sv.taintBadgeMat.needsUpdate = true;
+        }
+        if (sv.lastTaintBadgeKey !== taintSummary) {
+          sv.lastTaintBadgeKey = taintSummary;
+          drawTaintBadge(sv.taintBadgeTexture, taintSummary);
+        }
+        sv.taintBadgeMesh.visible = true;
+        const yBelow = dsMember ? -0.28 : -0.095;
+        sv.taintBadgeMesh.position.set(
+          0.18,
+          -sv.placement.chassisHeight * 0.5 + yBelow,
+          sv.placement.frontZ + 0.058,
+        );
+      } else {
+        sv.taintBadgeMesh.visible = false;
+      }
+
+      // Perimeter outline (Failed red > Unreachable orange-red > Cordon amber > Re-provisioning cyan/blue > Version/Ready green flash > Move highlight > Rewind pulse)
       const moveHl = anim.getNodeMoveHighlight(serverId);
       if (isFailed) {
         sv.outlineGroup.visible = true;
@@ -1732,6 +2141,18 @@ export function createScene(
         const col = new THREE.Color(STATUS_COLORS.failed).lerp(
           new THREE.Color("#7f1d1d"),
           1 - pulse,
+        );
+        for (const m of sv.outlineMats) {
+          m.map = null;
+          m.color.copy(col);
+          m.needsUpdate = true;
+        }
+      } else if (isUnreachable) {
+        sv.outlineGroup.visible = true;
+        const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.5);
+        const col = new THREE.Color("#f97316").lerp(
+          new THREE.Color(STATUS_COLORS.failed),
+          0.45 + 0.45 * pulse,
         );
         for (const m of sv.outlineMats) {
           m.map = null;
@@ -1886,7 +2307,7 @@ export function createScene(
       }
 
       // Status micro-tag (re-provisioning stages without bezel progress bar, or standard Lesson 1-3 POST/REBOOTING/STARTING)
-      if (showProgress) {
+      if (showProgress || isUnreachable) {
         sv.statusTagMesh.visible = false;
       } else if (provisionStage === "powered-off") {
         sv.statusTagMesh.visible = true;
@@ -2024,7 +2445,7 @@ export function createScene(
 
       // Pod shelf accent edge
       const rackWave = anim.getFinishedWaveIntensity(sv.placement.centerX);
-      if (isFailed) {
+      if (isFailed || isUnreachable) {
         sv.shelfEdgeMat.color.set(STATUS_COLORS.failed);
       } else if (restoreWave > 0.05) {
         sv.shelfEdgeMat.color
@@ -2364,11 +2785,24 @@ export function createScene(
   function ensurePodCapacity(needed: number): void {
     if (needed <= podCapacity) return;
     const nextCapacity = Math.max(needed * 2, podCapacity * 2);
-    scene.remove(podInstancedMesh);
+    scene.remove(podInstancedMesh, unreachablePodMesh, terminatingPodMesh, terminatingCageMesh);
     podInstancedMesh.dispose();
+    unreachablePodMesh.dispose();
+    terminatingPodMesh.dispose();
+    terminatingCageMesh.dispose();
     podCapacity = nextCapacity;
     podInstancedMesh = createPodInstancedMesh(podGeo, podMat, podCapacity);
-    scene.add(podInstancedMesh);
+    unreachablePodMesh = createPodInstancedMesh(podGeo, unreachablePodMat, podCapacity);
+    unreachablePodMesh.renderOrder = 8;
+    terminatingPodMesh = createPodInstancedMesh(podGeo, terminatingPodMat, podCapacity);
+    terminatingPodMesh.renderOrder = 9;
+    terminatingCageMesh = createPodInstancedMesh(
+      terminatingCageGeo,
+      terminatingCageMat,
+      podCapacity,
+    );
+    terminatingCageMesh.renderOrder = 10;
+    scene.add(podInstancedMesh, unreachablePodMesh, terminatingPodMesh, terminatingCageMesh);
   }
 
   const dummyObj = new THREE.Object3D();
@@ -2388,32 +2822,89 @@ export function createScene(
     ensurePodCapacity(pods.length);
 
     const evacPods: RenderedPodInstance[] = [];
+    let normalIdx = 0;
+    let unreachableIdx = 0;
+    let terminatingIdx = 0;
+    const realTime = anim.getRealTime();
+    const termPulse = 0.5 + 0.5 * Math.sin(realTime * 5.2);
+
     for (let i = 0; i < pods.length; i++) {
       const pod = pods[i]!;
       dummyObj.position.copy(pod.position);
       dummyObj.scale.setScalar(pod.scale);
       if (pod.inFlight) {
-        dummyObj.rotation.set(0.25, anim.getRealTime() * 2.2, 0.15);
+        dummyObj.rotation.set(0.25, realTime * 2.2, 0.15);
       } else {
         dummyObj.rotation.set(0, 0, 0);
       }
       dummyObj.updateMatrix();
-      podInstancedMesh.setMatrixAt(i, dummyObj.matrix);
+
+      if (!pod.inFlight && pod.terminating) {
+        // Fading outline + ghost cube staying on the cut-off node until it returns
+        terminatingPodMesh.setMatrixAt(terminatingIdx, dummyObj.matrix);
+        tempColor.set(pod.colorHex).lerp(new THREE.Color("#94a3b8"), 0.45);
+        terminatingPodMesh.setColorAt(terminatingIdx, tempColor);
+
+        dummyObj.scale.setScalar(pod.scale * (0.98 + 0.06 * termPulse));
+        dummyObj.updateMatrix();
+        terminatingCageMesh.setMatrixAt(terminatingIdx, dummyObj.matrix);
+        tempColor
+          .set(pod.colorHex)
+          .lerp(new THREE.Color("#fecaca"), 0.35 + 0.3 * termPulse);
+        terminatingCageMesh.setColorAt(terminatingIdx, tempColor);
+        terminatingIdx++;
+        continue;
+      }
+
+      if (!pod.inFlight && pod.unreachable) {
+        // Hatched ghosted cube with "?" marker (still running on cut-off server, unreachable)
+        unreachablePodMesh.setMatrixAt(unreachableIdx, dummyObj.matrix);
+        tempColor.set(pod.colorHex).lerp(new THREE.Color("#cbd5e1"), 0.36);
+        unreachablePodMesh.setColorAt(unreachableIdx, tempColor);
+        unreachableIdx++;
+        continue;
+      }
+
+      podInstancedMesh.setMatrixAt(normalIdx, dummyObj.matrix);
 
       tempColor.set(pod.colorHex);
       if (pod.evacuating) {
-        const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 8.5);
+        const pulse = 0.5 + 0.5 * Math.sin(realTime * 8.5);
         tempColor.lerp(new THREE.Color("#ffffff"), 0.25 + 0.35 * pulse);
         evacPods.push(pod);
       } else if (pod.highlighted) {
         tempColor.lerp(new THREE.Color("#ffffff"), 0.25);
       }
-      podInstancedMesh.setColorAt(i, tempColor);
+      podInstancedMesh.setColorAt(normalIdx, tempColor);
+      normalIdx++;
     }
-    podInstancedMesh.count = pods.length;
+    podInstancedMesh.count = normalIdx;
     podInstancedMesh.instanceMatrix.needsUpdate = true;
     if (podInstancedMesh.instanceColor) {
       podInstancedMesh.instanceColor.needsUpdate = true;
+    }
+
+    unreachablePodMesh.count = unreachableIdx;
+    if (unreachableIdx > 0) {
+      unreachablePodMesh.instanceMatrix.needsUpdate = true;
+      if (unreachablePodMesh.instanceColor) {
+        unreachablePodMesh.instanceColor.needsUpdate = true;
+      }
+    }
+
+    terminatingPodMesh.count = terminatingIdx;
+    terminatingCageMesh.count = terminatingIdx;
+    if (terminatingIdx > 0) {
+      terminatingPodMesh.instanceMatrix.needsUpdate = true;
+      terminatingCageMesh.instanceMatrix.needsUpdate = true;
+      if (terminatingPodMesh.instanceColor) {
+        terminatingPodMesh.instanceColor.needsUpdate = true;
+      }
+      if (terminatingCageMesh.instanceColor) {
+        terminatingCageMesh.instanceColor.needsUpdate = true;
+      }
+      terminatingPodMat.opacity = 0.14 + 0.16 * termPulse;
+      terminatingCageMat.opacity = 0.42 + 0.42 * termPulse;
     }
 
     // Thick 3D pulsing outline cages around "evacuating" pods until removed
@@ -3291,6 +3782,357 @@ export function createScene(
     renderMigrationBeams(frame.beams);
   }
 
+  function ensureNetworkCableCapacities(
+    neededActive: number,
+    neededDim: number,
+    neededBeads: number,
+  ): void {
+    if (neededActive > networkCableActiveCapacity) {
+      const next = Math.max(neededActive * 2, networkCableActiveCapacity * 2);
+      networkOverlayGroup.remove(networkCableActiveMesh);
+      networkCableActiveMesh.dispose();
+      networkCableActiveCapacity = next;
+      networkCableActiveMesh = createDynamicInstancedMesh(
+        networkCableGeo,
+        networkCableActiveMat,
+        networkCableActiveCapacity,
+        13,
+      );
+      networkOverlayGroup.add(networkCableActiveMesh);
+    }
+    if (neededDim > networkCableDimCapacity) {
+      const next = Math.max(neededDim * 2, networkCableDimCapacity * 2);
+      networkOverlayGroup.remove(networkCableDimMesh);
+      networkCableDimMesh.dispose();
+      networkCableDimCapacity = next;
+      networkCableDimMesh = createDynamicInstancedMesh(
+        networkCableGeo,
+        networkCableDimMat,
+        networkCableDimCapacity,
+        11,
+      );
+      networkOverlayGroup.add(networkCableDimMesh);
+    }
+    if (neededBeads > networkBeadCapacity) {
+      const next = Math.max(neededBeads * 2, networkBeadCapacity * 2);
+      networkOverlayGroup.remove(networkBeadMesh);
+      networkBeadMesh.dispose();
+      networkBeadCapacity = next;
+      networkBeadMesh = createDynamicInstancedMesh(
+        networkBeadGeo,
+        networkBeadMat,
+        networkBeadCapacity,
+        16,
+      );
+      networkOverlayGroup.add(networkBeadMesh);
+    }
+  }
+
+  function applyNetworkDevices(snapshot: ClusterSnapshot): void {
+    if (!currentLayout || networkDeviceVisuals.size === 0) return;
+    const recoveryMap = networkTracker.getDeviceRecoveryMap();
+    const resolved = resolveNetworkDevices(snapshot, currentLayout, recoveryMap);
+    // ~4 Hz gentle port LED traffic blink cadence (low CPU, crisp visual motion)
+    const blinkStep = Math.floor(networkTracker.getRealTime() * 4);
+
+    for (const dev of resolved) {
+      const dv = networkDeviceVisuals.get(dev.placement.device.id);
+      if (!dv) continue;
+
+      const progPct = Math.round(dev.progress * 100);
+      const recPct = Math.round(dev.recoveryFraction * 20);
+      const portSig = dev.portStates.map((s) => (s === "up" ? "1" : s === "flapping" ? "F" : "0")).join("");
+      const drawKey = `${dev.status}|${dev.firmware}|${progPct}|${dev.activity}|${recPct}|${portSig}|${blinkStep % 20}`;
+      if (dv.lastDrawKey !== drawKey) {
+        dv.lastDrawKey = drawKey;
+        drawNetworkDeviceFront(dv.frontTexture, dev, blinkStep);
+      }
+
+      if (dev.status === "down") {
+        dv.chassisMat.color.set("#1f0c10");
+      } else if (dev.status === "rebooting") {
+        dv.chassisMat.color.set("#19140a");
+      } else if (dev.status === "upgrading") {
+        dv.chassisMat.color.set("#0e1c2b");
+      } else {
+        dv.chassisMat.color.set(
+          dev.placement.device.kind === "router"
+            ? NETWORK_COLORS.routerChassis
+            : NETWORK_COLORS.switchChassis,
+        );
+      }
+    }
+  }
+
+  function refreshNetworkLinksCache(snapshot: ClusterSnapshot): void {
+    const links = snapshot.datacenter.networkLinks;
+    if (!links || links.length === 0 || !currentLayout) {
+      resolvedNetworkLinksCache = [];
+      upstreamWallCache = null;
+      lastNetworkLinksKey = "";
+      return;
+    }
+    const netStatesPart = snapshot.network
+      ? snapshot.network.links
+          .map(
+            (l) =>
+              `${l.id}:${l.status}:${l.flapping ? "F" : ""}:${l.active === false ? "S" : "A"}`,
+          )
+          .join(";")
+      : "ALL_UP";
+    const key = `${currentTopologyKey}|${links.length}|${netStatesPart}`;
+    if (key === lastNetworkLinksKey) return;
+    lastNetworkLinksKey = key;
+
+    const computed = computeResolvedNetworkLinks(snapshot, currentLayout);
+    resolvedNetworkLinksCache = computed.links;
+    upstreamWallCache = computed.upstream;
+  }
+
+  const tempNetColor = new THREE.Color();
+
+  function renderNetworkOverlay(): void {
+    if (!networkOverlayOn || resolvedNetworkLinksCache.length === 0) {
+      networkOverlayGroup.visible = false;
+      return;
+    }
+    networkOverlayGroup.visible = true;
+
+    // Upstream network wall plate
+    if (upstreamWallCache) {
+      upstreamGroup.visible = true;
+      upstreamGroup.position.copy(upstreamWallCache.position);
+      if (lastUpstreamLabel !== upstreamWallCache.label) {
+        lastUpstreamLabel = upstreamWallCache.label;
+        upstreamWallTex?.dispose();
+        upstreamWallTex = createUpstreamWallTexture(upstreamWallCache.label, anisotropy);
+        upstreamPlateMat.map = upstreamWallTex;
+        upstreamPlateMat.needsUpdate = true;
+      }
+    } else {
+      upstreamGroup.visible = false;
+    }
+
+    // Count required instances first so capacity grows cleanly if needed
+    const allSegments: {
+      link: ResolvedNetworkLink;
+      segs: ReturnType<typeof buildCableSegments>;
+      isDim: boolean;
+    }[] = [];
+    let neededActive = 0;
+    let neededDim = 0;
+    let neededBeads = 0;
+
+    for (const link of resolvedNetworkLinksCache) {
+      const segs = buildCableSegments(link);
+      const isDim = link.opacity < 0.65;
+      if (isDim) {
+        neededDim += segs.length;
+      } else {
+        neededActive += segs.length;
+      }
+      if (link.showBeads) {
+        neededBeads += link.layout.role === "uplink" ? 2 : 1;
+      }
+      allSegments.push({ link, segs, isDim });
+    }
+    ensureNetworkCableCapacities(neededActive, neededDim, neededBeads);
+
+    const realTime = networkTracker.getRealTime();
+    const downPulse = 0.5 + 0.5 * Math.sin(realTime * 7.2);
+    const flapOn = Math.floor(realTime * 6) % 2 === 0;
+    const speedScale = clamp(
+      0.55 + 0.16 * Math.log10(Math.max(1, playbackSpeed)),
+      0.55,
+      1.05,
+    );
+
+    let activeIdx = 0;
+    let dimIdx = 0;
+    let beadIdx = 0;
+    let downMarkerIdx = 0;
+
+    for (let i = 0; i < allSegments.length; i++) {
+      const { link, segs, isDim } = allSegments[i]!;
+      const failoverFlash = networkTracker.getLinkFailoverFlash(link.layout.id);
+      const targetMesh = isDim ? networkCableDimMesh : networkCableActiveMesh;
+
+      tempNetColor.set(link.colorHex);
+      let radius = link.radius;
+      if (link.status === "down") {
+        tempNetColor.lerp(new THREE.Color("#fecaca"), 0.22 * downPulse);
+        radius *= 0.94 + 0.18 * downPulse;
+      } else if (link.flapping) {
+        tempNetColor.set(flapOn ? NETWORK_COLORS.flappingCable : "#78350f");
+      } else if (failoverFlash > 0.02) {
+        tempNetColor.lerp(new THREE.Color("#ffffff"), 0.45 * failoverFlash);
+        radius *= 1 + 0.35 * failoverFlash;
+      }
+
+      for (const seg of segs) {
+        tempArcDir.subVectors(seg.end, seg.start);
+        const segLen = tempArcDir.length();
+        if (segLen < 1e-4) continue;
+
+        tempArcMid.addVectors(seg.start, seg.end).multiplyScalar(0.5);
+        tempArcDir.divideScalar(segLen);
+        tempArcQuat.setFromUnitVectors(UP_AXIS, tempArcDir);
+        tempScaleVec.set(radius, segLen + radius * 0.4, radius);
+        tempMatrix.compose(tempArcMid, tempArcQuat, tempScaleVec);
+
+        const writeIdx = isDim ? dimIdx++ : activeIdx++;
+        targetMesh.setMatrixAt(writeIdx, tempMatrix);
+        targetMesh.setColorAt(writeIdx, tempNetColor);
+      }
+
+      // Animated traffic beads along active links
+      if (link.showBeads) {
+        const beadsForLink = link.layout.role === "uplink" ? 2 : 1;
+        for (let b = 0; b < beadsForLink && beadIdx < networkBeadCapacity; b++) {
+          const tBead =
+            (realTime * link.beadSpeed * speedScale + b / beadsForLink + i * 0.17) % 1;
+          evaluatePolyline(
+            link.points,
+            link.cumulativeLengths,
+            link.totalLength,
+            tBead,
+            tempArcVec,
+          );
+          dummyObj.position.copy(tempArcVec);
+          dummyObj.rotation.set(0, 0, 0);
+          dummyObj.scale.setScalar(radius * (2.05 + failoverFlash * 0.65));
+          dummyObj.updateMatrix();
+          networkBeadMesh.setMatrixAt(beadIdx, dummyObj.matrix);
+          tempHighlightColor
+            .set(link.colorHex)
+            .lerp(new THREE.Color("#ffffff"), 0.52);
+          networkBeadMesh.setColorAt(beadIdx, tempHighlightColor);
+          beadIdx++;
+        }
+      }
+
+      // Red X marker where a down link meets the server (or switch midpoint)
+      if (link.status === "down" && downMarkerIdx < downLinkMarkerPool.length) {
+        const sprite = downLinkMarkerPool[downMarkerIdx++]!;
+        sprite.visible = true;
+        sprite.position.copy(link.downMarkerPos);
+        const s = 0.22 + 0.045 * downPulse;
+        sprite.scale.set(s, s, 1);
+      }
+    }
+
+    for (let i = downMarkerIdx; i < downLinkMarkerPool.length; i++) {
+      downLinkMarkerPool[i]!.visible = false;
+    }
+
+    networkCableActiveMesh.count = activeIdx;
+    if (activeIdx > 0) {
+      networkCableActiveMesh.instanceMatrix.needsUpdate = true;
+      if (networkCableActiveMesh.instanceColor) {
+        networkCableActiveMesh.instanceColor.needsUpdate = true;
+      }
+    }
+    networkCableDimMesh.count = dimIdx;
+    if (dimIdx > 0) {
+      networkCableDimMesh.instanceMatrix.needsUpdate = true;
+      if (networkCableDimMesh.instanceColor) {
+        networkCableDimMesh.instanceColor.needsUpdate = true;
+      }
+    }
+    networkBeadMesh.count = beadIdx;
+    if (beadIdx > 0) {
+      networkBeadMesh.instanceMatrix.needsUpdate = true;
+      if (networkBeadMesh.instanceColor) {
+        networkBeadMesh.instanceColor.needsUpdate = true;
+      }
+    }
+  }
+
+  function renderVipFlags(snapshot: ClusterSnapshot | null): void {
+    if (!snapshot || !currentLayout || !snapshot.network?.vips?.length) {
+      vipLayerGroup.visible = false;
+      return;
+    }
+    vipLayerGroup.visible = true;
+    const resolvedVips = networkTracker.resolveVipFlags(snapshot, currentLayout);
+    const activeIds = new Set<Id>();
+
+    for (const rv of resolvedVips) {
+      activeIds.add(rv.vip.id);
+      let vf = vipFlagVisuals.get(rv.vip.id);
+      if (!vf) {
+        vf = createVipFlagVisual(rv.vip.id, anisotropy);
+        vipLayerGroup.add(vf.group);
+        vipFlagVisuals.set(rv.vip.id, vf);
+      }
+      vf.group.visible = true;
+      const bob = rv.jumping
+        ? 0
+        : Math.sin(networkTracker.getRealTime() * 4.2) * 0.014;
+      vf.group.position.set(rv.position.x, rv.position.y + bob, rv.position.z);
+      const pop = 1 + rv.jumpFlash * 0.16;
+      vf.group.scale.setScalar(pop);
+
+      vf.poleMat.color.set(rv.offline ? "#475569" : rv.accentHex);
+      vf.flagMat.opacity = rv.offline ? 0.72 : 1;
+
+      const flagKey = `${rv.vip.name}|${rv.accentHex}|${rv.offline ? "1" : "0"}|${rv.offlineLabel}`;
+      if (vf.lastFlagKey !== flagKey) {
+        vf.lastFlagKey = flagKey;
+        drawVipFlag(
+          vf.flagTexture,
+          rv.vip.name,
+          rv.accentHex,
+          rv.offline,
+          rv.offlineLabel,
+        );
+      }
+    }
+
+    for (const [id, vf] of [...vipFlagVisuals]) {
+      if (!activeIds.has(id)) {
+        disposeVipFlagVisual(vf);
+        vipLayerGroup.remove(vf.group);
+        vipFlagVisuals.delete(id);
+      }
+    }
+  }
+
+  function renderZoneModeBanner(snapshot: ClusterSnapshot | null): void {
+    if (!snapshot || !currentLayout) {
+      zoneModeBannerMesh.visible = false;
+      return;
+    }
+    const info = extractZoneModeBanner(snapshot);
+    if (!info) {
+      zoneModeBannerMesh.visible = false;
+      return;
+    }
+    if (!zoneModeBannerTexture) {
+      zoneModeBannerTexture = createZoneModeBannerTexture(anisotropy);
+      zoneModeBannerMat.map = zoneModeBannerTexture.texture;
+      zoneModeBannerMat.needsUpdate = true;
+    }
+    const key = `${info.title}|${info.detail}|${info.severity}`;
+    if (lastZoneModeBannerKey !== key) {
+      lastZoneModeBannerKey = key;
+      drawZoneModeBanner(zoneModeBannerTexture, info);
+    }
+
+    const computeRacks = currentLayout.racks.filter((r) => r.rack.kind !== "network");
+    const targetRacks = computeRacks.length > 0 ? computeRacks : currentLayout.racks;
+    let sumX = 0;
+    let maxTop = 5.5;
+    for (const r of targetRacks) {
+      sumX += r.centerX;
+      maxTop = Math.max(maxTop, r.totalHeight);
+    }
+    const cx = targetRacks.length > 0 ? sumX / targetRacks.length : 0;
+    const bob = Math.sin(networkTracker.getRealTime() * 4.5) * 0.03;
+    zoneModeBannerMesh.visible = true;
+    zoneModeBannerMesh.position.set(cx, maxTop + 0.88 + bob, SERVER_FRONT_Z + 0.34);
+  }
+
   function checkAutoFollow(): void {
     if (!autoFollow || !currentSnapshot || !currentLayout) return;
 
@@ -3383,15 +4225,20 @@ export function createScene(
       targetPodScales,
     );
     guestVmTracker.step(dt);
+    networkTracker.step(dt);
     renderedPodsCache = pods;
 
     if (currentSnapshot) {
       applyServerStates(currentSnapshot);
       applyVmStates(currentSnapshot);
+      applyNetworkDevices(currentSnapshot);
     }
     renderPodsAndArcs(pods, flightArcs);
     renderGuestVms(currentSnapshot, dt);
     renderTrustLinks();
+    renderNetworkOverlay();
+    renderVipFlags(currentSnapshot);
+    renderZoneModeBanner(currentSnapshot);
     renderDissolveEffects(dissolvingPods, dissolvingLabels);
 
     renderer.render(scene, camera);
@@ -3412,9 +4259,14 @@ export function createScene(
         if (hadPrevious) {
           anim.reset();
           guestVmTracker.reset();
+          networkTracker.reset();
           hasFramedInitial = false;
         }
         buildTopology(snapshot);
+      }
+
+      if (!networkOverlayExplicit) {
+        networkOverlayOn = Boolean(snapshot.network);
       }
 
       const vmTopoKey = computeVmTopologyKey(snapshot);
@@ -3439,6 +4291,7 @@ export function createScene(
           targetPodScales,
         );
         guestVmTracker.syncSnapshot(snapshot);
+        networkTracker.syncSnapshot(snapshot, currentLayout);
 
         const hasCmdLog = hasCommandOperationLog(snapshot);
         const hasGuestVms = hasGuestVmWorkloads(snapshot);
@@ -3487,22 +4340,38 @@ export function createScene(
 
       updatePendingVisuals(snapshot);
       refreshTrustLinksCache(snapshot);
+      refreshNetworkLinksCache(snapshot);
       applyServerStates(snapshot);
       applyVmStates(snapshot);
+      applyNetworkDevices(snapshot);
       renderGuestVms(snapshot, 0);
       renderTrustLinks();
+      renderNetworkOverlay();
+      renderVipFlags(snapshot);
+      renderZoneModeBanner(snapshot);
       checkAutoFollow();
     },
 
     handleEvents(events): void {
       if (disposed) return;
       anim.handleEvents(events, currentSnapshot, currentLayout, currentVmLayout);
+      networkTracker.handleEvents(events, currentLayout);
       for (const ev of events) {
         if (ev.type === "drain-blocked") {
           guestVmTracker.recordDrainBlocked(ev.nodeId, ev.workloadId);
         }
       }
       checkAutoFollow();
+    },
+
+    setNetworkOverlay(on: boolean): void {
+      if (disposed) return;
+      networkOverlayExplicit = true;
+      networkOverlayOn = Boolean(on);
+      if (currentSnapshot) {
+        refreshNetworkLinksCache(currentSnapshot);
+      }
+      renderNetworkOverlay();
     },
 
     setCameraPreset(preset: CameraPreset): void {
@@ -3583,6 +4452,7 @@ export function createScene(
       playbackSpeed = Number.isFinite(speed) ? Math.max(1, speed) : 1;
       anim.setPlaybackSpeed(playbackSpeed);
       guestVmTracker.setPlaybackSpeed(playbackSpeed);
+      networkTracker.setPlaybackSpeed(playbackSpeed);
     },
 
     dispose(): void {
@@ -3610,7 +4480,10 @@ export function createScene(
       cordonTagTex.dispose();
       hazardStripeTex.dispose();
       faultBadgeTex.dispose();
+      noNetworkBadgeTex.dispose();
+      downLinkMarkerTex.dispose();
       podTex.dispose();
+      unreachablePodTex.dispose();
       writingOsTagTex.dispose();
       updatingTagTex.dispose();
       postTagTex.dispose();
@@ -3650,6 +4523,29 @@ export function createScene(
       podGeo.dispose();
       podMat.dispose();
       podInstancedMesh.dispose();
+      unreachablePodMat.dispose();
+      unreachablePodMesh.dispose();
+      terminatingPodMat.dispose();
+      terminatingPodMesh.dispose();
+      terminatingCageGeo.dispose();
+      terminatingCageMat.dispose();
+      terminatingCageMesh.dispose();
+
+      networkCableGeo.dispose();
+      networkBeadGeo.dispose();
+      networkCableActiveMat.dispose();
+      networkCableDimMat.dispose();
+      networkBeadMat.dispose();
+      networkCableActiveMesh.dispose();
+      networkCableDimMesh.dispose();
+      networkBeadMesh.dispose();
+      downLinkMarkerMat.dispose();
+      upstreamPlateGeo.dispose();
+      upstreamPlateMat.dispose();
+      upstreamWallTex?.dispose();
+      zoneModeBannerGeo.dispose();
+      zoneModeBannerMat.dispose();
+      zoneModeBannerTexture?.texture.dispose();
 
       evacCageGeo.dispose();
       evacCageMat.dispose();
@@ -3723,7 +4619,10 @@ function createDynamicInstancedMesh(
 
 function computeTopologyKey(snapshot: ClusterSnapshot): string {
   const racksPart = snapshot.datacenter.racks
-    .map((r) => `${r.id}:${r.label}:${r.floorIndex}:${r.heightU}:${r.zone ?? ""}`)
+    .map(
+      (r) =>
+        `${r.id}:${r.label}:${r.floorIndex}:${r.heightU}:${r.zone ?? ""}:${r.kind ?? "compute"}`,
+    )
     .join(";");
   const serversPart = snapshot.datacenter.servers
     .map(
@@ -3731,11 +4630,17 @@ function computeTopologyKey(snapshot: ClusterSnapshot): string {
         `${s.id}:${s.rackId}:${s.slotU}:${s.formFactor}:${s.name ?? ""}:${s.zone ?? ""}`,
     )
     .join(";");
+  const devicesPart = (snapshot.datacenter.networkDevices ?? [])
+    .map(
+      (d) =>
+        `${d.id}:${d.name}:${d.kind}:${d.rackId}:${d.slotU}:${d.heightU}:${d.portCount}`,
+    )
+    .join(";");
   const bareMetalRoles = snapshot.nodes
     .filter((n) => !n.hostServerId)
     .map((n) => `${n.id}:${n.role}`)
     .join(";");
-  return `${racksPart}|${serversPart}|${bareMetalRoles}`;
+  return `${racksPart}|${serversPart}|${devicesPart}|${bareMetalRoles}`;
 }
 
 function computeVmTopologyKey(snapshot: ClusterSnapshot): string {
@@ -3866,7 +4771,12 @@ function createRackVisual(
   const hasCp = snapshot.nodes.some(
     (n) => serverIdsInRack.has(n.hostServerId ?? n.id) && n.role === "control-plane",
   );
-  const accentHex = hasCp ? "#38bdf8" : STATUS_COLORS.oldVersion;
+  const accentHex =
+    rp.rack.kind === "network"
+      ? NETWORK_COLORS.rackNetAccent
+      : hasCp
+        ? "#38bdf8"
+        : STATUS_COLORS.oldVersion;
 
   const headerTex = createRackHeaderTexture(
     rp.rack.label,
@@ -3886,17 +4796,35 @@ function createRackVisual(
   disposables.push(headerPlateGeo, headerPlateMat);
 
   // Also mount a sleek rack-zone label right above the highest occupied server on full-height bare-metal racks
-  // so occupied-U presets clearly identify Rack A / Rack B / Rack C (plus zone).
-  if (!rp.hasVms && rp.occupiedMaxY < PLINTH_HEIGHT + innerHeight - 0.35) {
-    const zoneLabelGeo = new THREE.PlaneGeometry(RACK_INNER_WIDTH * 0.72, 0.24);
-    const zoneLabel = new THREE.Mesh(zoneLabelGeo, headerPlateMat);
-    zoneLabel.position.set(
-      0,
-      rp.occupiedMaxY - 0.14,
-      RACK_DEPTH * 0.5 + 0.018,
+  // so occupied-U presets clearly identify Rack A / Rack B / Rack C (plus zone) without touching rack-top switches.
+  if (!rp.hasVms && rp.rack.kind !== "network" && serverIdsInRack.size > 0) {
+    const rackServers = snapshot.datacenter.servers.filter(
+      (s) => s.rackId === rp.rack.id,
     );
-    group.add(zoneLabel);
-    disposables.push(zoneLabelGeo);
+    let maxServerTopU = 0;
+    for (const s of rackServers) {
+      const spanU = s.formFactor === "2U" ? 2 : 1;
+      maxServerTopU = Math.max(maxServerTopU, s.slotU + spanU - 1);
+    }
+    const maxServerTopY =
+      rp.innerBottomY + (maxServerTopU - rp.startU + 1) * rp.uHeight;
+    let minDeviceBottomY = PLINTH_HEIGHT + innerHeight;
+    for (const d of snapshot.datacenter.networkDevices ?? []) {
+      if (d.rackId !== rp.rack.id) continue;
+      const dBottomY = rp.innerBottomY + (d.slotU - rp.startU) * rp.uHeight;
+      minDeviceBottomY = Math.min(minDeviceBottomY, dBottomY);
+    }
+    if (maxServerTopY + 0.36 < minDeviceBottomY) {
+      const zoneLabelGeo = new THREE.PlaneGeometry(RACK_INNER_WIDTH * 0.72, 0.24);
+      const zoneLabel = new THREE.Mesh(zoneLabelGeo, headerPlateMat);
+      zoneLabel.position.set(
+        0,
+        maxServerTopY + 0.20,
+        RACK_DEPTH * 0.5 + 0.018,
+      );
+      group.add(zoneLabel);
+      disposables.push(zoneLabelGeo);
+    }
   }
 
   return {
@@ -4133,6 +5061,7 @@ function createServerVisual(
     cordonTagTex: THREE.CanvasTexture;
     hazardStripeTex: THREE.CanvasTexture;
     faultBadgeTex: THREE.CanvasTexture;
+    noNetworkBadgeTex: THREE.CanvasTexture;
     writingOsTagTex: THREE.CanvasTexture;
     postTagTex: THREE.CanvasTexture;
     rebootTagTex: THREE.CanvasTexture;
@@ -4193,10 +5122,19 @@ function createServerVisual(
     : false;
   const initLifecycle = node?.lifecycle ?? "ready";
   const initPower = node?.power ?? "on";
+  const initReadyCond = node?.readyCondition;
   let initPlateKey = "";
   if (node) {
-    drawNodePlate(plateTexture, initName, initVersion, initIsNew, initLifecycle, initPower);
-    initPlateKey = `${initName}|${initVersion}|${initIsNew ? "1" : "0"}|${initLifecycle}|${initPower}`;
+    drawNodePlate(
+      plateTexture,
+      initName,
+      initVersion,
+      initIsNew,
+      initLifecycle,
+      initPower,
+      initReadyCond,
+    );
+    initPlateKey = `${initName}|${initVersion}|${initIsNew ? "1" : "0"}|${initLifecycle}|${initPower}|${initReadyCond ?? ""}`;
   } else {
     drawHostPlate(plateTexture, initName, sp.server.zone, 0, false);
   }
@@ -4370,6 +5308,43 @@ function createServerVisual(
   group.add(faultBadgeMesh);
   disposables.push(faultGeo, faultMat);
 
+  // "NO NETWORK" badge for cut-off servers (left drive-bay zone)
+  const noNetGeo = new THREE.PlaneGeometry(0.68, 0.17);
+  const noNetMat = new THREE.MeshBasicMaterial({
+    map: shared.noNetworkBadgeTex,
+    transparent: true,
+  });
+  const noNetworkBadgeMesh = new THREE.Mesh(noNetGeo, noNetMat);
+  noNetworkBadgeMesh.position.set(-0.55, 0, sp.frontZ + 0.052);
+  noNetworkBadgeMesh.renderOrder = 14;
+  noNetworkBadgeMesh.visible = false;
+  group.add(noNetworkBadgeMesh);
+  disposables.push(noNetGeo, noNetMat);
+
+  // Per-node countdown timer strip above a cut-off server (lazy texture)
+  const timerStripGeo = new THREE.PlaneGeometry(1.52, 0.266);
+  const timerStripMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+  });
+  const timerStripMesh = new THREE.Mesh(timerStripGeo, timerStripMat);
+  timerStripMesh.position.set(-0.14, sp.chassisHeight * 0.5 + 0.145, sp.frontZ + 0.072);
+  timerStripMesh.renderOrder = 22;
+  timerStripMesh.visible = false;
+  group.add(timerStripMesh);
+  disposables.push(timerStripGeo, timerStripMat);
+
+  // Node taint badge below nameplate (lazy texture)
+  const taintBadgeGeo = new THREE.PlaneGeometry(1.26, 0.198);
+  const taintBadgeMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+  });
+  const taintBadgeMesh = new THREE.Mesh(taintBadgeGeo, taintBadgeMat);
+  taintBadgeMesh.position.set(0.18, -sp.chassisHeight * 0.5 - 0.095, sp.frontZ + 0.058);
+  taintBadgeMesh.renderOrder = 15;
+  taintBadgeMesh.visible = false;
+  group.add(taintBadgeMesh);
+  disposables.push(taintBadgeGeo, taintBadgeMat);
+
   // Status micro-tag (POST / REBOOTING / STARTING / POWER OFF / BMC POWER-ON / JOINING)
   const statusGeo = new THREE.PlaneGeometry(0.48, 0.12);
   const statusTagMat = new THREE.MeshBasicMaterial({
@@ -4528,10 +5503,135 @@ function createServerVisual(
     lastTrustBadgeKey: "",
     leaderRimGroup,
     leaderRimMats,
+    noNetworkBadgeMesh,
+    timerStripMesh,
+    timerStripMat,
+    timerStripTexture: null,
+    lastTimerStripKey: "",
+    taintBadgeMesh,
+    taintBadgeMat,
+    taintBadgeTexture: null,
+    lastTaintBadgeKey: "",
     shelfGroup,
     shelfEdgeMat,
     hitMesh,
   };
+}
+
+function createNetworkDeviceVisual(
+  nd: NetworkDevicePlacement,
+  anisotropy: number,
+  disposables: { dispose: () => void }[],
+): NetworkDeviceVisual {
+  const group = new THREE.Group();
+  group.position.set(nd.centerX, nd.centerY, 0);
+
+  const depth = SERVER_DEPTH * 0.78;
+  const chassisGeo = new THREE.BoxGeometry(
+    RACK_INNER_WIDTH,
+    nd.chassisHeight,
+    depth,
+  );
+  const chassisMat = new THREE.MeshStandardMaterial({
+    color:
+      nd.device.kind === "router"
+        ? NETWORK_COLORS.routerChassis
+        : NETWORK_COLORS.switchChassis,
+    roughness: 0.52,
+    metalness: 0.42,
+  });
+  const chassis = new THREE.Mesh(chassisGeo, chassisMat);
+  chassis.position.z = nd.frontZ - depth * 0.5;
+  chassis.castShadow = true;
+  chassis.receiveShadow = true;
+  group.add(chassis);
+  disposables.push(chassisGeo, chassisMat);
+
+  const frontTexture = createNetworkDeviceFrontTexture(nd.device.heightU, anisotropy);
+  const frontGeo = new THREE.PlaneGeometry(RACK_INNER_WIDTH, nd.chassisHeight);
+  const frontMat = new THREE.MeshBasicMaterial({
+    map: frontTexture.texture,
+  });
+  const frontFace = new THREE.Mesh(frontGeo, frontMat);
+  frontFace.position.z = nd.frontZ + 0.004;
+  group.add(frontFace);
+  disposables.push(frontGeo, frontMat);
+
+  const hitGeo = new THREE.PlaneGeometry(RACK_INNER_WIDTH, nd.chassisHeight + 0.03);
+  const hitMat = new THREE.MeshBasicMaterial({ visible: false });
+  const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+  hitMesh.position.z = nd.frontZ + 0.035;
+  hitMesh.userData["networkDeviceId"] = nd.device.id;
+  group.add(hitMesh);
+  disposables.push(hitGeo, hitMat);
+
+  return {
+    deviceId: nd.device.id,
+    placement: nd,
+    group,
+    chassisMat,
+    frontTexture,
+    frontMat,
+    lastDrawKey: "",
+    hitMesh,
+  };
+}
+
+function createVipFlagVisual(
+  vipId: Id,
+  anisotropy: number,
+): VipFlagVisual {
+  const group = new THREE.Group();
+
+  const poleGeo = new THREE.CylinderGeometry(0.014, 0.014, 0.30, 6);
+  const poleMat = new THREE.MeshBasicMaterial({ color: NETWORK_COLORS.apiVip });
+  const pole = new THREE.Mesh(poleGeo, poleMat);
+  pole.position.set(-0.34, -0.04, 0);
+  pole.renderOrder = 26;
+  group.add(pole);
+
+  const flagTexture = createVipFlagTexture(anisotropy);
+  const flagGeo = new THREE.PlaneGeometry(0.74, 0.246);
+  const flagMat = new THREE.MeshBasicMaterial({
+    map: flagTexture.texture,
+    transparent: true,
+    side: THREE.DoubleSide,
+  });
+  const flagMesh = new THREE.Mesh(flagGeo, flagMat);
+  flagMesh.position.set(0.03, 0.01, 0.006);
+  flagMesh.renderOrder = 27;
+  group.add(flagMesh);
+
+  const hitGeo = new THREE.PlaneGeometry(0.78, 0.28);
+  const hitMat = new THREE.MeshBasicMaterial({ visible: false });
+  const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+  hitMesh.position.set(0.03, 0.01, 0.02);
+  hitMesh.userData["vipId"] = vipId;
+  group.add(hitMesh);
+
+  return {
+    vipId,
+    group,
+    poleMat,
+    flagMat,
+    flagTexture,
+    lastFlagKey: "",
+    hitMesh,
+  };
+}
+
+function disposeVipFlagVisual(vf: VipFlagVisual): void {
+  vf.flagTexture.texture.dispose();
+  vf.poleMat.dispose();
+  vf.flagMat.dispose();
+  for (const child of vf.group.children) {
+    if (child instanceof THREE.Mesh) {
+      child.geometry.dispose();
+      if (child.material instanceof THREE.Material) {
+        child.material.dispose();
+      }
+    }
+  }
 }
 
 function doesNodeGroupCarryInstances(

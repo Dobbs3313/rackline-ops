@@ -581,6 +581,7 @@ export type KeyAction =
   | { type: "next-step" }
   | { type: "restart" }
   | { type: "toggle-auto-follow" }
+  | { type: "toggle-network-overlay" }
   | { type: "toggle-captions" }
   | { type: "toggle-fullscreen" }
   | { type: "toggle-left-panel" }
@@ -620,6 +621,10 @@ export function turnFollowOffOnManualCamera(state: FollowState): {
     next: { autoFollow: false, hasUserPreference: true },
     becameOff: true,
   };
+}
+
+export function resolveNetworkOverlayDefault(snapshot: Pick<ClusterSnapshot, "network">): boolean {
+  return Boolean(snapshot.network);
 }
 
 export interface KeyContext {
@@ -3210,6 +3215,9 @@ export function resolveKeyAction(ctx: KeyContext): KeyAction | null {
   }
   if (ctx.key === "a" || ctx.key === "A") {
     return { type: "toggle-auto-follow" };
+  }
+  if (ctx.key === "n" || ctx.key === "N") {
+    return { type: "toggle-network-overlay" };
   }
   if (ctx.key === "c" || ctx.key === "C") {
     return { type: "toggle-captions" };

@@ -79,7 +79,12 @@ describe("CloudFoundrySimulation & BoshDeployEngine", () => {
       "esxi-c2",
       "esxi-c3",
     ]);
-    expect(cfLesson?.cluster.racks.map((r) => r.zone)).toEqual(["z1", "z2", "z3"]);
+    expect(
+      cfLesson?.cluster.racks.filter((r) => r.kind !== "network").map((r) => r.zone),
+    ).toEqual(["z1", "z2", "z3"]);
+    const cfNetRack = cfLesson?.cluster.racks.find((r) => r.kind === "network");
+    expect(cfNetRack?.id).toBe("rack-net");
+    expect(cfNetRack?.zone).toBeUndefined();
     expect(cfLesson?.cluster.fromVersion).toBe("10.4.11");
     expect(cfLesson?.cluster.toVersion).toBe("11.0.5");
 

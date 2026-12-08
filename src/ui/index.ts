@@ -43,15 +43,21 @@ import {
 
 const SPEED_OPTIONS = [1, 10, 60, 300] as const;
 
+export interface ExtendedUICallbacks extends UICallbacks {
+  onToggleNetworkOverlay?: () => void;
+}
+
 export interface ExtendedUIController extends UIController {
   showFollowNotice(message: string): void;
   clearFollowNotice(): void;
+  setNetworkOverlay(on: boolean): void;
 }
 
 const CAMERA_PRESETS: readonly { id: CameraPreset; label: string }[] = [
   { id: "room", label: "Whole room" },
   { id: "control-plane", label: "Control plane" },
   { id: "workers", label: "Workers" },
+  { id: "network", label: "Network" },
 ];
 
 interface EventLogEntry {
@@ -138,7 +144,7 @@ function formatSimEventSummary(event: SimEvent, vocab?: PlatformVocabulary): str
   }
 }
 
-export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIController {
+export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUIController {
   const shell = el("div", "ui-shell");
   root.replaceChildren(shell);
 
@@ -153,6 +159,8 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   let currentMode: Mode = "walkthrough";
   let currentScenarioId: Id = "";
   let activeCameraPreset: CameraPreset = "room";
+  let networkOverlayOn = false;
+  let networkOverlayExplicit = false;
   let lastSnapshot: ClusterSnapshot | null = null;
   let lastPlayback: PlaybackState = { playing: false, speed: 1, captionsOn: true, autoFollow: true };
 
@@ -711,6 +719,15 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     cb.onToggleAutoFollow();
   });
 
+  const networkOverlayBtn = el("button", "ui-btn ui-btn-compact");
+  networkOverlayBtn.type = "button";
+  networkOverlayBtn.title = "Toggle network cable overlay (N)";
+  networkOverlayBtn.setAttribute("data-control", "network-overlay");
+  networkOverlayBtn.addEventListener("click", (ev) => {
+    blurOnMouseClick(networkOverlayBtn, ev);
+    handleToggleNetworkOverlay();
+  });
+
   const captionsBtn = el("button", "ui-btn ui-btn-compact");
   captionsBtn.type = "button";
   captionsBtn.title = "Toggle captions (C)";
@@ -734,6 +751,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     cameraGroup,
     autoFollowBtn,
     el("span", "controls-divider"),
+    networkOverlayBtn,
     captionsBtn,
     fullscreenBtn,
   );
@@ -759,6 +777,32 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     for (const [id, btn] of cameraButtons.entries()) {
       btn.classList.toggle("ui-btn-active", id === activeCameraPreset);
       btn.setAttribute("aria-pressed", String(id === activeCameraPreset));
+    }
+  }
+
+  function syncNetworkOverlayButton(): void {
+    networkOverlayBtn.replaceChildren(
+      createIcon("network"),
+      el("span", undefined, `Network: ${networkOverlayOn ? "On" : "Off"}`),
+      el("kbd", "ui-kbd", "N"),
+    );
+    networkOverlayBtn.classList.toggle("ui-btn-success-active", networkOverlayOn);
+    networkOverlayBtn.setAttribute("aria-pressed", String(networkOverlayOn));
+  }
+
+  function setNetworkOverlay(on: boolean): void {
+    networkOverlayExplicit = true;
+    networkOverlayOn = Boolean(on);
+    syncNetworkOverlayButton();
+  }
+
+  function handleToggleNetworkOverlay(): void {
+    if (cb.onToggleNetworkOverlay) {
+      cb.onToggleNetworkOverlay();
+    } else {
+      networkOverlayExplicit = true;
+      networkOverlayOn = !networkOverlayOn;
+      syncNetworkOverlayButton();
     }
   }
 
@@ -960,6 +1004,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       ["1-9", "Scenario"],
       ["R", "Restart"],
       ["A", "Follow"],
+      ["N", "Network"],
       ["C", "Captions"],
       ["F", "Fullscreen"],
       ["Esc", "Title"],
@@ -3846,6 +3891,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       case "toggle-auto-follow":
         cb.onToggleAutoFollow();
         break;
+      case "toggle-network-overlay":
+        handleToggleNetworkOverlay();
+        break;
       case "toggle-captions":
         cb.onToggleCaptions();
         break;
@@ -3904,6 +3952,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   syncRightPanelMode();
   syncOpLogMode();
   syncCameraPresetButtons();
+  syncNetworkOverlayButton();
   syncFullscreenButton();
   renderPlaybackControls(lastPlayback);
 
@@ -3945,9 +3994,12 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         rightPanelMode = mode === "walkthrough" ? "compact" : "expanded";
         opLogMode = mode === "walkthrough" ? "compact" : "expanded";
         opLogUserToggled = false;
+        networkOverlayExplicit = false;
+        networkOverlayOn = false;
         syncLeftPanelMode();
         syncRightPanelMode();
         syncOpLogMode();
+        syncNetworkOverlayButton();
       }
       opLogIsTerminal = false;
       selectedOpLogHost = "all";
@@ -4018,6 +4070,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         }
       }
 
+      if (!networkOverlayExplicit) {
+        const defaultOn = Boolean(snapshot.network);
+        if (defaultOn !== networkOverlayOn) {
+          networkOverlayOn = defaultOn;
+          syncNetworkOverlayButton();
+        }
+      }
       renderScenarioSelect();
       renderTopBar(snapshot);
       if (snapshot.certificates && snapshot.certificates.length > 0) {
@@ -4082,6 +4141,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
     showFollowNotice,
     clearFollowNotice,
+    setNetworkOverlay,
 
     showDebrief(report: ScoreReport): void {
       setScreen("debrief");

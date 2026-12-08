@@ -2123,4 +2123,57 @@ describe("createUI", () => {
 
     ui.dispose();
   });
+
+  it("renders Network camera preset and Network overlay toggle button + N shortcut with snapshot.network defaults", () => {
+    const root = new FakeNode("div");
+    const onToggleNetworkOverlay = vi.fn();
+    const cb = { ...makeCallbacks(), onToggleNetworkOverlay };
+    const ui = createUI(root as unknown as HTMLElement, cb);
+
+    ui.showTitle(SAMPLE_LESSONS);
+    const shortcutsText = root.findAll((n) => n.classList.contains("title-shortcuts"))[0]!.textContent;
+    expect(shortcutsText).toContain("N Network");
+
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: true };
+    ui.update(makeSnapshot(), playback);
+
+    // Camera preset button for "network"
+    const netCamBtn = root.findAll(
+      (n) => n.tagName === "BUTTON" && n.title === "Camera preset: Network",
+    )[0]!;
+    expect(netCamBtn.textContent).toContain("Network");
+    netCamBtn.click();
+    expect(cb.onCameraPreset).toHaveBeenCalledWith("network");
+
+    // Network overlay toggle button starts Off when snapshot.network is absent
+    const netOverlayBtn = root.findAll(
+      (n) => n.getAttribute("data-control") === "network-overlay",
+    )[0]!;
+    expect(netOverlayBtn.textContent).toContain("Network: Off");
+    expect(netOverlayBtn.textContent).toContain("N");
+    expect(netOverlayBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Clicking button & pressing N / n invokes onToggleNetworkOverlay
+    netOverlayBtn.click();
+    fakeDoc.dispatchKey({ key: "n" });
+    fakeDoc.dispatchKey({ key: "N" });
+    expect(onToggleNetworkOverlay).toHaveBeenCalledTimes(3);
+
+    // Explicit setNetworkOverlay syncs button appearance & aria-pressed
+    ui.setNetworkOverlay(true);
+    expect(netOverlayBtn.textContent).toContain("Network: On");
+    expect(netOverlayBtn.getAttribute("aria-pressed")).toBe("true");
+    ui.setNetworkOverlay(false);
+    expect(netOverlayBtn.textContent).toContain("Network: Off");
+    expect(netOverlayBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Starting a run with snapshot.network defaults overlay to On
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "happy");
+    ui.update(makeSnapshot({ network: { devices: [], links: [] } }), playback);
+    expect(netOverlayBtn.textContent).toContain("Network: On");
+    expect(netOverlayBtn.getAttribute("aria-pressed")).toBe("true");
+
+    ui.dispose();
+  });
 });

@@ -1,4 +1,5 @@
 import type { ClusterSpec, Id } from "../../core/contracts";
+import { withRackNetwork } from "../../core/network";
 
 /**
  * Editable defaults for Lesson 3 (Kubernetes kubeadm upgrade on Ubuntu/apt).
@@ -76,7 +77,7 @@ export const KUBERNETES_WORKLOAD_NAMESPACES: Readonly<Record<Id, string>> = {
   "kube-proxy": "kube-system",
 };
 
-export const KUBERNETES_UPGRADE_CLUSTER: ClusterSpec = {
+export const KUBERNETES_UPGRADE_CLUSTER: ClusterSpec = withRackNetwork({
   fromVersion: KUBERNETES_LESSON_VERSIONS.fromVersion,
   toVersion: KUBERNETES_LESSON_VERSIONS.toVersion,
   channel: "pkgs.k8s.io/core:/stable:/v1.37",
@@ -299,4 +300,4 @@ export const KUBERNETES_UPGRADE_CLUSTER: ClusterSpec = {
       sloTarget: 0.99,
     },
   ],
-};
+});

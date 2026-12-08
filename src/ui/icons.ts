@@ -30,7 +30,8 @@ export type UiIconName =
   | "unlink"
   | "clock"
   | "vm"
-  | "migrate";
+  | "migrate"
+  | "network";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -201,6 +202,13 @@ const ICON_SHAPES: Record<UiIconName, SvgShapeSpec[]> = {
     { tag: "line", x1: "21", y1: "8", x2: "7", y2: "8" },
     { tag: "polyline", points: "8 21 3 16 8 11" },
     { tag: "line", x1: "3", y1: "16", x2: "17", y2: "16" },
+  ],
+  network: [
+    { tag: "rect", x: "9", y: "2", width: "6", height: "5", rx: "1" },
+    { tag: "rect", x: "2", y: "17", width: "6", height: "5", rx: "1" },
+    { tag: "rect", x: "16", y: "17", width: "6", height: "5", rx: "1" },
+    { tag: "line", x1: "12", y1: "7", x2: "12", y2: "12" },
+    { tag: "path", d: "M5 17v-3a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v3" },
   ],
 };
 

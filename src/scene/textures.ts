@@ -18,6 +18,12 @@ import {
   formatMigrationPhaseShort,
   type GuestVmTileVisualState,
 } from "./virt";
+import {
+  NETWORK_COLORS,
+  type ResolvedNetworkDevice,
+  type TimerStripTone,
+  type ZoneModeBannerInfo,
+} from "./network";
 
 function makeCanvas(width: number, height: number): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
@@ -295,6 +301,7 @@ export function drawNodePlate(
   isNewVersion: boolean,
   lifecycle: NodeLifecycle,
   power: PowerState = "on",
+  readyCondition?: "True" | "False" | "Unknown",
 ): void {
   const { ctx, canvas, texture } = target;
   const w = canvas.width;
@@ -305,17 +312,26 @@ export function drawNodePlate(
 
   const isFailed = lifecycle === "failed" || power === "faulted";
   const isOff = lifecycle === "rebooting" || power === "off";
+  const isUnhealthyReady = readyCondition === "Unknown" || readyCondition === "False";
 
   // Plate background
-  ctx.fillStyle = isFailed ? "#290b0f" : isOff ? "#090c12" : "#0e1624";
+  ctx.fillStyle = isFailed
+    ? "#290b0f"
+    : isUnhealthyReady
+      ? "#24110b"
+      : isOff
+        ? "#090c12"
+        : "#0e1624";
   roundRect(ctx, 2, 2, w - 4, h - 4, is1U ? 14 : 18);
   ctx.fill();
 
   ctx.strokeStyle = isFailed
     ? STATUS_COLORS.failed
-    : isNewVersion
-      ? STATUS_COLORS.newVersion
-      : "#475569";
+    : isUnhealthyReady
+      ? "#f97316"
+      : isNewVersion
+        ? STATUS_COLORS.newVersion
+        : "#475569";
   ctx.lineWidth = 4;
   ctx.stroke();
 
@@ -328,11 +344,38 @@ export function drawNodePlate(
   ctx.textBaseline = "middle";
   ctx.fillText(name, is1U ? 18 : 16, h * 0.52, splitX - 24);
 
-  // Version badge pill on right half
+  // Version / Ready-condition badge pill on right half
   const badgeX = splitX + 4;
   const badgeY = is1U ? 10 : 12;
   const badgeW = w - badgeX - (is1U ? 10 : 12);
   const badgeH = h - badgeY * 2;
+
+  if (isUnhealthyReady) {
+    ctx.fillStyle = readyCondition === "Unknown" ? "#7c2d12" : "#7f1d1d";
+    roundRect(ctx, badgeX, badgeY, badgeW, badgeH, is1U ? 12 : 16);
+    ctx.fill();
+    ctx.strokeStyle = readyCondition === "Unknown" ? "#fb923c" : STATUS_COLORS.failed;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    ctx.fillStyle = "#fff7ed";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const cx = badgeX + badgeW * 0.5;
+    if (is1U) {
+      ctx.font = "800 50px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillText(`NotReady · Ready=${readyCondition}`, cx, h * 0.52, badgeW - 20);
+    } else {
+      ctx.font = "900 72px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillText("NotReady", cx, badgeY + badgeH * 0.34, badgeW - 20);
+      ctx.fillStyle = "#fed7aa";
+      ctx.font = "800 50px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillText(`Ready=${readyCondition}`, cx, badgeY + badgeH * 0.76, badgeW - 20);
+    }
+
+    texture.needsUpdate = true;
+    return;
+  }
 
   const badgeColor = isNewVersion
     ? STATUS_COLORS.newVersion
@@ -2095,4 +2138,716 @@ function roundRect(
   ctx.lineTo(x, y + radius);
   ctx.quadraticCurveTo(x, y, x + radius, y);
   ctx.closePath();
+}
+
+// ---------------------------------------------------------------------------
+// Network gear, cable markers, cut-off server & VIP textures
+// ---------------------------------------------------------------------------
+
+export function createNetworkDeviceFrontTexture(
+  heightU: 1 | 2,
+  anisotropy: number,
+): DynamicCanvasTexture {
+  const canvas = makeCanvas(1024, heightU === 2 ? 256 : 128);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawNetworkDeviceFront(
+  target: DynamicCanvasTexture,
+  resolved: ResolvedNetworkDevice,
+  blinkStep: number,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+  const d = resolved.placement.device;
+  const isRouter = d.kind === "router" || d.heightU === 2;
+  const isDown = resolved.status === "down";
+  const isRebooting = resolved.status === "rebooting";
+  const isUpgrading = resolved.status === "upgrading";
+
+  ctx.clearRect(0, 0, w, h);
+
+  // Darker charcoal faceplate than servers (#18202d) so switches/routers read immediately
+  ctx.fillStyle = isDown ? "#07090f" : isRebooting ? "#0b0e15" : "#0e131d";
+  ctx.fillRect(0, 0, w, h);
+
+  // Top & bottom metallic bevel edge
+  ctx.fillStyle = isDown
+    ? "#3f1419"
+    : isRebooting
+      ? "#4a330a"
+      : isUpgrading
+        ? "#0e4d6c"
+        : "#2a3548";
+  ctx.fillRect(0, 0, w, 4);
+  ctx.fillStyle = "#06080d";
+  ctx.fillRect(0, h - 4, w, 4);
+
+  // Left port bay (x: 16..592)
+  const bayX = 16;
+  const bayY = isRouter ? 18 : 12;
+  const bayW = 576;
+  const bayH = h - bayY * 2;
+
+  ctx.fillStyle = "#070b12";
+  roundRect(ctx, bayX, bayY, bayW, bayH, 7);
+  ctx.fill();
+  ctx.strokeStyle = "#222d3e";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  const portCount = resolved.portStates.length;
+  if (isRouter) {
+    // 2U Edge Router: fewer, larger ports (2 rows x 8 ports) + cooling louver accent
+    const cols = Math.max(4, Math.ceil(portCount / 2));
+    const rows = 2;
+    const padX = 16;
+    const padY = 20;
+    const gapX = 10;
+    const gapY = 20;
+    const cellW = (bayW - padX * 2 - gapX * (cols - 1)) / cols;
+    const cellH = (bayH - padY * 2 - gapY * (rows - 1)) / rows;
+
+    for (let i = 0; i < portCount; i++) {
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      if (row >= rows) break;
+      const px = bayX + padX + col * (cellW + gapX);
+      const py = bayY + padY + row * (cellH + gapY);
+
+      // Large QSFP/SFP+ router cage
+      ctx.fillStyle = "#111927";
+      roundRect(ctx, px, py, cellW, cellH, 6);
+      ctx.fill();
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Inner dark connector slot
+      ctx.fillStyle = "#05070c";
+      ctx.fillRect(px + 8, py + 16, cellW - 16, cellH - 24);
+
+      // Port LED bar at top of cage
+      const pState = resolved.portStates[i] ?? "off";
+      let ledColor: string = NETWORK_COLORS.portOff;
+      if (pState === "up") {
+        const activeBlink = ((i * 7 + blinkStep) % 5) !== 0;
+        ledColor = activeBlink ? NETWORK_COLORS.portUp : NETWORK_COLORS.portUpSoft;
+      } else if (pState === "flapping") {
+        ledColor = (blinkStep + i) % 2 === 0 ? NETWORK_COLORS.portFlapping : "#451a03";
+      }
+      ctx.fillStyle = ledColor;
+      ctx.fillRect(px + 8, py + 5, cellW - 16, 7);
+    }
+  } else {
+    // 1U Switch: dense 2-row port matrix with small port LEDs
+    const isLeafWithUplinks = d.kind === "leaf-switch" && portCount > 48;
+    const mainCount = isLeafWithUplinks ? 48 : portCount;
+    const uplinkCount = isLeafWithUplinks ? portCount - 48 : 0;
+    const mainCols = Math.max(8, Math.ceil(mainCount / 2));
+    const uplinkCols = uplinkCount > 0 ? Math.ceil(uplinkCount / 2) : 0;
+
+    const padX = 10;
+    const padY = 12;
+    const uplinkAreaW = uplinkCols > 0 ? 112 : 0;
+    const mainW = bayW - padX * 2 - (uplinkAreaW > 0 ? uplinkAreaW + 12 : 0);
+    const cellW = mainW / mainCols;
+    const rowH = (bayH - padY * 2 - 8) / 2;
+
+    for (let i = 0; i < mainCount; i++) {
+      const col = Math.floor(i / 2);
+      const row = i % 2;
+      const groupGap = Math.floor(col / 6) * 2;
+      const px = bayX + padX + col * cellW + groupGap * 0.25;
+      const py = bayY + padY + row * (rowH + 8);
+      const pw = Math.max(4, cellW - 3.2);
+
+      // Small port socket
+      ctx.fillStyle = "#121a28";
+      ctx.fillRect(px, py + 10, pw, rowH - 12);
+      ctx.strokeStyle = "#263348";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(px, py + 10, pw, rowH - 12);
+
+      // Port LED dot above socket
+      const pState = resolved.portStates[i] ?? "off";
+      let ledColor: string = NETWORK_COLORS.portOff;
+      if (pState === "up") {
+        const blinkOn = ((i * 5 + blinkStep) % 4) !== 0;
+        ledColor = blinkOn ? NETWORK_COLORS.portUp : NETWORK_COLORS.portUpSoft;
+      } else if (pState === "flapping") {
+        ledColor = (blinkStep + i) % 2 === 0 ? NETWORK_COLORS.portFlapping : "#451a03";
+      }
+      ctx.fillStyle = ledColor;
+      ctx.fillRect(px + 1, py + 1, Math.max(3, pw - 2), 7);
+    }
+
+    // Dedicated right-hand QSFP uplink ports on 1U leaf switches
+    if (uplinkCount > 0 && uplinkCols > 0) {
+      const ux0 = bayX + bayW - padX - uplinkAreaW;
+      ctx.fillStyle = "#162133";
+      ctx.fillRect(ux0 - 6, bayY + 8, 2, bayH - 16);
+      const uCellW = uplinkAreaW / uplinkCols;
+      for (let j = 0; j < uplinkCount; j++) {
+        const portIdx = mainCount + j;
+        const col = Math.floor(j / 2);
+        const row = j % 2;
+        const px = ux0 + col * uCellW;
+        const py = bayY + padY + row * (rowH + 8);
+        const pw = Math.max(8, uCellW - 5);
+
+        ctx.fillStyle = "#162235";
+        ctx.fillRect(px, py + 11, pw, rowH - 13);
+        ctx.strokeStyle = "#384b68";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(px, py + 11, pw, rowH - 13);
+
+        const pState = resolved.portStates[portIdx] ?? "off";
+        let ledColor: string = NETWORK_COLORS.portOff;
+        if (pState === "up") {
+          const blinkOn = ((portIdx * 3 + blinkStep) % 4) !== 0;
+          ledColor = blinkOn ? "#34d399" : NETWORK_COLORS.portUpSoft;
+        } else if (pState === "flapping") {
+          ledColor = (blinkStep + j) % 2 === 0 ? NETWORK_COLORS.portFlapping : "#451a03";
+        }
+        ctx.fillStyle = ledColor;
+        ctx.fillRect(px + 2, py + 1, Math.max(5, pw - 4), 8);
+      }
+    }
+  }
+
+  // Device status overlay on port bay (upgrading / rebooting / down)
+  if (isUpgrading) {
+    ctx.fillStyle = "rgba(7, 17, 30, 0.86)";
+    roundRect(ctx, bayX + 10, bayY + 8, bayW - 20, bayH - 16, 8);
+    ctx.fill();
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    const label = resolved.activity || "installing new image";
+    ctx.fillStyle = "#bae6fd";
+    ctx.font = `800 ${isRouter ? 44 : 30}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, bayX + bayW * 0.5, bayY + bayH * 0.34, bayW - 44);
+
+    // Progress bar track + fill
+    const barX = bayX + 34;
+    const barW = bayW - 68;
+    const barH = isRouter ? 28 : 18;
+    const barY = bayY + bayH * 0.64;
+    ctx.fillStyle = "#0f172a";
+    roundRect(ctx, barX, barY, barW, barH, 6);
+    ctx.fill();
+    ctx.fillStyle = "#38bdf8";
+    roundRect(ctx, barX, barY, Math.max(18, barW * Math.max(0.05, resolved.progress)), barH, 6);
+    ctx.fill();
+  } else if (isRebooting) {
+    ctx.fillStyle = "rgba(28, 19, 4, 0.88)";
+    roundRect(ctx, bayX + 14, bayY + 10, bayW - 28, bayH - 20, 8);
+    ctx.fill();
+    ctx.strokeStyle = NETWORK_COLORS.statusRebooting;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    const label = resolved.activity || "reloading";
+    ctx.fillStyle = "#fde68a";
+    ctx.font = `800 ${isRouter ? 54 : 38}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label.toUpperCase(), bayX + bayW * 0.5, bayY + bayH * 0.52, bayW - 48);
+  } else if (isDown) {
+    ctx.fillStyle = "rgba(38, 8, 12, 0.90)";
+    roundRect(ctx, bayX + 14, bayY + 10, bayW - 28, bayH - 20, 8);
+    ctx.fill();
+    ctx.strokeStyle = NETWORK_COLORS.statusDown;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    // Red X icon on left + DOWN text
+    const cx = bayX + 76;
+    const cy = bayY + bayH * 0.5;
+    const xr = isRouter ? 28 : 18;
+    ctx.strokeStyle = NETWORK_COLORS.statusDown;
+    ctx.lineWidth = isRouter ? 10 : 7;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(cx - xr, cy - xr);
+    ctx.lineTo(cx + xr, cy + xr);
+    ctx.moveTo(cx + xr, cy - xr);
+    ctx.lineTo(cx - xr, cy + xr);
+    ctx.stroke();
+
+    ctx.fillStyle = "#fecaca";
+    ctx.font = `900 ${isRouter ? 58 : 42}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(
+      resolved.activity ? resolved.activity.toUpperCase() : "DOWN",
+      bayX + bayW * 0.56,
+      bayY + bayH * 0.52,
+      bayW - 140,
+    );
+  }
+
+  // Name plate section (x: 604..958)
+  const plateX = 604;
+  const plateY = isRouter ? 18 : 10;
+  const plateW = 354;
+  const plateH = h - plateY * 2;
+
+  ctx.fillStyle = isDown ? "#22090d" : "#090f19";
+  roundRect(ctx, plateX, plateY, plateW, plateH, 10);
+  ctx.fill();
+  ctx.strokeStyle = isDown
+    ? NETWORK_COLORS.statusDown
+    : isRebooting
+      ? NETWORK_COLORS.statusRebooting
+      : isUpgrading
+        ? NETWORK_COLORS.statusUpgrading
+        : d.kind === "spine-switch" || d.kind === "router"
+          ? NETWORK_COLORS.rackNetAccent
+          : "#3b4c66";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  const kindTag =
+    d.kind === "leaf-switch"
+      ? "LEAF"
+      : d.kind === "spine-switch"
+        ? "SPINE"
+        : d.kind === "mgmt-switch"
+          ? "MGMT"
+          : "ROUTER";
+
+  if (isRouter) {
+    ctx.fillStyle = isDown ? "#fca5a5" : "#ffffff";
+    ctx.font = "900 84px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(d.name, plateX + plateW * 0.5, plateY + plateH * 0.36, plateW - 24);
+
+    const sub = resolved.firmware ? `${kindTag} · ${resolved.firmware}` : kindTag;
+    ctx.fillStyle = "#162436";
+    roundRect(ctx, plateX + 22, plateY + plateH * 0.62, plateW - 44, plateH * 0.28, 10);
+    ctx.fill();
+    ctx.fillStyle = "#94e2d5";
+    ctx.font = "800 40px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillText(sub, plateX + plateW * 0.5, plateY + plateH * 0.77, plateW - 56);
+  } else {
+    ctx.fillStyle = isDown ? "#fca5a5" : "#ffffff";
+    ctx.font = "900 66px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    const hasSub = Boolean(resolved.firmware);
+    ctx.fillText(
+      d.name,
+      plateX + 16,
+      h * 0.52,
+      hasSub ? plateW - 128 : plateW - 96,
+    );
+
+    // Compact right pill inside nameplate for firmware or role tag
+    const pillW = hasSub ? 104 : 78;
+    const pillH = plateH - 18;
+    const pillX = plateX + plateW - pillW - 10;
+    const pillY = plateY + 9;
+    ctx.fillStyle = "#142032";
+    roundRect(ctx, pillX, pillY, pillW, pillH, 8);
+    ctx.fill();
+    ctx.fillStyle = d.kind === "spine-switch" ? "#99f6e4" : "#93c5fd";
+    ctx.font = `800 ${hasSub ? 30 : 28}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.fillText(
+      resolved.firmware || kindTag,
+      pillX + pillW * 0.5,
+      h * 0.52,
+      pillW - 8,
+    );
+  }
+
+  // Right ear status LED (x: 968..1012)
+  ctx.fillStyle = "#0b1019";
+  roundRect(ctx, 968, 12, 44, h - 24, 6);
+  ctx.fill();
+  ctx.strokeStyle = "#2b384d";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  let statusColor: string = NETWORK_COLORS.statusUp;
+  if (isDown) {
+    statusColor = blinkStep % 2 === 0 ? NETWORK_COLORS.statusDown : "#450a0a";
+  } else if (isRebooting) {
+    statusColor = blinkStep % 2 === 0 ? NETWORK_COLORS.statusRebooting : "#451a03";
+  } else if (isUpgrading) {
+    statusColor = blinkStep % 2 === 0 ? NETWORK_COLORS.statusUpgrading : "#0c4a6e";
+  }
+  ctx.fillStyle = statusColor;
+  const ledR = isRouter ? 14 : 11;
+  ctx.beginPath();
+  ctx.arc(990, h * 0.5, ledR, 0, Math.PI * 2);
+  ctx.fill();
+
+  texture.needsUpdate = true;
+}
+
+export function createUpstreamWallTexture(
+  label: string,
+  anisotropy: number,
+): THREE.CanvasTexture {
+  const canvas = makeCanvas(512, 192);
+  const ctx = canvas.getContext("2d")!;
+
+  ctx.fillStyle = "#091722";
+  roundRect(ctx, 4, 4, 504, 184, 18);
+  ctx.fill();
+
+  ctx.strokeStyle = NETWORK_COLORS.wanCable;
+  ctx.lineWidth = 6;
+  ctx.stroke();
+
+  // Simple clean globe glyph on left (no vendor logos)
+  const gx = 68;
+  const gy = 96;
+  const gr = 34;
+  ctx.strokeStyle = NETWORK_COLORS.wanCable;
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.arc(gx, gy, gr, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.ellipse(gx, gy, gr * 0.48, gr, 0, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(gx - gr, gy);
+  ctx.lineTo(gx + gr, gy);
+  ctx.stroke();
+
+  ctx.fillStyle = "#d1fae5";
+  ctx.font = "800 44px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label || "Upstream network", 118, 76, 376);
+
+  ctx.fillStyle = "#6ee7b7";
+  ctx.font = "700 30px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillText("EDGE WAN", 118, 128, 376);
+
+  return finalizeTexture(canvas, anisotropy);
+}
+
+export function createDownLinkMarkerTexture(anisotropy: number): THREE.CanvasTexture {
+  const canvas = makeCanvas(128, 128);
+  const ctx = canvas.getContext("2d")!;
+
+  ctx.fillStyle = "#3b0a10";
+  ctx.beginPath();
+  ctx.arc(64, 64, 54, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = NETWORK_COLORS.downCable;
+  ctx.lineWidth = 9;
+  ctx.stroke();
+
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 14;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(38, 38);
+  ctx.lineTo(90, 90);
+  ctx.moveTo(90, 38);
+  ctx.lineTo(38, 90);
+  ctx.stroke();
+
+  return finalizeTexture(canvas, anisotropy);
+}
+
+export function createNoNetworkBadgeTexture(anisotropy: number): THREE.CanvasTexture {
+  const canvas = makeCanvas(448, 112);
+  const ctx = canvas.getContext("2d")!;
+
+  ctx.fillStyle = "#340a10";
+  roundRect(ctx, 4, 4, 440, 104, 16);
+  ctx.fill();
+
+  ctx.strokeStyle = STATUS_COLORS.failed;
+  ctx.lineWidth = 7;
+  ctx.stroke();
+
+  // Crossed circle icon
+  const cx = 54;
+  const cy = 56;
+  ctx.strokeStyle = "#fca5a5";
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 26, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(cx - 18, cy - 18);
+  ctx.lineTo(cx + 18, cy + 18);
+  ctx.stroke();
+
+  ctx.fillStyle = "#fee2e2";
+  ctx.font = "900 44px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText("NO NETWORK", 98, 58, 332);
+
+  return finalizeTexture(canvas, anisotropy);
+}
+
+export function createUnreachablePodTexture(anisotropy: number): THREE.CanvasTexture {
+  const canvas = makeCanvas(128, 128);
+  const ctx = canvas.getContext("2d")!;
+
+  // Semi-desaturated hatched base
+  ctx.fillStyle = "#cbd5e1";
+  ctx.fillRect(0, 0, 128, 128);
+
+  // Bold diagonal hatching so unreachable pods stand out without relying on color
+  ctx.strokeStyle = "#334155";
+  ctx.lineWidth = 9;
+  for (let i = -128; i < 256; i += 22) {
+    ctx.beginPath();
+    ctx.moveTo(i, 128);
+    ctx.lineTo(i + 128, 0);
+    ctx.stroke();
+  }
+
+  // Crisp outer frame
+  ctx.strokeStyle = "#f8fafc";
+  ctx.lineWidth = 8;
+  ctx.strokeRect(4, 4, 120, 120);
+
+  // Dark center circle with high-contrast "?" marker
+  ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
+  ctx.beginPath();
+  ctx.arc(64, 64, 34, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#fde68a";
+  ctx.lineWidth = 5;
+  ctx.stroke();
+
+  ctx.fillStyle = "#fef08a";
+  ctx.font = "900 54px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("?", 64, 67);
+
+  return finalizeTexture(canvas, anisotropy);
+}
+
+export function createNodeTimerStripTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(640, 112);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawNodeTimerStrip(
+  target: DynamicCanvasTexture,
+  text: string,
+  tone: TimerStripTone,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const bg =
+    tone === "alert"
+      ? "#330a0f"
+      : tone === "paused"
+        ? "#1e1036"
+        : tone === "delete"
+          ? "#2c1206"
+          : "#241804";
+  const border =
+    tone === "alert"
+      ? NETWORK_COLORS.timerAlert
+      : tone === "paused"
+        ? NETWORK_COLORS.timerPaused
+        : tone === "delete"
+          ? NETWORK_COLORS.timerDelete
+          : NETWORK_COLORS.timerGrace;
+  const fg =
+    tone === "alert"
+      ? "#fee2e2"
+      : tone === "paused"
+        ? "#ede9fe"
+        : tone === "delete"
+          ? "#ffedd5"
+          : "#fef3c7";
+
+  ctx.fillStyle = bg;
+  roundRect(ctx, 4, 4, w - 8, h - 8, 16);
+  ctx.fill();
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 7;
+  ctx.stroke();
+
+  // Clock glyph on the left
+  drawClockGlyph(ctx, 50, h * 0.5, 24, border);
+
+  ctx.fillStyle = fg;
+  ctx.font = "800 44px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, 92, h * 0.52, w - 114);
+
+  texture.needsUpdate = true;
+}
+
+export function createTaintBadgeTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(560, 88);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawTaintBadge(
+  target: DynamicCanvasTexture,
+  taintSummary: string,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.fillStyle = "#261205";
+  roundRect(ctx, 3, 3, w - 6, h - 6, 12);
+  ctx.fill();
+  ctx.strokeStyle = "#f97316";
+  ctx.lineWidth = 5;
+  ctx.stroke();
+
+  // Small "TAINT" pill on the left
+  ctx.fillStyle = "#f97316";
+  roundRect(ctx, 12, 14, 124, h - 28, 8);
+  ctx.fill();
+  ctx.fillStyle = "#1a0a02";
+  ctx.font = "900 32px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("TAINT", 74, h * 0.52);
+
+  ctx.fillStyle = "#ffedd5";
+  ctx.font = "800 36px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(taintSummary, 150, h * 0.52, w - 166);
+
+  texture.needsUpdate = true;
+}
+
+export function createVipFlagTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(384, 128);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawVipFlag(
+  target: DynamicCanvasTexture,
+  name: string,
+  accentHex: string,
+  offline: boolean,
+  offlineLabel: string,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  // Flag pennant shape (pointed right notch)
+  const bg = offline ? "#161c26" : "#0b1a2e";
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.moveTo(8, 8);
+  ctx.lineTo(w - 30, 8);
+  ctx.lineTo(w - 8, h * 0.5);
+  ctx.lineTo(w - 30, h - 8);
+  ctx.lineTo(8, h - 8);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = offline ? "#64748b" : accentHex;
+  ctx.lineWidth = 7;
+  ctx.stroke();
+
+  // Left indicator dot
+  ctx.fillStyle = offline ? "#475569" : accentHex;
+  ctx.beginPath();
+  ctx.arc(38, h * 0.5, 13, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = offline ? "#94a3b8" : "#f8fafc";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  if (offline) {
+    ctx.font = "800 44px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillText(name, 64, h * 0.36, w - 104);
+    ctx.fillStyle = "#fca5a5";
+    ctx.font = "800 32px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillText(offlineLabel, 64, h * 0.74, w - 104);
+  } else {
+    ctx.font = "900 50px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillText(name, 64, h * 0.52, w - 104);
+  }
+
+  texture.needsUpdate = true;
+}
+
+export function createZoneModeBannerTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(896, 152);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawZoneModeBanner(
+  target: DynamicCanvasTexture,
+  info: ZoneModeBannerInfo,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const isFull = info.severity === "full";
+  ctx.fillStyle = isFull ? "#230c34" : "#1c1230";
+  roundRect(ctx, 5, 5, w - 10, h - 10, 20);
+  ctx.fill();
+
+  ctx.strokeStyle = isFull ? "#c084fc" : "#a78bfa";
+  ctx.lineWidth = 8;
+  ctx.stroke();
+
+  // Pause icon badge on left
+  ctx.fillStyle = isFull ? "#c084fc" : "#a78bfa";
+  roundRect(ctx, 26, 30, 82, 92, 14);
+  ctx.fill();
+  ctx.fillStyle = "#140722";
+  ctx.fillRect(46, 48, 16, 56);
+  ctx.fillRect(72, 48, 16, 56);
+
+  ctx.fillStyle = "#f5f3ff";
+  ctx.font = "900 52px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(info.title, 130, 56, w - 154);
+
+  ctx.fillStyle = "#ddd6fe";
+  ctx.font = "700 34px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillText(info.detail, 130, 108, w - 154);
+
+  texture.needsUpdate = true;
 }
