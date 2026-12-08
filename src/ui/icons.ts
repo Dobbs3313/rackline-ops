@@ -19,7 +19,11 @@ export type UiIconName =
   | "layers"
   | "activity"
   | "terminal"
-  | "server";
+  | "server"
+  | "database"
+  | "crown"
+  | "archive"
+  | "rewind";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -138,6 +142,24 @@ const ICON_SHAPES: Record<UiIconName, SvgShapeSpec[]> = {
     { tag: "polyline", points: "2 12 12 17 22 12" },
   ],
   activity: [{ tag: "polyline", points: "22 12 18 12 15 21 9 3 6 12 2 12" }],
+  database: [
+    { tag: "path", d: "M4 6c0 1.66 3.58 3 8 3s8-1.34 8-3-3.58-3-8-3-8 1.34-8 3Z" },
+    { tag: "path", d: "M4 6v6c0 1.66 3.58 3 8 3s8-1.34 8-3V6" },
+    { tag: "path", d: "M4 12v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6" },
+  ],
+  crown: [
+    { tag: "path", d: "M3 18h18l-1.5-10-4.5 4-3-6-3 6-4.5-4L3 18Z" },
+    { tag: "line", x1: "4", y1: "21", x2: "20", y2: "21" },
+  ],
+  archive: [
+    { tag: "rect", x: "2", y: "4", width: "20", height: "5", rx: "1" },
+    { tag: "path", d: "M4 9v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9" },
+    { tag: "line", x1: "10", y1: "13", x2: "14", y2: "13" },
+  ],
+  rewind: [
+    { tag: "polygon", points: "11 19 2 12 11 5 11 19" },
+    { tag: "polygon", points: "22 19 13 12 22 5 22 19" },
+  ],
 };
 
 export function createIcon(name: UiIconName, className = "ui-icon"): SVGSVGElement {

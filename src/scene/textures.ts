@@ -1,5 +1,11 @@
 import * as THREE from "three";
-import { STATUS_COLORS, type FormFactor, type NodeLifecycle } from "../core/contracts";
+import {
+  STATUS_COLORS,
+  type FormFactor,
+  type NodeLifecycle,
+  type PowerState,
+} from "../core/contracts";
+import type { DatastoreMemberBadgeInfo } from "./layout";
 
 function makeCanvas(width: number, height: number): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
@@ -276,6 +282,7 @@ export function drawNodePlate(
   version: string,
   isNewVersion: boolean,
   lifecycle: NodeLifecycle,
+  power: PowerState = "on",
 ): void {
   const { ctx, canvas, texture } = target;
   const w = canvas.width;
@@ -284,8 +291,8 @@ export function drawNodePlate(
 
   ctx.clearRect(0, 0, w, h);
 
-  const isFailed = lifecycle === "failed";
-  const isOff = lifecycle === "rebooting";
+  const isFailed = lifecycle === "failed" || power === "faulted";
+  const isOff = lifecycle === "rebooting" || power === "off";
 
   // Plate background
   ctx.fillStyle = isFailed ? "#290b0f" : isOff ? "#090c12" : "#0e1624";
@@ -899,6 +906,338 @@ export function createPodTexture(anisotropy: number): THREE.CanvasTexture {
   ctx.strokeRect(14, 14, 100, 100);
 
   return finalizeTexture(canvas, anisotropy);
+}
+
+export function createDatastoreBadgeTexture(
+  anisotropy: number,
+): DynamicCanvasTexture {
+  const canvas = makeCanvas(768, 96);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawDatastoreBadge(
+  target: DynamicCanvasTexture,
+  info: DatastoreMemberBadgeInfo,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const isLeader = info.status === "leader";
+  const isHealthy = info.status === "healthy";
+  const isUnhealthy = info.status === "unhealthy";
+  const isRemoved = info.status === "removed";
+
+  // Background fill
+  ctx.fillStyle = isLeader
+    ? "#1d1404"
+    : isHealthy
+      ? "#071c15"
+      : isUnhealthy
+        ? "#2a090e"
+        : "#0d121b";
+  roundRect(ctx, 4, 4, w - 8, h - 8, 16);
+  ctx.fill();
+
+  // Outer border (dashed when removed)
+  ctx.save();
+  ctx.strokeStyle = info.accentHex;
+  ctx.lineWidth = isLeader || isUnhealthy ? 7 : 6;
+  if (isRemoved) {
+    ctx.setLineDash([14, 10]);
+  }
+  roundRect(ctx, 4, 4, w - 8, h - 8, 16);
+  ctx.stroke();
+  ctx.restore();
+
+  // Left emblem (always paired with text for color-blind safety)
+  const iconCx = 48;
+  const iconCy = h * 0.5;
+  if (isLeader) {
+    // Crisp 5-point gold crown/star emblem + active green dot
+    drawStar(ctx, iconCx, iconCy, 5, 28, 13, "#fbbf24", "#fef08a");
+    ctx.fillStyle = STATUS_COLORS.newVersion;
+    ctx.beginPath();
+    ctx.arc(iconCx + 24, iconCy + 20, 8, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (isHealthy) {
+    ctx.fillStyle = STATUS_COLORS.newVersion;
+    ctx.beginPath();
+    ctx.arc(iconCx, iconCy, 24, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#04110b";
+    ctx.lineWidth = 7;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(iconCx - 11, iconCy + 1);
+    ctx.lineTo(iconCx - 3, iconCy + 9);
+    ctx.lineTo(iconCx + 12, iconCy - 9);
+    ctx.stroke();
+  } else if (isUnhealthy) {
+    ctx.fillStyle = STATUS_COLORS.failed;
+    ctx.beginPath();
+    ctx.moveTo(iconCx, iconCy - 25);
+    ctx.lineTo(iconCx + 26, iconCy + 21);
+    ctx.lineTo(iconCx - 26, iconCy + 21);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "900 32px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("!", iconCx, iconCy + 6);
+  } else {
+    ctx.strokeStyle = "#64748b";
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(iconCx, iconCy, 22, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(iconCx - 12, iconCy - 12);
+    ctx.lineTo(iconCx + 12, iconCy + 12);
+    ctx.moveTo(iconCx + 12, iconCy - 12);
+    ctx.lineTo(iconCx - 12, iconCy + 12);
+    ctx.stroke();
+  }
+
+  // Datastore kind text (e.g. "ETCD")
+  const kindLabel = info.kind.toUpperCase();
+  ctx.fillStyle = isRemoved ? "#94a3b8" : isUnhealthy ? "#fee2e2" : "#f8fafc";
+  ctx.font = "800 50px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(kindLabel, 92, h * 0.52, 230);
+
+  if (isRemoved) {
+    // Subtle strikethrough across datastore kind text
+    const metrics = ctx.measureText(kindLabel);
+    const strikeW = Math.min(metrics.width, 230);
+    ctx.strokeStyle = "#94a3b8";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(90, h * 0.5);
+    ctx.lineTo(94 + strikeW, h * 0.5);
+    ctx.stroke();
+  }
+
+  // Right status pill
+  const pillX = 342;
+  const pillY = 12;
+  const pillW = w - pillX - 14;
+  const pillH = h - 24;
+
+  ctx.fillStyle = isLeader
+    ? "#f59e0b"
+    : isHealthy
+      ? "#113b2c"
+      : isUnhealthy
+        ? STATUS_COLORS.failed
+        : "#1e293b";
+  roundRect(ctx, pillX, pillY, pillW, pillH, 12);
+  ctx.fill();
+
+  if (isHealthy) {
+    ctx.strokeStyle = STATUS_COLORS.newVersion;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+
+  const pillText = isLeader
+    ? "★ LEADER"
+    : isHealthy
+      ? "HEALTHY"
+      : isUnhealthy
+        ? "UNHEALTHY"
+        : "REMOVED";
+
+  ctx.fillStyle = isLeader
+    ? "#140b01"
+    : isHealthy
+      ? "#a7f3d0"
+      : isUnhealthy
+        ? "#ffffff"
+        : "#94a3b8";
+  ctx.font = `900 ${isLeader ? 48 : 44}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(pillText, pillX + pillW * 0.5, h * 0.52, pillW - 24);
+
+  texture.needsUpdate = true;
+}
+
+export function createDissolveLabelTexture(
+  anisotropy: number,
+): DynamicCanvasTexture {
+  const canvas = makeCanvas(640, 160);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawDissolveLabel(
+  target: DynamicCanvasTexture,
+  workloadName: string,
+  colorHex: string,
+  subtitle = "created after the backup — gone",
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  // Dark violet-indigo translucent card
+  ctx.fillStyle = "rgba(17, 11, 34, 0.94)";
+  roundRect(ctx, 5, 5, w - 10, h - 10, 20);
+  ctx.fill();
+
+  ctx.strokeStyle = "#c084fc";
+  ctx.lineWidth = 6;
+  ctx.stroke();
+
+  // Left vector rewind glyph (<<)
+  drawRewindGlyph(ctx, 44, 52, 16, "#c084fc");
+
+  // Workload color dot
+  ctx.fillStyle = colorHex;
+  ctx.beginPath();
+  ctx.arc(96, 52, 14, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  // Workload name (bold, crossed out gently to reinforce removal)
+  ctx.fillStyle = "#f8fafc";
+  ctx.font = "800 46px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(workloadName, 124, 54, w - 150);
+
+  // Bottom pill: "created after the backup — gone"
+  ctx.fillStyle = "#3b1749";
+  roundRect(ctx, 20, 92, w - 40, 50, 12);
+  ctx.fill();
+  ctx.strokeStyle = "#f472b6";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  ctx.fillStyle = "#fef08a";
+  ctx.font = "800 32px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(subtitle, w * 0.5, 118, w - 64);
+
+  texture.needsUpdate = true;
+}
+
+export function createRewindBannerTexture(
+  anisotropy: number,
+): DynamicCanvasTexture {
+  const canvas = makeCanvas(768, 144);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawRewindBanner(
+  target: DynamicCanvasTexture,
+  backupLabel?: string,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.fillStyle = "rgba(18, 12, 38, 0.95)";
+  roundRect(ctx, 6, 6, w - 12, h - 12, 22);
+  ctx.fill();
+
+  ctx.strokeStyle = "#a78bfa";
+  ctx.lineWidth = 8;
+  ctx.stroke();
+
+  // Left vector rewind icon (<<)
+  drawRewindGlyph(ctx, 64, h * 0.5, 24, "#38bdf8");
+
+  ctx.fillStyle = "#f5f3ff";
+  ctx.font = "900 44px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText("REWINDING TO BACKUP", 118, 52, w - 144);
+
+  const sub = backupLabel?.trim()
+    ? backupLabel.trim()
+    : "Restoring earlier cluster state";
+  ctx.fillStyle = "#c4b5fd";
+  ctx.font = "700 30px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillText(sub, 118, 102, w - 144);
+
+  texture.needsUpdate = true;
+}
+
+function drawStar(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  spikes: number,
+  outerRadius: number,
+  innerRadius: number,
+  fillStyle: string,
+  strokeStyle: string,
+): void {
+  let rot = (Math.PI / 2) * 3;
+  const step = Math.PI / spikes;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - outerRadius);
+  for (let i = 0; i < spikes; i++) {
+    ctx.lineTo(
+      cx + Math.cos(rot) * outerRadius,
+      cy + Math.sin(rot) * outerRadius,
+    );
+    rot += step;
+    ctx.lineTo(
+      cx + Math.cos(rot) * innerRadius,
+      cy + Math.sin(rot) * innerRadius,
+    );
+    rot += step;
+  }
+  ctx.closePath();
+  ctx.fillStyle = fillStyle;
+  ctx.fill();
+  ctx.strokeStyle = strokeStyle;
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+}
+
+function drawRewindGlyph(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  size: number,
+  color: string,
+): void {
+  ctx.fillStyle = color;
+  // Right triangle
+  ctx.beginPath();
+  ctx.moveTo(cx + size, cy - size * 0.72);
+  ctx.lineTo(cx + size, cy + size * 0.72);
+  ctx.lineTo(cx, cy);
+  ctx.closePath();
+  ctx.fill();
+  // Left triangle
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - size * 0.72);
+  ctx.lineTo(cx, cy + size * 0.72);
+  ctx.lineTo(cx - size, cy);
+  ctx.closePath();
+  ctx.fill();
 }
 
 function roundRect(

@@ -8,7 +8,13 @@ import {
   type NodeState,
   type SceneController,
 } from "../core/contracts";
-import { SceneAnimationState, type ActiveFlightArc, type RenderedPodInstance } from "./animation";
+import {
+  SceneAnimationState,
+  type ActiveFlightArc,
+  type RenderedDissolvingLabel,
+  type RenderedDissolvingPod,
+  type RenderedPodInstance,
+} from "./animation";
 import {
   CAMERA_FOV_DEG,
   PENDING_PAD_DEPTH,
@@ -23,9 +29,11 @@ import {
   RACK_INNER_WIDTH,
   RACK_WIDTH,
   SERVER_DEPTH,
+  SERVER_FRONT_Z,
   U_HEIGHT,
   VM_SHELF_WIDTH,
   clamp,
+  classifyBareMetalProvisionStage,
   computeAllPodPlacements,
   computeAutoFollowFraming,
   computeDatacenterLayout,
@@ -35,6 +43,7 @@ import {
   computeVmPlacements,
   easeInOutCubic,
   evaluateFlightArc,
+  findDatastoreMemberForNode,
   formatActiveFocusLabel,
   hasCommandOperationLog,
   isNodeActiveFocus,
@@ -54,6 +63,8 @@ import {
 import {
   createBlankingPanelTexture,
   createCordonTagTexture,
+  createDatastoreBadgeTexture,
+  createDissolveLabelTexture,
   createFaultBadgeTexture,
   createFloorTexture,
   createFollowMarkerTexture,
@@ -63,14 +74,18 @@ import {
   createPodTexture,
   createRackHeaderTexture,
   createRackRailTexture,
+  createRewindBannerTexture,
   createServerFrontTexture,
   createStatusTagTexture,
   createVmActivityTexture,
   createVmBlockTexture,
+  drawDatastoreBadge,
+  drawDissolveLabel,
   drawFollowMarkerTag,
   drawHostPlate,
   drawNodePlate,
   drawPendingSign,
+  drawRewindBanner,
   drawVmActivityTag,
   drawVmBlockPlate,
   type DynamicCanvasTexture,
@@ -81,6 +96,8 @@ const FLIGHT_ARC_POINTS = 18;
 const FLIGHT_ARC_SEGMENTS = FLIGHT_ARC_POINTS - 1;
 const FLIGHT_ARC_RADIUS = 0.032;
 const EVAC_OUTLINE_POOL_SIZE = 32;
+const DISSOLVE_POD_POOL_SIZE = 24;
+const DISSOLVE_LABEL_POOL_SIZE = 8;
 const INITIAL_POD_CAPACITY = 256;
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
 
@@ -139,9 +156,30 @@ interface ServerVisual {
   faultBadgeMesh: THREE.Mesh;
   statusTagMesh: THREE.Mesh;
   statusTagMat: THREE.MeshBasicMaterial;
+  datastoreBadgeMesh: THREE.Mesh;
+  datastoreBadgeMat: THREE.MeshBasicMaterial;
+  datastoreBadgeTexture: DynamicCanvasTexture;
+  lastDatastoreBadgeKey: string;
+  leaderRimGroup: THREE.Group;
+  leaderRimMats: THREE.MeshBasicMaterial[];
   shelfGroup: THREE.Group;
   shelfEdgeMat: THREE.MeshBasicMaterial;
   hitMesh: THREE.Mesh;
+}
+
+interface DissolvePodPoolSlot {
+  group: THREE.Group;
+  cubeMesh: THREE.Mesh;
+  cubeMat: THREE.MeshStandardMaterial;
+  wireMesh: THREE.Mesh;
+  wireMat: THREE.MeshBasicMaterial;
+}
+
+interface DissolveLabelPoolSlot {
+  sprite: THREE.Sprite;
+  mat: THREE.SpriteMaterial;
+  texture: DynamicCanvasTexture;
+  lastKey: string;
 }
 
 interface RackVisual {
@@ -302,6 +340,41 @@ export function createScene(
     "#131b26",
     "#60a5fa",
     "#bfdbfe",
+    anisotropy,
+  );
+  const powerOffTagTex = createStatusTagTexture(
+    "POWER OFF",
+    "#0f131b",
+    "#64748b",
+    "#94a3b8",
+    anisotropy,
+  );
+  const bmcPowerTagTex = createStatusTagTexture(
+    "BMC POWER-ON",
+    "#081e2c",
+    "#38bdf8",
+    "#bae6fd",
+    anisotropy,
+  );
+  const firmwarePostTagTex = createStatusTagTexture(
+    "FIRMWARE POST",
+    "#1f1606",
+    "#f59e0b",
+    "#fef08a",
+    anisotropy,
+  );
+  const installingOsTagTex = createStatusTagTexture(
+    "INSTALLING OS",
+    "#07212e",
+    "#22d3ee",
+    "#cffafe",
+    anisotropy,
+  );
+  const joiningTagTex = createStatusTagTexture(
+    "JOINING CLUSTER",
+    "#0c1c36",
+    "#60a5fa",
+    "#dbeafe",
     anisotropy,
   );
 
@@ -472,6 +545,79 @@ export function createScene(
   // VM shelf & VM block layer (separate from physical rack/server group)
   const vmLayerGroup = new THREE.Group();
   scene.add(vmLayerGroup);
+
+  // Cluster-restored rewind banner + dissolving pod / floating label pools
+  const dissolveGroup = new THREE.Group();
+  scene.add(dissolveGroup);
+
+  const rewindBannerTexture = createRewindBannerTexture(anisotropy);
+  let lastRewindBannerKey = "";
+  const rewindBannerGeo = new THREE.PlaneGeometry(2.75, 0.515);
+  const rewindBannerMat = new THREE.MeshBasicMaterial({
+    map: rewindBannerTexture.texture,
+    transparent: true,
+    opacity: 0,
+    depthTest: false,
+  });
+  const rewindBannerMesh = new THREE.Mesh(rewindBannerGeo, rewindBannerMat);
+  rewindBannerMesh.renderOrder = 35;
+  rewindBannerMesh.visible = false;
+  dissolveGroup.add(rewindBannerMesh);
+
+  const dissolvePodPool: DissolvePodPoolSlot[] = [];
+  for (let i = 0; i < DISSOLVE_POD_POOL_SIZE; i++) {
+    const slotGroup = new THREE.Group();
+    slotGroup.visible = false;
+    const cubeMat = new THREE.MeshStandardMaterial({
+      color: "#ffffff",
+      map: podTex,
+      roughness: 0.35,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 1,
+    });
+    const cubeMesh = new THREE.Mesh(podGeo, cubeMat);
+    slotGroup.add(cubeMesh);
+
+    const wireMat = new THREE.MeshBasicMaterial({
+      color: "#c084fc",
+      transparent: true,
+      opacity: 0.9,
+    });
+    const wireMesh = new THREE.Mesh(evacCageGeo, wireMat);
+    slotGroup.add(wireMesh);
+
+    dissolveGroup.add(slotGroup);
+    dissolvePodPool.push({
+      group: slotGroup,
+      cubeMesh,
+      cubeMat,
+      wireMesh,
+      wireMat,
+    });
+  }
+
+  const dissolveLabelPool: DissolveLabelPoolSlot[] = [];
+  for (let i = 0; i < DISSOLVE_LABEL_POOL_SIZE; i++) {
+    const texture = createDissolveLabelTexture(anisotropy);
+    const mat = new THREE.SpriteMaterial({
+      map: texture.texture,
+      transparent: true,
+      opacity: 0,
+      depthTest: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.scale.set(2.08, 0.52, 1);
+    sprite.renderOrder = 32;
+    sprite.visible = false;
+    dissolveGroup.add(sprite);
+    dissolveLabelPool.push({
+      sprite,
+      mat,
+      texture,
+      lastKey: "",
+    });
+  }
 
   // Dynamic state
   const anim = new SceneAnimationState();
@@ -649,7 +795,14 @@ export function createScene(
           const activitySuffix = bareMetalNode.activity
             ? ` · ${bareMetalNode.activity}`
             : "";
-          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle}${activitySuffix} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
+          const dsMember = findDatastoreMemberForNode(
+            currentSnapshot.datastore,
+            bareMetalNode.id,
+          );
+          const dsSuffix = dsMember
+            ? ` · ${dsMember.kind}: ${dsMember.status}`
+            : "";
+          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle}${activitySuffix}${dsSuffix} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
           showTooltip(text, badgeColor, localX, localY);
           return;
         }
@@ -733,6 +886,7 @@ export function createScene(
     for (const sv of serverVisuals.values()) {
       sv.plateTexture.texture.dispose();
       sv.followMarkerTexture.texture.dispose();
+      sv.datastoreBadgeTexture.texture.dispose();
     }
     for (const rv of rackVisuals.values()) {
       rv.headerTex?.dispose();
@@ -1059,6 +1213,8 @@ export function createScene(
         sv.chassisMat.emissiveIntensity = 0;
         sv.followGlowGroup.visible = false;
         sv.followMarkerMesh.visible = false;
+        sv.datastoreBadgeMesh.visible = false;
+        sv.leaderRimGroup.visible = false;
         continue;
       }
 
@@ -1073,10 +1229,17 @@ export function createScene(
         snapshot.toVersion,
       );
       const plateName = sv.placement.server.name ?? node.name;
-      const plateKey = `${plateName}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}`;
+      const plateKey = `${plateName}|${node.version}|${isNew ? "1" : "0"}|${node.lifecycle}|${node.power}`;
       if (sv.lastPlateKey !== plateKey) {
         sv.lastPlateKey = plateKey;
-        drawNodePlate(sv.plateTexture, plateName, node.version, isNew, node.lifecycle);
+        drawNodePlate(
+          sv.plateTexture,
+          plateName,
+          node.version,
+          isNew,
+          node.lifecycle,
+          node.power,
+        );
       }
 
       const vFlash = anim.getVersionFlashStrength(serverId);
@@ -1085,6 +1248,12 @@ export function createScene(
       const focusFlash = anim.getFocusFlashStrength(serverId);
       const activeFocus = isNodeActiveFocus(node);
       const hasCmdLog = hasCommandOperationLog(snapshot);
+      const provisionStage = classifyBareMetalProvisionStage(
+        node,
+        anim.isNodeReprovisioning(serverId),
+      );
+      const dsMember = findDatastoreMemberForNode(snapshot.datastore, serverId);
+      const restoreWave = anim.getRestoreWaveIntensity(sv.placement.centerX);
 
       // Subtle nameplate pop when version changes
       const plateScale = 1 + vFlash * 0.14;
@@ -1096,9 +1265,11 @@ export function createScene(
       const isUpdating = node.lifecycle === "updating";
       const cordoned = isNodeCordoned(node);
 
-      // Chassis tint (slightly dimmed on reboot, red tint on fault)
+      // Chassis tint (dimmed on off/reboot, waking tint on BMC power-on, red tint on fault)
       if (isFailed) {
         sv.chassisMat.color.set("#36171c");
+      } else if (provisionStage === "bmc-power-on") {
+        sv.chassisMat.color.set("#152030");
       } else if (isOff) {
         sv.chassisMat.color.set("#11151d");
       } else {
@@ -1106,10 +1277,20 @@ export function createScene(
       }
 
       // Drive activity micro-LED bar
-      if (isOff) {
+      if (provisionStage === "bmc-power-on") {
+        const bmcPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.5);
+        sv.driveLedMat.color
+          .set("#0e2f44")
+          .lerp(new THREE.Color("#38bdf8"), bmcPulse);
+      } else if (isOff) {
         sv.driveLedMat.color.set("#12161f");
       } else if (isFailed) {
         sv.driveLedMat.color.set(STATUS_COLORS.failed);
+      } else if (provisionStage === "reimaging") {
+        const imgPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 10);
+        sv.driveLedMat.color
+          .set("#22d3ee")
+          .lerp(new THREE.Color(STATUS_COLORS.newVersion), imgPulse);
       } else if (isPost) {
         sv.driveLedMat.color.set(
           postBlinkOn ? STATUS_COLORS.working : "#1f180b",
@@ -1119,7 +1300,12 @@ export function createScene(
       }
 
       // Health LED
-      if (isOff) {
+      if (provisionStage === "bmc-power-on") {
+        const bmcPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 5.5);
+        sv.healthLedMat.color
+          .set("#0c4a6e")
+          .lerp(new THREE.Color("#38bdf8"), bmcPulse);
+      } else if (isOff) {
         sv.healthLedMat.color.set("#191e28");
       } else if (isPost) {
         sv.healthLedMat.color.set(
@@ -1130,6 +1316,11 @@ export function createScene(
         sv.healthLedMat.color
           .set(STATUS_COLORS.failed)
           .lerp(new THREE.Color("#451015"), 1 - pulse);
+      } else if (provisionStage === "joining") {
+        const joinPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6);
+        sv.healthLedMat.color
+          .set("#60a5fa")
+          .lerp(new THREE.Color(STATUS_COLORS.newVersion), joinPulse * 0.55);
       } else if (node.healthLed === "green") {
         sv.healthLedMat.color.set(STATUS_COLORS.newVersion);
       } else if (node.healthLed === "amber") {
@@ -1140,10 +1331,24 @@ export function createScene(
         sv.healthLedMat.color.set(STATUS_COLORS.off);
       }
 
-      // Blue Identify (UID) LED: bright when actively focused/updating/cordoned/faulted, dim standby when idle
+      // Blue Identify (UID) LED: bright when actively focused/updating/reprovisioning/cordoned/faulted
       const activelyEngaged =
-        activeFocus || cordoned || isFailed || isUpdating || isPost || node.lifecycle === "not-ready";
-      if (isOff) {
+        activeFocus ||
+        cordoned ||
+        isFailed ||
+        isUpdating ||
+        isPost ||
+        provisionStage !== "none" ||
+        node.lifecycle === "not-ready";
+      if (provisionStage === "powered-off") {
+        // Subtle BMC standby indicator while powered down for replacement
+        sv.identifyLedMat.color.set("#5c4414");
+      } else if (provisionStage === "bmc-power-on" || provisionStage === "post-sweep" || provisionStage === "reimaging") {
+        const uidPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 7.5);
+        sv.identifyLedMat.color
+          .set("#38bdf8")
+          .lerp(new THREE.Color("#e0f2fe"), uidPulse * 0.65);
+      } else if (isOff) {
         sv.identifyLedMat.color.set("#141923");
       } else if (activeFocus) {
         const uidPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 7.5);
@@ -1156,19 +1361,39 @@ export function createScene(
         sv.identifyLedMat.color.set("#1e4e8c");
       }
 
-      // Update progress bar (generic "UPDATING" tag when node carries activity or command log; "WRITING OS" otherwise)
-      sv.progressGroup.visible = isUpdating;
-      sv.writingTagMesh.visible = isUpdating;
-      if (isUpdating) {
-        const targetUpdatingTex =
-          activeFocus || Boolean(node.activity?.trim()) || hasCmdLog
-            ? updatingTagTex
-            : writingOsTagTex;
-        if (sv.writingTagMat.map !== targetUpdatingTex) {
-          sv.writingTagMat.map = targetUpdatingTex;
+      // Bezel progress bar + upper tag (OS write, re-imaging, POST sweep, or joining with progress)
+      const showProvisionProgress =
+        provisionStage === "post-sweep" ||
+        provisionStage === "reimaging" ||
+        (provisionStage === "bmc-power-on" && node.progress !== undefined) ||
+        (provisionStage === "joining" && node.progress !== undefined);
+      const showProgress = isUpdating || showProvisionProgress;
+      sv.progressGroup.visible = showProgress;
+      sv.writingTagMesh.visible = showProgress;
+      if (showProgress) {
+        let targetTagTex = writingOsTagTex;
+        let fillHex: string = STATUS_COLORS.working;
+        if (provisionStage === "post-sweep") {
+          targetTagTex = firmwarePostTagTex;
+          fillHex = postBlinkOn ? "#f59e0b" : "#38bdf8";
+        } else if (provisionStage === "reimaging") {
+          targetTagTex = installingOsTagTex;
+          fillHex = "#22d3ee";
+        } else if (provisionStage === "bmc-power-on") {
+          targetTagTex = bmcPowerTagTex;
+          fillHex = "#38bdf8";
+        } else if (provisionStage === "joining") {
+          targetTagTex = joiningTagTex;
+          fillHex = "#60a5fa";
+        } else if (activeFocus || Boolean(node.activity?.trim()) || hasCmdLog) {
+          targetTagTex = updatingTagTex;
+        }
+        if (sv.writingTagMat.map !== targetTagTex) {
+          sv.writingTagMat.map = targetTagTex;
           sv.writingTagMat.needsUpdate = true;
         }
-        const progress = clamp(anim.getNodeProgress(serverId, node.progress), 0.02, 1);
+        sv.progressFillMat.color.set(fillHex);
+        const progress = clamp(anim.getNodeProgress(serverId, node.progress), 0.04, 1);
         sv.progressFillMesh.scale.x = progress;
         sv.progressFillMesh.position.x = -0.27 + 0.27 * progress;
       }
@@ -1181,7 +1406,7 @@ export function createScene(
         sv.faultBadgeMesh.scale.set(faultScale, faultScale, 1);
       }
 
-      // Perimeter outline (Failed red > Cordon amber > Version/Ready green flash > Move highlight)
+      // Perimeter outline (Failed red > Cordon amber > Re-provisioning cyan/blue > Version/Ready green flash > Move highlight > Rewind pulse)
       const moveHl = anim.getNodeMoveHighlight(serverId);
       if (isFailed) {
         sv.outlineGroup.visible = true;
@@ -1211,6 +1436,27 @@ export function createScene(
           }
           m.color.copy(col);
         }
+      } else if (
+        provisionStage === "bmc-power-on" ||
+        provisionStage === "post-sweep" ||
+        provisionStage === "reimaging" ||
+        provisionStage === "joining"
+      ) {
+        sv.outlineGroup.visible = true;
+        const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.5);
+        const col =
+          provisionStage === "post-sweep"
+            ? new THREE.Color("#f59e0b").lerp(new THREE.Color("#38bdf8"), pulse * 0.55)
+            : provisionStage === "reimaging"
+              ? new THREE.Color("#06b6d4").lerp(new THREE.Color("#a5f3fc"), pulse * 0.45)
+              : provisionStage === "joining"
+                ? new THREE.Color("#3b82f6").lerp(new THREE.Color("#93c5fd"), pulse * 0.5)
+                : new THREE.Color("#38bdf8").lerp(new THREE.Color("#e0f2fe"), pulse * 0.45);
+        for (const m of sv.outlineMats) {
+          m.map = null;
+          m.color.copy(col);
+          m.needsUpdate = true;
+        }
       } else if (vFlash > 0 || rFlash > 0) {
         sv.outlineGroup.visible = true;
         for (const m of sv.outlineMats) {
@@ -1229,6 +1475,17 @@ export function createScene(
           m.color.copy(col);
           m.needsUpdate = true;
         }
+      } else if (restoreWave > 0.12) {
+        sv.outlineGroup.visible = true;
+        const col = new THREE.Color("#8b5cf6").lerp(
+          new THREE.Color("#38bdf8"),
+          clamp(restoreWave, 0, 1) * 0.45,
+        );
+        for (const m of sv.outlineMats) {
+          m.map = null;
+          m.color.copy(col);
+          m.needsUpdate = true;
+        }
       } else {
         sv.outlineGroup.visible = false;
       }
@@ -1236,10 +1493,21 @@ export function createScene(
       if (moveHl) {
         sv.chassisMat.emissive.set(moveHl.colorHex);
         sv.chassisMat.emissiveIntensity = 0.25 * moveHl.strength;
+      } else if (restoreWave > 0.08 && !isFailed) {
+        sv.chassisMat.emissive.set("#7c3aed");
+        sv.chassisMat.emissiveIntensity = 0.34 * restoreWave;
       } else if (activeFocus && !isFailed && !isOff) {
         const focusPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.5);
         sv.chassisMat.emissive.set("#0ea5e9");
         sv.chassisMat.emissiveIntensity = 0.22 + 0.14 * focusPulse + 0.24 * focusFlash;
+      } else if (
+        provisionStage === "bmc-power-on" ||
+        provisionStage === "reimaging" ||
+        provisionStage === "joining"
+      ) {
+        const pPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6);
+        sv.chassisMat.emissive.set(provisionStage === "reimaging" ? "#0891b2" : "#0284c7");
+        sv.chassisMat.emissiveIntensity = 0.14 + 0.12 * pPulse;
       } else {
         sv.chassisMat.emissive.setHex(0x000000);
         sv.chassisMat.emissiveIntensity = 0;
@@ -1286,7 +1554,7 @@ export function createScene(
           sv.followMarkerMesh.scale.set(1.06, 0.76, 1);
           sv.followMarkerMesh.position.set(
             0,
-            sv.placement.chassisHeight * 0.5 + (cordoned ? 0.275 : 0.175) + bob,
+            sv.placement.chassisHeight * 0.5 + (cordoned ? 0.275 : 0.165) + bob,
             POD_SHELF_Z + POD_SHELF_DEPTH * 0.5 + 0.03,
           );
         } else {
@@ -1299,8 +1567,28 @@ export function createScene(
         }
       }
 
-      // Status micro-tag (POST blinking, REBOOTING, STARTING)
-      if (isPost) {
+      // Status micro-tag (re-provisioning stages without bezel progress bar, or standard Lesson 1-3 POST/REBOOTING/STARTING)
+      if (showProgress) {
+        sv.statusTagMesh.visible = false;
+      } else if (provisionStage === "powered-off") {
+        sv.statusTagMesh.visible = true;
+        if (sv.statusTagMat.map !== powerOffTagTex) {
+          sv.statusTagMat.map = powerOffTagTex;
+          sv.statusTagMat.needsUpdate = true;
+        }
+      } else if (provisionStage === "bmc-power-on") {
+        sv.statusTagMesh.visible = true;
+        if (sv.statusTagMat.map !== bmcPowerTagTex) {
+          sv.statusTagMat.map = bmcPowerTagTex;
+          sv.statusTagMat.needsUpdate = true;
+        }
+      } else if (provisionStage === "joining") {
+        sv.statusTagMesh.visible = true;
+        if (sv.statusTagMat.map !== joiningTagTex) {
+          sv.statusTagMat.map = joiningTagTex;
+          sv.statusTagMat.needsUpdate = true;
+        }
+      } else if (isPost) {
         sv.statusTagMesh.visible = postBlinkOn;
         if (sv.statusTagMat.map !== postTagTex) {
           sv.statusTagMat.map = postTagTex;
@@ -1322,10 +1610,64 @@ export function createScene(
         sv.statusTagMesh.visible = false;
       }
 
+      // Datastore member badge (only rendered when snapshot.datastore is present)
+      if (dsMember) {
+        sv.datastoreBadgeMesh.visible = true;
+        const dsKey = `${dsMember.kind}|${dsMember.status}`;
+        if (sv.lastDatastoreBadgeKey !== dsKey) {
+          sv.lastDatastoreBadgeKey = dsKey;
+          drawDatastoreBadge(sv.datastoreBadgeTexture, dsMember);
+        }
+        if (sv.shelfGroup.visible) {
+          sv.datastoreBadgeMesh.position.set(
+            0,
+            sv.placement.shelfCenterY - sv.placement.centerY - 0.11,
+            sv.placement.shelfCenterZ + POD_SHELF_DEPTH * 0.5 + 0.025,
+          );
+        } else {
+          sv.datastoreBadgeMesh.position.set(
+            0,
+            -sv.placement.chassisHeight * 0.5 - 0.105,
+            sv.placement.frontZ + 0.048,
+          );
+        }
+        sv.datastoreBadgeMat.opacity = dsMember.status === "removed" ? 0.74 : 1;
+        if (dsMember.status === "unhealthy") {
+          const alertPulse = 1 + 0.028 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 7));
+          sv.datastoreBadgeMesh.scale.set(alertPulse, alertPulse, 1);
+        } else if (dsMember.status === "leader") {
+          const leaderPulse = 1 + 0.018 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 4.2));
+          sv.datastoreBadgeMesh.scale.set(leaderPulse, leaderPulse, 1);
+        } else {
+          sv.datastoreBadgeMesh.scale.set(1, 1, 1);
+        }
+
+        const showLeaderRim =
+          dsMember.status === "leader" && !isFailed && !cordoned;
+        sv.leaderRimGroup.visible = showLeaderRim;
+        if (showLeaderRim) {
+          const goldPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 4.5);
+          const goldCol = new THREE.Color("#f59e0b").lerp(
+            new THREE.Color("#fef08a"),
+            goldPulse * 0.55,
+          );
+          for (const m of sv.leaderRimMats) {
+            m.color.copy(goldCol);
+          }
+        }
+      } else {
+        sv.datastoreBadgeMesh.visible = false;
+        sv.leaderRimGroup.visible = false;
+      }
+
       // Pod shelf accent edge
       const rackWave = anim.getFinishedWaveIntensity(sv.placement.centerX);
       if (isFailed) {
         sv.shelfEdgeMat.color.set(STATUS_COLORS.failed);
+      } else if (restoreWave > 0.05) {
+        sv.shelfEdgeMat.color
+          .set("#334155")
+          .lerp(new THREE.Color("#a78bfa"), restoreWave);
       } else if (rackWave > 0.05) {
         sv.shelfEdgeMat.color
           .set("#334155")
@@ -1341,16 +1683,74 @@ export function createScene(
       }
     }
 
-    // Rack finish wave glow
+    // Rack finish wave / rewind wave / datastore quorum accent glow
+    const dsRackIds = new Set<Id>();
+    if (snapshot.datastore && currentLayout) {
+      for (const m of snapshot.datastore.members) {
+        const sp = currentLayout.serverById.get(m.nodeId);
+        if (sp) dsRackIds.add(sp.rackId);
+      }
+    }
+    const rewindState = anim.getRestoreRewindState();
     for (const rv of rackVisuals.values()) {
+      const restoreWave = anim.getRestoreWaveIntensity(rv.centerX);
       const wave = anim.getFinishedWaveIntensity(rv.centerX);
-      if (wave > 0.01) {
+      if (restoreWave > 0.01) {
+        rv.accentMat.color
+          .set("#1e293b")
+          .lerp(new THREE.Color("#a78bfa"), restoreWave);
+      } else if (wave > 0.01) {
         rv.accentMat.color
           .set("#1e293b")
           .lerp(new THREE.Color(STATUS_COLORS.newVersion), wave);
+      } else if (snapshot.datastore && dsRackIds.has(rv.rackId)) {
+        if (snapshot.datastore.quorum === "lost") {
+          const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 7.5);
+          rv.accentMat.color
+            .set("#7f1d1d")
+            .lerp(new THREE.Color(STATUS_COLORS.failed), pulse);
+        } else if (snapshot.datastore.quorum === "no-tolerance") {
+          rv.accentMat.color.set(STATUS_COLORS.working);
+        } else {
+          rv.accentMat.color.set("#1f6b51");
+        }
       } else {
         rv.accentMat.color.set("#1e293b");
       }
+    }
+
+    // Cold-aisle floor guide strip pulses violet-cyan during cluster-restored rewind
+    if (rewindState) {
+      const pulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 10);
+      aisleStripMat.color
+        .set("#8b5cf6")
+        .lerp(new THREE.Color("#38bdf8"), pulse * 0.5);
+      aisleStripMat.opacity = 0.75 + 0.25 * rewindState.strength;
+    } else {
+      aisleStripMat.color.set("#1e3a5f");
+      aisleStripMat.opacity = 0.75;
+    }
+
+    // Floating 3D rewind banner above the control-plane rack during cluster-restored pulse
+    if (rewindState && currentLayout) {
+      rewindBannerMesh.visible = true;
+      const key = rewindState.backupLabel ?? rewindState.backupId;
+      if (lastRewindBannerKey !== key) {
+        lastRewindBannerKey = key;
+        drawRewindBanner(rewindBannerTexture, rewindState.backupLabel);
+      }
+      const targetRack =
+        currentLayout.racks.find((r) => dsRackIds.has(r.rack.id)) ??
+        currentLayout.racks[0];
+      const bx = targetRack ? targetRack.centerX : 0;
+      const by = (targetRack ? targetRack.occupiedMaxY : 4.8) + 0.38;
+      const bob = Math.sin(anim.getRealTime() * 6.5) * 0.035;
+      rewindBannerMesh.position.set(bx, by + bob, SERVER_FRONT_Z + 0.34);
+      const scalePop = 0.94 + 0.06 * rewindState.strength;
+      rewindBannerMesh.scale.set(scalePop, scalePop, 1);
+      rewindBannerMat.opacity = rewindState.strength;
+    } else {
+      rewindBannerMesh.visible = false;
     }
   }
 
@@ -1692,6 +2092,52 @@ export function createScene(
     }
   }
 
+  function renderDissolveEffects(
+    dissolvingPods: readonly RenderedDissolvingPod[],
+    dissolvingLabels: readonly RenderedDissolvingLabel[],
+  ): void {
+    const podCount = Math.min(dissolvePodPool.length, dissolvingPods.length);
+    for (let i = 0; i < dissolvePodPool.length; i++) {
+      const slot = dissolvePodPool[i]!;
+      if (i < podCount) {
+        const dp = dissolvingPods[i]!;
+        slot.group.visible = true;
+        slot.group.position.copy(dp.position);
+        slot.group.scale.setScalar(dp.scale);
+        slot.group.rotation.set(
+          dp.progress * 0.7,
+          anim.getRealTime() * 2.4 + i * 0.6,
+          dp.progress * 0.45,
+        );
+        slot.cubeMat.color
+          .set(dp.colorHex)
+          .lerp(new THREE.Color("#e9d5ff"), clamp(dp.progress * 0.65, 0, 1));
+        slot.cubeMat.opacity = dp.opacity;
+        slot.wireMat.opacity = dp.opacity * 0.92;
+      } else {
+        slot.group.visible = false;
+      }
+    }
+
+    const labelCount = Math.min(dissolveLabelPool.length, dissolvingLabels.length);
+    for (let i = 0; i < dissolveLabelPool.length; i++) {
+      const slot = dissolveLabelPool[i]!;
+      if (i < labelCount) {
+        const lbl = dissolvingLabels[i]!;
+        slot.sprite.visible = true;
+        slot.sprite.position.copy(lbl.position);
+        slot.mat.opacity = lbl.opacity;
+        const key = `${lbl.workloadName}|${lbl.colorHex}|${lbl.labelText}`;
+        if (slot.lastKey !== key) {
+          slot.lastKey = key;
+          drawDissolveLabel(slot.texture, lbl.workloadName, lbl.colorHex, lbl.labelText);
+        }
+      } else {
+        slot.sprite.visible = false;
+      }
+    }
+  }
+
   function checkAutoFollow(): void {
     if (!autoFollow || !currentSnapshot || !currentLayout) return;
 
@@ -1776,7 +2222,7 @@ export function createScene(
 
     controls.update();
 
-    const { pods, flightArcs } = anim.step(
+    const { pods, flightArcs, dissolvingPods, dissolvingLabels } = anim.step(
       dt,
       currentSnapshot,
       targetPodPositions,
@@ -1789,6 +2235,7 @@ export function createScene(
       applyVmStates(currentSnapshot);
     }
     renderPodsAndArcs(pods, flightArcs);
+    renderDissolveEffects(dissolvingPods, dissolvingLabels);
 
     renderer.render(scene, camera);
   };
@@ -1997,6 +2444,23 @@ export function createScene(
       postTagTex.dispose();
       rebootTagTex.dispose();
       notReadyTagTex.dispose();
+      powerOffTagTex.dispose();
+      bmcPowerTagTex.dispose();
+      firmwarePostTagTex.dispose();
+      installingOsTagTex.dispose();
+      joiningTagTex.dispose();
+
+      rewindBannerGeo.dispose();
+      rewindBannerMat.dispose();
+      rewindBannerTexture.texture.dispose();
+      for (const slot of dissolvePodPool) {
+        slot.cubeMat.dispose();
+        slot.wireMat.dispose();
+      }
+      for (const slot of dissolveLabelPool) {
+        slot.mat.dispose();
+        slot.texture.texture.dispose();
+      }
 
       pendingPedestalGeo.dispose();
       pendingBaseGeo.dispose();
@@ -2504,10 +2968,11 @@ function createServerVisual(
     ? isNodeNewVersion(node, snapshot.fromVersion, snapshot.toVersion)
     : false;
   const initLifecycle = node?.lifecycle ?? "ready";
+  const initPower = node?.power ?? "on";
   let initPlateKey = "";
   if (node) {
-    drawNodePlate(plateTexture, initName, initVersion, initIsNew, initLifecycle);
-    initPlateKey = `${initName}|${initVersion}|${initIsNew ? "1" : "0"}|${initLifecycle}`;
+    drawNodePlate(plateTexture, initName, initVersion, initIsNew, initLifecycle, initPower);
+    initPlateKey = `${initName}|${initVersion}|${initIsNew ? "1" : "0"}|${initLifecycle}|${initPower}`;
   } else {
     drawHostPlate(plateTexture, initName, sp.server.zone, 0, false);
   }
@@ -2681,7 +3146,7 @@ function createServerVisual(
   group.add(faultBadgeMesh);
   disposables.push(faultGeo, faultMat);
 
-  // Status micro-tag (POST / REBOOTING / STARTING)
+  // Status micro-tag (POST / REBOOTING / STARTING / POWER OFF / BMC POWER-ON / JOINING)
   const statusGeo = new THREE.PlaneGeometry(0.48, 0.12);
   const statusTagMat = new THREE.MeshBasicMaterial({
     map: shared.postTagTex,
@@ -2692,6 +3157,52 @@ function createServerVisual(
   statusTagMesh.visible = false;
   group.add(statusTagMesh);
   disposables.push(statusGeo, statusTagMat);
+
+  // Datastore member badge (etcd / consensus member indicator; hidden unless snapshot.datastore is present)
+  const datastoreBadgeTexture = createDatastoreBadgeTexture(shared.anisotropy);
+  const dsBadgeGeo = new THREE.PlaneGeometry(1.56, 0.195);
+  const datastoreBadgeMat = new THREE.MeshBasicMaterial({
+    map: datastoreBadgeTexture.texture,
+    transparent: true,
+    opacity: 1,
+  });
+  const datastoreBadgeMesh = new THREE.Mesh(dsBadgeGeo, datastoreBadgeMat);
+  datastoreBadgeMesh.position.set(
+    0,
+    -sp.chassisHeight * 0.5 - 0.105,
+    sp.frontZ + 0.048,
+  );
+  datastoreBadgeMesh.renderOrder = 12;
+  datastoreBadgeMesh.visible = false;
+  group.add(datastoreBadgeMesh);
+  disposables.push(dsBadgeGeo, datastoreBadgeMat);
+
+  // Luminous golden trim rim highlighting the active datastore leader at room & control-plane presets
+  const leaderRimGroup = new THREE.Group();
+  leaderRimGroup.position.z = sp.frontZ + 0.028;
+  leaderRimGroup.visible = false;
+  group.add(leaderRimGroup);
+
+  const lW = RACK_INNER_WIDTH + 0.032;
+  const lH = sp.chassisHeight + 0.028;
+  const lT = 0.022;
+  const lHGeo = new THREE.PlaneGeometry(lW, lT);
+  const lVGeo = new THREE.PlaneGeometry(lT, lH);
+  const leaderRimMats: THREE.MeshBasicMaterial[] = [];
+  for (const [x, y, geo] of [
+    [0, lH * 0.5, lHGeo],
+    [0, -lH * 0.5, lHGeo],
+    [-lW * 0.5, 0, lVGeo],
+    [lW * 0.5, 0, lVGeo],
+  ] as const) {
+    const mat = new THREE.MeshBasicMaterial({ color: "#f59e0b" });
+    const bar = new THREE.Mesh(geo, mat);
+    bar.position.set(x, y, 0);
+    leaderRimGroup.add(bar);
+    leaderRimMats.push(mat);
+    disposables.push(mat);
+  }
+  disposables.push(lHGeo, lVGeo);
 
   // Pod shelf below server front (hidden on idle control-plane nodes with 0 pods)
   const shelfGroup = new THREE.Group();
@@ -2763,6 +3274,12 @@ function createServerVisual(
     faultBadgeMesh,
     statusTagMesh,
     statusTagMat,
+    datastoreBadgeMesh,
+    datastoreBadgeMat,
+    datastoreBadgeTexture,
+    lastDatastoreBadgeKey: "",
+    leaderRimGroup,
+    leaderRimMats,
     shelfGroup,
     shelfEdgeMat,
     hitMesh,

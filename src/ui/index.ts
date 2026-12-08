@@ -21,12 +21,16 @@ import {
   groupComponents,
   hasCommandLogLines,
   normalizeVersion,
+  parseShellPrompt,
   pluralize,
   resolveKeyAction,
   summarizeAlerts,
+  summarizeBackups,
   summarizeControlPlane,
+  summarizeDatastore,
   summarizeGroups,
   summarizeOperationLog,
+  summarizeTerminalSessions,
   summarizeWorkloads,
   type NodeComponentViewModel,
   type ScreenMode,
@@ -145,12 +149,14 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   let opLogMode: PanelMode = "compact";
   let opLogUserToggled = false;
   let opLogIsTerminal = false;
+  let selectedOpLogHost = "all";
   let workloadsCollapsed = false;
   let eventLogCollapsed = true;
   let decisionMinimized = false;
   let commandDecisionId: Id = "";
   let commandSelectedIndex = 0;
   let commandOptionButtons: HTMLButtonElement[] = [];
+  let lastRestoredBackupId: Id | null = null;
   const collapsedComponentGroups = new Set<string>();
   const toggledLargeGroups = new Set<Id>();
   const decisionPrompts = new Map<Id, string>();
@@ -158,11 +164,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
   // Render memo keys to keep 60fps updates light and preserve DOM interactions
   let lastComponentsKey = "";
+  let lastDatastoreKey = "";
   let lastGroupsKey = "";
   let lastAlertsKey = "";
   let lastAlertsSecond = -1;
   let lastWorkloadsKey = "";
   let lastPhasesKey = "";
+  let lastBackupsKey = "";
   let lastDecisionKey = "";
   let lastScenarioSelectKey = "";
   let lastEventLogVersion = 0;
@@ -259,8 +267,10 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   leftToggleAllBtn.type = "button";
   leftSubHeader.append(leftVocabBadge, leftToggleAllBtn);
   const cpSummaryBox = el("div", "cp-summary-card");
+  const datastoreCard = el("section", "datastore-card ui-hidden");
+  datastoreCard.setAttribute("aria-label", "Consensus Datastore Quorum");
   const compGroupsContainer = el("div", "section-block hud-left-details");
-  leftBody.append(leftSubHeader, cpSummaryBox, compGroupsContainer);
+  leftBody.append(leftSubHeader, cpSummaryBox, datastoreCard, compGroupsContainer);
   leftPanel.append(leftHeader, leftBody);
 
   function syncLeftPanelMode(): void {
@@ -409,16 +419,52 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     syncRightPanelMode();
   });
 
-  // Center Area (Clear over 3D scene; hosts Decision Dialog & follow notice)
+  // Center Area (Clear over 3D scene; hosts Decision Dialog, restore notice & follow notice)
   const centerArea = el("div", "hud-center");
+  const restoreNotice = el("div", "restore-notice ui-hidden");
+  restoreNotice.setAttribute("role", "status");
+  restoreNotice.setAttribute("aria-live", "polite");
   const followNotice = el("div", "follow-notice ui-hidden");
   followNotice.setAttribute("role", "status");
   followNotice.setAttribute("aria-live", "polite");
   const decisionDialog = el("div", "decision-dialog ui-hidden");
   decisionDialog.setAttribute("role", "dialog");
   decisionDialog.setAttribute("aria-modal", "false");
-  centerArea.append(followNotice, decisionDialog);
+  centerArea.append(restoreNotice, followNotice, decisionDialog);
   let followNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let restoreNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function showRestoreNotice(backupLabel: string, removedNames: string[]): void {
+    if (restoreNoticeTimer !== null) {
+      clearTimeout(restoreNoticeTimer);
+    }
+    const text =
+      removedNames.length > 0
+        ? `Cluster rewound to ${backupLabel} — removed post-backup workloads: ${removedNames.join(", ")}`
+        : `Cluster rewound to ${backupLabel}`;
+    const dismissBtn = el("button", "restore-notice-dismiss", "×");
+    dismissBtn.type = "button";
+    dismissBtn.title = "Dismiss notice";
+    dismissBtn.setAttribute("aria-label", "Dismiss restore notice");
+    dismissBtn.addEventListener("click", (ev) => {
+      blurOnMouseClick(dismissBtn, ev);
+      clearRestoreNotice();
+    });
+    restoreNotice.replaceChildren(createIcon("rewind"), el("span", "restore-notice-text", text), dismissBtn);
+    restoreNotice.classList.remove("ui-hidden");
+    restoreNoticeTimer = setTimeout(() => {
+      restoreNotice.classList.add("ui-hidden");
+      restoreNoticeTimer = null;
+    }, 8000);
+  }
+
+  function clearRestoreNotice(): void {
+    if (restoreNoticeTimer !== null) {
+      clearTimeout(restoreNoticeTimer);
+      restoreNoticeTimer = null;
+    }
+    restoreNotice.classList.add("ui-hidden");
+  }
 
   function showFollowNotice(message: string): void {
     if (followNoticeTimer !== null) {
@@ -449,10 +495,18 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   const opLogTitleGroup = el("div", "hud-panel-title-group");
   const opLogTitleIcon = createIcon("terminal");
   const opLogTitleText = el("span", "op-log-title", "Operation Log");
+  const opLogActiveHostBadge = el("span", "ui-badge ui-mono op-log-active-host ui-hidden");
   const opLogCountBadge = el("span", "ui-badge ui-mono", "0 lines");
   const opLogWarningBadge = makeBadge("warning", "0 warnings", STATUS_COLORS.cordoned, "ui-hidden");
   const opLogErrorBadge = makeBadge("error", "0 errors", STATUS_COLORS.failed, "ui-hidden");
-  opLogTitleGroup.append(opLogTitleIcon, opLogTitleText, opLogCountBadge, opLogWarningBadge, opLogErrorBadge);
+  opLogTitleGroup.append(
+    opLogTitleIcon,
+    opLogTitleText,
+    opLogActiveHostBadge,
+    opLogCountBadge,
+    opLogWarningBadge,
+    opLogErrorBadge,
+  );
 
   const opLogActions = el("div", "hud-panel-actions");
   const opLogExpandBtn = el("button", "ui-btn ui-btn-compact");
@@ -464,8 +518,12 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   opLogActions.append(opLogExpandBtn, opLogCollapseBtn);
   opLogHeader.append(opLogTitleGroup, opLogActions);
 
+  const opLogHostTabs = el("div", "op-log-host-tabs ui-hidden");
+  opLogHostTabs.setAttribute("role", "tablist");
+  opLogHostTabs.setAttribute("aria-label", "Terminal host sessions");
+
   const opLogList = el("div", "op-log-list ui-mono");
-  opLogPanel.append(opLogHeader, opLogList);
+  opLogPanel.append(opLogHeader, opLogHostTabs, opLogList);
 
   function syncOpLogMode(): void {
     opLogPanel.classList.toggle("op-log-compact", opLogMode === "compact");
@@ -524,11 +582,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
   const timelineControlsBar = el("div", "timeline-controls-bar");
   const timelineWrap = el("div", "timeline-track-wrap");
+  const timelineBackups = el("div", "timeline-backups ui-hidden");
+  timelineBackups.setAttribute("aria-label", "Cluster Backups");
   const timelineBar = el("div", "timeline-bar");
   const timelineFill = el("div", "timeline-bar-fill");
   timelineBar.appendChild(timelineFill);
   const timelinePhases = el("div", "timeline-phases");
-  timelineWrap.append(timelineBar, timelinePhases);
+  timelineWrap.append(timelineBackups, timelineBar, timelinePhases);
 
   const controlsRow = el("div", "controls-row");
 
@@ -1100,6 +1160,187 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     }
 
     compGroupsContainer.replaceChildren(fragments);
+  }
+
+  function renderDatastore(snapshot: ClusterSnapshot): void {
+    const vm = summarizeDatastore(snapshot.datastore);
+    if (!vm) {
+      datastoreCard.classList.add("ui-hidden");
+      lastDatastoreKey = "";
+      return;
+    }
+
+    datastoreCard.classList.remove("ui-hidden");
+    const key = JSON.stringify([
+      vm.kind,
+      vm.quorum,
+      vm.quorumLabel,
+      vm.message ?? "",
+      ...vm.members.map((m) => [m.nodeId, m.name, m.healthy, m.isLeader, m.removed]),
+    ]);
+    if (key === lastDatastoreKey) return;
+    lastDatastoreKey = key;
+
+    datastoreCard.classList.toggle("datastore-quorum-healthy", vm.quorum === "healthy");
+    datastoreCard.classList.toggle("datastore-quorum-no-tolerance", vm.quorum === "no-tolerance");
+    datastoreCard.classList.toggle("datastore-quorum-lost", vm.quorum === "lost");
+
+    const header = el("div", "datastore-header");
+    const titleWrap = el("div", "datastore-title-wrap");
+    titleWrap.append(
+      createIcon("database"),
+      el("span", "datastore-kind", vm.kind),
+      el("span", "datastore-subtitle", "Quorum"),
+    );
+    const quorumBadge = makeBadge(vm.quorumIcon, vm.quorumLabel, vm.quorumColor, "datastore-quorum-badge");
+    quorumBadge.title = `${vm.kind}: ${vm.quorumLabel}`;
+    header.append(titleWrap, quorumBadge);
+
+    // Visual segmented quorum meter (one bar segment per member)
+    const meter = el("div", "datastore-meter");
+    meter.setAttribute("role", "meter");
+    meter.setAttribute("aria-label", `${vm.kind} quorum: ${vm.quorumLabel}`);
+    meter.setAttribute("aria-valuemin", "0");
+    meter.setAttribute("aria-valuemax", String(Math.max(1, vm.activeCount || vm.totalCount)));
+    meter.setAttribute("aria-valuenow", String(vm.healthyCount));
+    for (const member of vm.members) {
+      const seg = el("span", `datastore-meter-seg datastore-meter-seg-${member.statusKey}`);
+      seg.title = `${member.name} (${member.nodeId}): ${member.statusLabel}${member.isLeader ? " · Leader" : ""}`;
+      meter.appendChild(seg);
+    }
+
+    const fragments = document.createDocumentFragment();
+    fragments.append(header, meter);
+
+    if (vm.message) {
+      const msg = el("div", "datastore-message", vm.message);
+      msg.setAttribute("role", "status");
+      fragments.appendChild(msg);
+    }
+
+    const membersList = el("div", "datastore-members-list");
+    for (const member of vm.members) {
+      const row = el("div", `datastore-member-row datastore-member-${member.statusKey}`);
+      row.setAttribute("data-node-id", member.nodeId);
+
+      const identity = el("div", "datastore-member-identity");
+      const statusIconWrap = el("span", "datastore-member-icon");
+      statusIconWrap.style.color = member.statusColor;
+      statusIconWrap.appendChild(createIcon(member.statusIcon));
+
+      const nameEl = el("span", "datastore-member-name ui-mono", member.name);
+      nameEl.title = `${member.name} (${member.nodeId})`;
+      identity.append(statusIconWrap, nameEl);
+
+      if (member.nodeId !== member.name) {
+        const nodeTag = el("span", "datastore-member-node ui-mono", member.nodeId);
+        nodeTag.title = `Node ${member.nodeId}`;
+        identity.appendChild(nodeTag);
+      }
+
+      const badges = el("div", "datastore-member-badges");
+      if (member.isLeader) {
+        badges.appendChild(makeBadge("crown", "Leader", "#facc15", "datastore-leader-badge"));
+      }
+      badges.appendChild(
+        makeBadge(member.statusIcon, member.statusLabel, member.statusColor, "datastore-status-badge"),
+      );
+
+      row.append(identity, badges);
+      membersList.appendChild(row);
+    }
+
+    fragments.appendChild(membersList);
+    datastoreCard.replaceChildren(fragments);
+  }
+
+  function renderBackups(snapshot: ClusterSnapshot): void {
+    const backups = summarizeBackups(snapshot.backups);
+    if (backups.length === 0) {
+      timelineBackups.classList.add("ui-hidden");
+      lastBackupsKey = "";
+      return;
+    }
+
+    timelineBackups.classList.remove("ui-hidden");
+    const key = JSON.stringify([
+      lastRestoredBackupId ?? "",
+      ...backups.map((b) => [
+        b.id,
+        b.label,
+        b.takenAtSimSeconds,
+        b.version,
+        b.location,
+        b.usable,
+        b.reason ?? "",
+      ]),
+    ]);
+    if (key === lastBackupsKey) return;
+    lastBackupsKey = key;
+
+    const labelEl = el("div", "timeline-backups-label");
+    labelEl.append(createIcon("archive"), el("span", undefined, `Backups (${backups.length})`));
+
+    const listEl = el("div", "timeline-backups-list");
+    for (const backup of backups) {
+      const isRestored = lastRestoredBackupId === backup.id;
+      const wrap = el("div", "backup-marker-wrap");
+
+      const markerBtn = el(
+        "button",
+        `backup-marker${backup.usable ? " backup-marker-usable" : " backup-marker-unusable"}${isRestored ? " backup-marker-restored" : ""}`,
+      );
+      markerBtn.type = "button";
+      markerBtn.title = backup.tooltipText;
+      markerBtn.setAttribute("aria-label", backup.tooltipText);
+      markerBtn.setAttribute("data-backup-id", backup.id);
+      markerBtn.setAttribute("data-usable", String(backup.usable));
+      markerBtn.addEventListener("click", (ev) => {
+        blurOnMouseClick(markerBtn, ev);
+      });
+
+      const iconName: UiIconName = isRestored ? "rewind" : backup.usable ? "archive" : "warning";
+      markerBtn.append(
+        createIcon(iconName),
+        el("span", "backup-marker-name ui-mono", backup.label),
+        el("span", "backup-marker-ver ui-mono", backup.version),
+        el(
+          "span",
+          `backup-marker-loc ui-mono ${backup.isOffCluster ? "backup-loc-off" : "backup-loc-on"}`,
+          backup.location,
+        ),
+        el("span", "backup-marker-time ui-mono", backup.takenAtText),
+      );
+      if (!backup.usable) {
+        markerBtn.appendChild(el("span", "backup-marker-flag", "Unusable"));
+      } else if (isRestored) {
+        markerBtn.appendChild(el("span", "backup-marker-flag backup-marker-flag-restored", "Restored"));
+      }
+
+      const tooltip = el("div", "backup-marker-tooltip");
+      tooltip.setAttribute("role", "tooltip");
+      tooltip.append(
+        el("div", "backup-tooltip-title ui-mono", backup.label),
+        el("div", "backup-tooltip-meta ui-mono", `Version ${backup.version} · ${backup.location} · ${backup.takenAtText}`),
+      );
+      const statusLine = el(
+        "div",
+        `backup-tooltip-status ${backup.usable ? "backup-tooltip-usable" : "backup-tooltip-unusable"}`,
+      );
+      statusLine.append(
+        createIcon(backup.usable ? "check" : "warning"),
+        el("span", undefined, backup.usable ? "Usable for restore" : "Not usable for restore"),
+      );
+      tooltip.appendChild(statusLine);
+      if (backup.reason) {
+        tooltip.appendChild(el("div", "backup-tooltip-reason", backup.reason));
+      }
+
+      wrap.append(markerBtn, tooltip);
+      listEl.appendChild(wrap);
+    }
+
+    timelineBackups.replaceChildren(labelEl, listEl);
   }
 
   function renderGroups(snapshot: ClusterSnapshot): void {
@@ -1690,8 +1931,25 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       const terminalFrame = el("div", "decision-terminal-frame");
       const shellBar = el("div", "decision-shell-bar");
       const promptText = decision.shellPrompt?.trim() || "$";
+      const knownNodeIds = snapshot.nodes.map((n) => n.name);
+      const logRowsForContext = snapshot.operationLog
+        ? summarizeOperationLog(snapshot.operationLog, knownNodeIds)
+        : [];
+      const lastHostId = [...logRowsForContext].reverse().find((r) => r.hostId)?.hostId;
+      const parsedPrompt = parseShellPrompt(promptText, lastHostId);
+
+      const shellLeft = el("div", "decision-shell-left");
+      if (parsedPrompt) {
+        const hostPill = el("span", "decision-host-badge ui-mono");
+        hostPill.style.borderColor = parsedPrompt.accentColor;
+        hostPill.style.color = parsedPrompt.accentColor;
+        hostPill.append(createIcon("server"), el("span", undefined, parsedPrompt.hostLabel));
+        shellLeft.appendChild(hostPill);
+      }
+      shellLeft.appendChild(el("span", "decision-shell-prompt ui-mono", promptText));
+
       shellBar.append(
-        el("span", "decision-shell-prompt ui-mono", promptText),
+        shellLeft,
         el("span", "decision-shell-hint", `↑/↓ select · Enter run · 1–${Math.min(5, decision.options.length)} pick`),
       );
 
@@ -1699,6 +1957,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       optionsWrap.setAttribute("role", "listbox");
       optionsWrap.setAttribute("aria-label", "Command options");
       const nextButtons: HTMLButtonElement[] = [];
+      const caretSymbol = promptText.endsWith("#") ? "#" : "$";
 
       decision.options.forEach((opt, index) => {
         const btn = el("button", "decision-option-btn decision-command-btn");
@@ -1710,7 +1969,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         const textWrap = el("div", "decision-option-text");
         const cmdLine = el("div", "decision-command-line ui-mono");
         cmdLine.append(
-          el("span", "decision-command-caret", "$"),
+          el("span", "decision-command-caret", caretSymbol),
           el("span", "decision-command-label", opt.label),
         );
         textWrap.appendChild(cmdLine);
@@ -1865,7 +2124,10 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     if (!rawLog) {
       opLogPanel.classList.add("ui-hidden");
       opLogPanel.classList.remove("op-log-terminal");
+      opLogHostTabs.classList.add("ui-hidden");
+      opLogActiveHostBadge.classList.add("ui-hidden");
       opLogIsTerminal = false;
+      selectedOpLogHost = "all";
       lastOpLogCount = -1;
       lastOpLogKey = "";
       return;
@@ -1892,7 +2154,30 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         : "Operation Log";
     opLogTitleText.textContent = titleLabel;
 
-    const rows = summarizeOperationLog(rawLog);
+    const knownNodeIds = snapshot.nodes.map((n) => n.name);
+    const rows = summarizeOperationLog(rawLog, knownNodeIds);
+    const activeDecisionPrompt =
+      snapshot.pendingDecision?.style === "command" ? snapshot.pendingDecision.shellPrompt : undefined;
+    const sessions = isTerminal ? summarizeTerminalSessions(rows, activeDecisionPrompt) : [];
+    const isMultiHost = isTerminal && sessions.length > 1;
+
+    if (selectedOpLogHost !== "all" && !sessions.some((s) => s.hostId === selectedOpLogHost)) {
+      selectedOpLogHost = "all";
+    }
+
+    const activeSession = sessions.find((s) => s.isActive) ?? sessions[sessions.length - 1];
+    if (isTerminal && activeSession) {
+      opLogActiveHostBadge.classList.remove("ui-hidden");
+      opLogActiveHostBadge.style.borderColor = activeSession.accentColor;
+      opLogActiveHostBadge.style.color = activeSession.accentColor;
+      opLogActiveHostBadge.replaceChildren(createIcon("server"), el("span", undefined, activeSession.label));
+      opLogActiveHostBadge.title = `Active terminal host: ${activeSession.label}`;
+    } else {
+      opLogActiveHostBadge.classList.add("ui-hidden");
+    }
+
+    opLogHostTabs.classList.toggle("ui-hidden", !isMultiHost);
+
     const warningCount = rows.filter((r) => r.level === "warning").length;
     const errorCount = rows.filter((r) => r.level === "error").length;
     opLogCountBadge.textContent = `${rows.length} line${rows.length === 1 ? "" : "s"}`;
@@ -1913,9 +2198,14 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
     const head = rows[0];
     const tail = rows[rows.length - 1];
+    const sessionsSig = sessions
+      .map((s) => `${s.hostId}:${s.lineCount}:${s.commandCount}:${s.warningCount}:${s.errorCount}:${s.isActive ? 1 : 0}`)
+      .join(",");
     const nextKey = [
       titleLabel,
       isTerminal,
+      selectedOpLogHost,
+      sessionsSig,
       rows.length,
       warningCount,
       errorCount,
@@ -1933,12 +2223,116 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     lastOpLogKey = nextKey;
     lastOpLogCount = rows.length;
 
-    const fragments = document.createDocumentFragment();
-    if (rows.length === 0) {
-      fragments.appendChild(el("div", "op-log-empty", "Waiting for task output..."));
+    if (isMultiHost) {
+      const tabFrags = document.createDocumentFragment();
+      const allBtn = el(
+        "button",
+        `op-log-host-tab${selectedOpLogHost === "all" ? " op-log-host-tab-active" : ""}`,
+      );
+      allBtn.type = "button";
+      allBtn.setAttribute("role", "tab");
+      allBtn.setAttribute("aria-selected", String(selectedOpLogHost === "all"));
+      allBtn.setAttribute("data-host-tab", "all");
+      allBtn.append(
+        el("span", undefined, "All hosts"),
+        el("span", "op-log-host-tab-count ui-mono", String(rows.length)),
+      );
+      allBtn.addEventListener("click", (ev) => {
+        blurOnMouseClick(allBtn, ev);
+        selectedOpLogHost = "all";
+        lastOpLogKey = "";
+        if (lastSnapshot) renderOperationLog(lastSnapshot);
+      });
+      tabFrags.appendChild(allBtn);
+
+      for (const session of sessions) {
+        const isSelected = selectedOpLogHost === session.hostId;
+        const tabBtn = el(
+          "button",
+          `op-log-host-tab${isSelected ? " op-log-host-tab-active" : ""}${session.isActive ? " op-log-host-tab-live" : ""}`,
+        );
+        tabBtn.type = "button";
+        tabBtn.setAttribute("role", "tab");
+        tabBtn.setAttribute("aria-selected", String(isSelected));
+        tabBtn.setAttribute("data-host-tab", session.hostId);
+        tabBtn.title = `${session.label}: ${session.commandCount} command${session.commandCount === 1 ? "" : "s"}${session.isActive ? " (active)" : ""}`;
+        if (isSelected) {
+          tabBtn.style.borderColor = session.accentColor;
+        }
+
+        const dot = el("span", "op-log-host-dot");
+        dot.style.backgroundColor = session.accentColor;
+        tabBtn.append(dot, el("span", "ui-mono", session.label));
+        if (session.commandCount > 0) {
+          tabBtn.appendChild(el("span", "op-log-host-tab-count ui-mono", String(session.commandCount)));
+        }
+        if (session.errorCount > 0) {
+          const errDot = el("span", "op-log-host-tab-alert");
+          errDot.style.color = STATUS_COLORS.failed;
+          errDot.appendChild(createIcon("error"));
+          tabBtn.appendChild(errDot);
+        } else if (session.warningCount > 0) {
+          const warnDot = el("span", "op-log-host-tab-alert");
+          warnDot.style.color = STATUS_COLORS.cordoned;
+          warnDot.appendChild(createIcon("warning"));
+          tabBtn.appendChild(warnDot);
+        }
+
+        tabBtn.addEventListener("click", (ev) => {
+          blurOnMouseClick(tabBtn, ev);
+          selectedOpLogHost = session.hostId;
+          lastOpLogKey = "";
+          if (lastSnapshot) renderOperationLog(lastSnapshot);
+        });
+        tabFrags.appendChild(tabBtn);
+      }
+      opLogHostTabs.replaceChildren(tabFrags);
     } else {
+      opLogHostTabs.replaceChildren();
+    }
+
+    const visibleRows =
+      isMultiHost && selectedOpLogHost !== "all"
+        ? rows.filter((r) => r.hostId === selectedOpLogHost)
+        : rows;
+
+    const fragments = document.createDocumentFragment();
+    if (visibleRows.length === 0) {
+      fragments.appendChild(
+        el(
+          "div",
+          "op-log-empty",
+          isMultiHost && selectedOpLogHost !== "all"
+            ? `No commands yet on ${selectedOpLogHost}...`
+            : "Waiting for task output...",
+        ),
+      );
+    } else {
+      let prevHostId: string | undefined;
       // Oldest at top, newest at bottom so fresh streaming lines stay visible at the bottom.
-      for (const rowVm of rows) {
+      for (const rowVm of visibleRows) {
+        if (
+          isMultiHost &&
+          selectedOpLogHost === "all" &&
+          rowVm.kind === "command" &&
+          rowVm.hostId &&
+          rowVm.hostId !== prevHostId
+        ) {
+          const divider = el("div", "op-log-host-divider");
+          if (rowVm.hostAccentColor) {
+            divider.style.borderLeftColor = rowVm.hostAccentColor;
+            divider.style.color = rowVm.hostAccentColor;
+          }
+          divider.append(
+            createIcon("server"),
+            el("span", "ui-mono", rowVm.hostLabel ?? rowVm.hostId),
+          );
+          fragments.appendChild(divider);
+        }
+        if (rowVm.hostId) {
+          prevHostId = rowVm.hostId;
+        }
+
         const levelClass =
           rowVm.level === "error"
             ? " op-log-line-error"
@@ -1952,12 +2346,29 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
               ? " op-log-line-output"
               : "";
         const rowEl = el("div", `op-log-line${kindClass}${levelClass}`);
+        if (rowVm.hostId) {
+          rowEl.setAttribute("data-host-id", rowVm.hostId);
+        }
 
         if (rowVm.kind === "command") {
+          if (isMultiHost && rowVm.hostAccentColor && rowVm.level === "info") {
+            rowEl.style.borderLeftColor = rowVm.hostAccentColor;
+          }
           rowEl.appendChild(el("span", "op-log-clock", rowVm.atText));
+          if (isMultiHost && rowVm.hostId) {
+            const hostBadge = el("span", "op-log-host-badge ui-mono", rowVm.hostLabel ?? rowVm.hostId);
+            if (rowVm.hostAccentColor) {
+              hostBadge.style.borderColor = rowVm.hostAccentColor;
+              hostBadge.style.color = rowVm.hostAccentColor;
+            }
+            rowEl.appendChild(hostBadge);
+          }
           rowEl.appendChild(el("span", "op-log-prompt", rowVm.shellPrompt ?? "$"));
           rowEl.appendChild(el("span", "op-log-command-text", rowVm.text));
         } else {
+          if (isMultiHost && rowVm.hostAccentColor && rowVm.level === "info") {
+            rowEl.style.borderLeft = `2px solid ${rowVm.hostAccentColor}`;
+          }
           if (rowVm.level === "error" || rowVm.level === "warning") {
             const iconWrap = el("span", "op-log-level-icon");
             iconWrap.appendChild(createIcon(rowVm.icon));
@@ -2052,7 +2463,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       tbody.appendChild(tr);
     }
     table.append(thead, tbody);
-    sloCard.appendChild(table);
+    const sloTableWrap = el("div", "slo-table-wrap");
+    sloTableWrap.appendChild(table);
+    sloCard.appendChild(sloTableWrap);
 
     const mistakesCard = el("section", "debrief-card");
     mistakesCard.appendChild(el("h2", "debrief-card-title", `Mistakes & Admin Notes (${vm.mistakes.length})`));
@@ -2061,6 +2474,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       cleanBox.append(createIcon("check"), el("span", undefined, "Zero mistakes recorded — optimal operational choices."));
       mistakesCard.appendChild(cleanBox);
     } else {
+      const mistakesList = el("div", "debrief-mistakes-list");
       for (const m of vm.mistakes) {
         const item = el("div", "mistake-item");
         const head = el("div", "hud-panel-title-group");
@@ -2069,8 +2483,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
           el("strong", undefined, m.prompt ?? m.decisionId),
         );
         item.append(head, el("div", undefined, m.note));
-        mistakesCard.appendChild(item);
+        mistakesList.appendChild(item);
       }
+      mistakesCard.appendChild(mistakesList);
     }
 
     grid.append(sloCard, mistakesCard);
@@ -2243,6 +2658,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   return {
     showTitle(nextLessons: LessonDefinition[]): void {
       clearFollowNotice();
+      clearRestoreNotice();
       lessons = nextLessons;
       if (!lessons.some((l) => l.id === titleSelectedLessonId && l.available)) {
         const firstAvailable = lessons.find((l) => l.available);
@@ -2278,6 +2694,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         syncOpLogMode();
       }
       opLogIsTerminal = false;
+      selectedOpLogHost = "all";
+      lastRestoredBackupId = null;
+      clearRestoreNotice();
       commandDecisionId = "";
       commandSelectedIndex = 0;
       commandOptionButtons = [];
@@ -2286,16 +2705,22 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       decisionPrompts.clear();
       toggledLargeGroups.clear();
       lastComponentsKey = "";
+      lastDatastoreKey = "";
       lastGroupsKey = "";
       lastAlertsKey = "";
       lastWorkloadsKey = "";
       lastOpLogKey = "";
       lastOpLogCount = -1;
       lastPhasesKey = "";
+      lastBackupsKey = "";
       lastDecisionKey = "";
       lastScenarioSelectKey = "";
+      datastoreCard.classList.add("ui-hidden");
+      timelineBackups.classList.add("ui-hidden");
       opLogPanel.classList.add("ui-hidden");
       opLogPanel.classList.remove("op-log-terminal");
+      opLogHostTabs.classList.add("ui-hidden");
+      opLogActiveHostBadge.classList.add("ui-hidden");
       renderEventLog();
       renderScenarioSelect();
       setScreen("run");
@@ -2319,11 +2744,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       renderScenarioSelect();
       renderTopBar(snapshot);
       renderComponents(snapshot);
+      renderDatastore(snapshot);
       renderGroups(snapshot);
       renderAlerts(snapshot);
       renderWorkloads(snapshot);
       renderDecision(snapshot);
       renderOperationLog(snapshot);
+      renderBackups(snapshot);
       renderCaptionAndTimeline(snapshot, playback);
       renderPlaybackControls(playback);
       renderEventLog();
@@ -2332,9 +2759,23 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     handleEvents(events: SimEvent[]): void {
       if (events.length === 0) return;
       const vocab = lastSnapshot?.vocabulary;
+      let restoredBackupChanged = false;
       for (const ev of events) {
         if (ev.type === "decision-required") {
           decisionPrompts.set(ev.decision.id, ev.decision.prompt);
+        }
+        if (ev.type === "cluster-restored") {
+          lastRestoredBackupId = ev.backupId;
+          restoredBackupChanged = true;
+          const backupLabel =
+            lastSnapshot?.backups?.find((b) => b.id === ev.backupId)?.label ?? ev.backupId;
+          const workloadNameById = new Map(
+            (lastSnapshot?.workloads ?? currentLesson?.cluster.workloads ?? []).map((w) => [w.id, w.name]),
+          );
+          const removedNames = ev.removedWorkloadIds.map((id) => workloadNameById.get(id) ?? id);
+          if (screen === "run") {
+            showRestoreNotice(backupLabel, removedNames);
+          }
         }
         eventLog.push({
           atText: formatClock(ev.at),
@@ -2347,6 +2788,10 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       lastEventLogVersion = -1;
       if (screen === "run") {
         renderEventLog();
+        if (restoredBackupChanged && lastSnapshot) {
+          lastBackupsKey = "";
+          renderBackups(lastSnapshot);
+        }
       }
     },
 
@@ -2360,6 +2805,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
     dispose(): void {
       clearFollowNotice();
+      clearRestoreNotice();
       if (typeof document !== "undefined") {
         document.removeEventListener("keydown", onKeyDown);
         document.removeEventListener("fullscreenchange", onFullscreenChange);

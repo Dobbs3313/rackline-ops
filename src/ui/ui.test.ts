@@ -1084,4 +1084,272 @@ describe("createUI", () => {
 
     ui.dispose();
   });
+
+  it("renders datastore quorum meter and member list only when snapshot.datastore is defined", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: true };
+
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    ui.update(makeSnapshot(), playback);
+
+    const datastoreCard = root.findAll((n) => n.classList.contains("datastore-card"))[0]!;
+    expect(datastoreCard.classList.contains("ui-hidden")).toBe(true);
+
+    // Update with datastore state: 2 of 3 (no-tolerance) with leader, unhealthy, and message
+    ui.update(
+      makeSnapshot({
+        datastore: {
+          kind: "etcd",
+          quorum: "no-tolerance",
+          message: "2 of 3 members are available, cp-1 is unhealthy",
+          members: [
+            { nodeId: "cp-0", name: "etcd-cp-0", healthy: true, isLeader: true },
+            { nodeId: "cp-1", name: "etcd-cp-1", healthy: false, isLeader: false },
+            { nodeId: "cp-2", name: "etcd-cp-2", healthy: true, isLeader: false },
+          ],
+        },
+      }),
+      playback,
+    );
+
+    expect(datastoreCard.classList.contains("ui-hidden")).toBe(false);
+    expect(datastoreCard.classList.contains("datastore-quorum-no-tolerance")).toBe(true);
+    expect(datastoreCard.textContent).toContain("etcd");
+    expect(datastoreCard.textContent).toContain("2 of 3 — no failure tolerance");
+    expect(datastoreCard.textContent).toContain("2 of 3 members are available, cp-1 is unhealthy");
+    expect(datastoreCard.textContent).toContain("etcd-cp-0");
+    expect(datastoreCard.textContent).toContain("cp-0");
+    expect(datastoreCard.textContent).toContain("Leader");
+    expect(datastoreCard.textContent).toContain("Unhealthy");
+
+    const leaderBadges = datastoreCard.findAll((n) => n.classList.contains("datastore-leader-badge"));
+    expect(leaderBadges).toHaveLength(1);
+    const meterSegs = datastoreCard.findAll((n) => n.classList.contains("datastore-meter-seg"));
+    expect(meterSegs).toHaveLength(3);
+
+    // Update with removed member and quorum lost
+    ui.update(
+      makeSnapshot({
+        datastore: {
+          kind: "etcd",
+          quorum: "lost",
+          members: [
+            { nodeId: "cp-0", name: "cp-0", healthy: true, isLeader: false },
+            { nodeId: "cp-1", name: "cp-1", healthy: false, isLeader: false, removed: true },
+            { nodeId: "cp-2", name: "cp-2", healthy: false, isLeader: false },
+          ],
+        },
+      }),
+      playback,
+    );
+    expect(datastoreCard.classList.contains("datastore-quorum-lost")).toBe(true);
+    expect(datastoreCard.textContent).toContain("Quorum lost (1 of 2)");
+    const removedRows = datastoreCard.findAll((n) => n.classList.contains("datastore-member-removed"));
+    expect(removedRows).toHaveLength(1);
+    expect(removedRows[0]!.textContent).toContain("Removed");
+
+    ui.dispose();
+  });
+
+  it("renders backup markers with usable/unusable tooltips and handles cluster-restored events cleanly", () => {
+    vi.useFakeTimers();
+    try {
+      const root = new FakeNode("div");
+      const cb = makeCallbacks();
+      const ui = createUI(root as unknown as HTMLElement, cb);
+      const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: true };
+
+      ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+      ui.update(makeSnapshot(), playback);
+
+      const backupsStrip = root.findAll((n) => n.classList.contains("timeline-backups"))[0]!;
+      expect(backupsStrip.classList.contains("ui-hidden")).toBe(true);
+
+      const snapWithBackups = makeSnapshot({
+        workloads: [
+          {
+            id: "pg",
+            name: "postgres",
+            kind: "app",
+            replicas: 1,
+            cpuPerReplica: 2,
+            colorIndex: 5,
+            availableReplicas: 1,
+          },
+          {
+            id: "post-app",
+            name: "analytics-job",
+            kind: "app",
+            replicas: 1,
+            cpuPerReplica: 1,
+            colorIndex: 2,
+            availableReplicas: 1,
+            createdAtSimSeconds: 500,
+          },
+        ],
+        backups: [
+          {
+            id: "bk-old",
+            label: "snapshot_2026-12-06_080000.db",
+            takenAtSimSeconds: -7200,
+            version: "4.22.20",
+            location: "cp-0:/home/core/assets/backup",
+            usable: false,
+            reason: "taken on 4.22.20; restore needs the same z-stream",
+          },
+          {
+            id: "bk-good",
+            label: "snapshot_2026-12-07_190035.db",
+            takenAtSimSeconds: 180,
+            version: "4.22.24",
+            location: "off-cluster",
+            usable: true,
+          },
+        ],
+      });
+      ui.update(snapWithBackups, playback);
+
+      expect(backupsStrip.classList.contains("ui-hidden")).toBe(false);
+      const markers = backupsStrip.findAll((n) => n.classList.contains("backup-marker"));
+      expect(markers).toHaveLength(2);
+
+      // Unusable marker
+      expect(markers[0]!.classList.contains("backup-marker-unusable")).toBe(true);
+      expect(markers[0]!.textContent).toContain("snapshot_2026-12-06_080000.db");
+      expect(markers[0]!.textContent).toContain("4.22.20");
+      expect(markers[0]!.textContent).toContain("-2h 00m");
+      expect(markers[0]!.textContent).toContain("Unusable");
+      expect(markers[0]!.title).toContain("taken on 4.22.20; restore needs the same z-stream");
+      expect(markers[0]!.getAttribute("aria-label")).toContain(
+        "taken on 4.22.20; restore needs the same z-stream",
+      );
+
+      // Tooltip contains reason text
+      const tooltips = backupsStrip.findAll((n) => n.classList.contains("backup-marker-tooltip"));
+      expect(tooltips).toHaveLength(2);
+      expect(tooltips[0]!.textContent).toContain("taken on 4.22.20; restore needs the same z-stream");
+
+      // Usable marker
+      expect(markers[1]!.classList.contains("backup-marker-usable")).toBe(true);
+      expect(markers[1]!.textContent).toContain("snapshot_2026-12-07_190035.db");
+      expect(markers[1]!.textContent).toContain("4.22.24");
+      expect(markers[1]!.textContent).toContain("off-cluster");
+      expect(markers[1]!.textContent).toContain("00:03:00");
+
+      // Emit cluster-restored event -> marks backup restored and displays restore notice banner
+      ui.handleEvents([
+        {
+          type: "cluster-restored",
+          at: 900,
+          backupId: "bk-good",
+          removedWorkloadIds: ["post-app"],
+        },
+      ]);
+
+      const restoredMarkers = backupsStrip.findAll((n) => n.classList.contains("backup-marker-restored"));
+      expect(restoredMarkers).toHaveLength(1);
+      expect(restoredMarkers[0]!.textContent).toContain("Restored");
+
+      const restoreNotice = root.findAll((n) => n.classList.contains("restore-notice"))[0]!;
+      expect(restoreNotice.classList.contains("ui-hidden")).toBe(false);
+      expect(restoreNotice.textContent).toContain("snapshot_2026-12-07_190035.db");
+      expect(restoreNotice.textContent).toContain("analytics-job");
+
+      // Dismiss button clears restore notice
+      const dismissBtn = restoreNotice.findAll((n) => n.classList.contains("restore-notice-dismiss"))[0]!;
+      dismissBtn.click();
+      expect(restoreNotice.classList.contains("ui-hidden")).toBe(true);
+
+      ui.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders per-host SSH session tabs, host filtering, host badges, and root/host command-picker prompt", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: false, speed: 60, captionsOn: true, autoFollow: false };
+
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "happy");
+
+    // Single-host terminal (lesson 3 style): no host tabs bar shown
+    ui.update(
+      makeSnapshot({
+        operationLog: [
+          { at: 10, kind: "command", shellPrompt: "admin@cp-0:~$", text: "sudo tool upgrade plan" },
+          { at: 12, kind: "output", text: "plan ok" },
+        ],
+      }),
+      playback,
+    );
+    const opLogPanel = root.findAll((n) => n.classList.contains("op-log-panel"))[0]!;
+    const hostTabsBar = opLogPanel.findAll((n) => n.classList.contains("op-log-host-tabs"))[0]!;
+    expect(hostTabsBar.classList.contains("ui-hidden")).toBe(true);
+    const activeHostBadge = opLogPanel.findAll((n) => n.classList.contains("op-log-active-host"))[0]!;
+    expect(activeHostBadge.classList.contains("ui-hidden")).toBe(false);
+    expect(activeHostBadge.textContent).toContain("cp-0");
+
+    // Multi-host terminal (workstation + cp-0 debug shell + cp-1 SSH) + command picker on sh-4.4#
+    ui.update(
+      makeSnapshot({
+        operationLog: [
+          { at: 10, kind: "command", shellPrompt: "[admin@workstation ~]$", text: "oc debug --as-root node/cp-0" },
+          { at: 12, kind: "output", text: "Starting pod/cp-0-debug" },
+          { at: 15, kind: "command", shellPrompt: "sh-4.4#", text: "chroot /host" },
+          { at: 20, kind: "command", shellPrompt: "sh-4.4#", text: "/usr/local/bin/cluster-backup.sh /home/core/assets/backup" },
+          { at: 22, kind: "output", text: "Snapshot saved" },
+          { at: 30, kind: "command", shellPrompt: "[core@cp-1 ~]$", text: "sudo -E /usr/local/bin/disable-etcd.sh" },
+          { at: 32, kind: "output", level: "warning", text: "Disabling etcd static pod" },
+        ],
+        pendingDecision: {
+          id: "dr-cmd",
+          prompt: "Run the next recovery command on cp-1:",
+          style: "command",
+          shellPrompt: "[root@cp-1 /]#",
+          options: [
+            { id: "opt-1", label: "/usr/local/bin/disable-etcd.sh", detail: "Stop etcd on cp-1" },
+          ],
+        },
+      }),
+      playback,
+    );
+
+    expect(hostTabsBar.classList.contains("ui-hidden")).toBe(false);
+    const tabs = hostTabsBar.findAll((n) => n.classList.contains("op-log-host-tab"));
+    // "All hosts" + workstation + cp-0 + cp-1
+    expect(tabs).toHaveLength(4);
+    expect(tabs[0]!.textContent).toContain("All hosts");
+    expect(tabs[1]!.textContent).toContain("workstation");
+    expect(tabs[2]!.textContent).toContain("cp-0");
+    expect(tabs[3]!.textContent).toContain("cp-1");
+
+    // All-hosts view displays host dividers & host badges on commands
+    expect(opLogPanel.findAll((n) => n.classList.contains("op-log-host-divider"))).toHaveLength(3);
+    expect(opLogPanel.findAll((n) => n.classList.contains("op-log-host-badge"))).toHaveLength(4);
+    expect(opLogPanel.findAll((n) => n.classList.contains("op-log-line"))).toHaveLength(7);
+
+    // Click cp-1 tab -> filters terminal to only cp-1 lines (1 command + 1 output)
+    tabs[3]!.click();
+    const filteredLines = opLogPanel.findAll((n) => n.classList.contains("op-log-line"));
+    expect(filteredLines).toHaveLength(2);
+    expect(filteredLines[0]!.textContent).toContain("disable-etcd.sh");
+    expect(filteredLines[1]!.textContent).toContain("Disabling etcd static pod");
+
+    // Click All hosts tab -> restores all 7 lines
+    const refreshedTabs = hostTabsBar.findAll((n) => n.classList.contains("op-log-host-tab"));
+    refreshedTabs[0]!.click();
+    expect(opLogPanel.findAll((n) => n.classList.contains("op-log-line"))).toHaveLength(7);
+
+    // Command picker shows parsed host badge and '#' caret for root shell prompt
+    const dialog = root.findAll((n) => n.classList.contains("decision-dialog"))[0]!;
+    expect(dialog.findAll((n) => n.classList.contains("decision-host-badge"))[0]!.textContent).toContain("cp-1");
+    expect(dialog.findAll((n) => n.classList.contains("decision-shell-prompt"))[0]!.textContent).toBe("[root@cp-1 /]#");
+    expect(dialog.findAll((n) => n.classList.contains("decision-command-caret"))[0]!.textContent).toBe("#");
+
+    ui.dispose();
+  });
 });
