@@ -1038,6 +1038,10 @@ export type KeyAction =
   | { type: "toggle-left-panel" }
   | { type: "toggle-right-panel" }
   | { type: "toggle-operation-log" }
+  | { type: "cycle-text-size" }
+  | { type: "cycle-room-style" }
+  | { type: "toggle-view-settings" }
+  | { type: "toggle-help" }
   | { type: "exit-to-title" }
   | { type: "select-scenario"; scenarioId: Id }
   | { type: "select-title-scenario"; scenarioId: Id }
@@ -5355,6 +5359,18 @@ export function resolveKeyAction(ctx: KeyContext): KeyAction | null {
   }
   if (ctx.key === "l" || ctx.key === "L") {
     return { type: "toggle-operation-log" };
+  }
+  if (ctx.key === "t" || ctx.key === "T") {
+    return { type: "cycle-text-size" };
+  }
+  if (ctx.key === "d" || ctx.key === "D") {
+    return { type: "cycle-room-style" };
+  }
+  if (ctx.key === "v" || ctx.key === "V") {
+    return { type: "toggle-view-settings" };
+  }
+  if (ctx.key === "?") {
+    return { type: "toggle-help" };
   }
   if (ctx.key >= "1" && ctx.key <= "9") {
     const match = ctx.scenarios.find((s) => s.hotkey === ctx.key);

@@ -1330,6 +1330,44 @@ export interface SafeViewportInsets {
   bottom: number;
 }
 
+export interface SafeViewportInsetsPx {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+/**
+ * Convert CSS pixel HUD insets into clamped normalized viewport fractions
+ * so camera presets always frame strictly into the HUD-free rectangle.
+ */
+export function normalizeSafeViewportInsets(
+  insetsPx: SafeViewportInsetsPx,
+  viewportWidth: number,
+  viewportHeight: number,
+): SafeViewportInsets {
+  const w = Math.max(1, Number.isFinite(viewportWidth) ? viewportWidth : 1280);
+  const h = Math.max(1, Number.isFinite(viewportHeight) ? viewportHeight : 720);
+  let left = clamp((Number.isFinite(insetsPx.left) ? Math.max(0, insetsPx.left) : 0) / w, 0, 0.55);
+  let right = clamp((Number.isFinite(insetsPx.right) ? Math.max(0, insetsPx.right) : 0) / w, 0, 0.55);
+  let top = clamp((Number.isFinite(insetsPx.top) ? Math.max(0, insetsPx.top) : 0) / h, 0, 0.55);
+  let bottom = clamp((Number.isFinite(insetsPx.bottom) ? Math.max(0, insetsPx.bottom) : 0) / h, 0, 0.60);
+
+  // Guarantee at least 28% usable width and height even on unusually tiny windows
+  if (left + right > 0.72) {
+    const scale = 0.72 / (left + right);
+    left *= scale;
+    right *= scale;
+  }
+  if (top + bottom > 0.72) {
+    const scale = 0.72 / (top + bottom);
+    top *= scale;
+    bottom *= scale;
+  }
+
+  return { left, right, top, bottom };
+}
+
 export interface CameraFramingOptions {
   hasOperationLog?: boolean;
   hasCommandLog?: boolean;
@@ -1439,7 +1477,7 @@ function frameBoxInSafeViewport(
 
   const distW = (halfProjW * margin) / (safeW * tanHalfH);
   const distH = (halfProjH * margin) / (safeH * tanHalfV);
-  const dist = Math.max(distW, distH) + halfDepth * 0.72;
+  const dist = Math.max(distW, distH) + halfDepth * 0.88;
 
   const ndcX = (centerFracX - 0.5) * 2;
   const ndcY = (0.5 - centerFracY) * 2;
@@ -1571,14 +1609,19 @@ export function computePresetCameraFraming(
       box.min.y = Math.max(0.1, box.min.y - 0.30);
       box.max.z = Math.max(box.max.z, SERVER_FRONT_Z + 0.67);
     }
+    // Room view sits slightly higher and farther back so the modern data hall's scale
+    // shows clearly while lesson racks stay large, crisp, and fully inside the safe viewport.
+    const roomAzimuth = 5.5;
+    const roomElevation = hasVms ? 8.5 : 9.5;
     if (options?.selfHealBannerTopY !== undefined) {
       const topY = options.selfHealBannerTopY + 0.16;
       const frontZ = Math.max(box.max.z, SERVER_FRONT_Z + 0.22);
       box.expandByPoint(new THREE.Vector3(box.min.x, topY, frontZ));
       box.expandByPoint(new THREE.Vector3(box.max.x, topY, frontZ));
-      return frameBoxInSafeViewport(box, aspect, insets, 4, 7, 1.06);
+      return frameBoxInSafeViewport(box, aspect, insets, roomAzimuth, roomElevation, 1.08);
     }
-    return frameBoxInSafeViewport(box, aspect, insets, 4, 7, hasVms ? 1.02 : 1.04);
+    const roomMargin = hasVms ? 1.04 : 1.12;
+    return frameBoxInSafeViewport(box, aspect, insets, roomAzimuth, roomElevation, roomMargin);
   }
 
   if (preset === "network") {
@@ -1829,6 +1872,9 @@ export function computePresetCameraFraming(
       ),
     );
     if (!hasVms) {
+      if (options?.insets) {
+        return frameBoxInSafeViewport(box, aspect, insets, -3, 7, 1.06);
+      }
       return frameBoxInSafeViewport(
         box,
         aspect,
@@ -1847,7 +1893,7 @@ export function computePresetCameraFraming(
   }
 
   if (!hasVms) {
-    if (hasCommandLog) {
+    if (options?.insets || hasCommandLog) {
       return frameBoxInSafeViewport(box, aspect, insets, 6, 7, 1.06);
     }
     return frameBox(box, aspect, 1.08, 6, 7, -0.18);
@@ -1937,8 +1983,12 @@ export function computeNodeFollowFraming(
     return frameBoxInSafeViewport(box, aspect, insets, 4, 5, 1.12);
   }
 
+  if (options?.insets) {
+    return frameBoxInSafeViewport(box, aspect, options.insets, 6, 6, 1.12);
+  }
+
   if (options?.hasCommandLog) {
-    const insets = options.insets ?? getDefaultSafeInsets(true, true);
+    const insets = getDefaultSafeInsets(true, true);
     return frameBoxInSafeViewport(box, aspect, insets, 6, 6, 1.12);
   }
 

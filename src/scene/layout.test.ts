@@ -28,6 +28,7 @@ import {
   isNodeActiveFocus,
   isNodeCordoned,
   isNodeNewVersion,
+  normalizeSafeViewportInsets,
   pickAutoFollowNodeId,
 } from "./layout";
 
@@ -892,5 +893,88 @@ describe("scene/layout", () => {
     const fast = computeVisualDurations(300);
     expect(fast.restoreRewindSeconds).toBeGreaterThanOrEqual(1.8);
     expect(fast.restoreDissolveSeconds).toBeGreaterThanOrEqual(2.4);
+  });
+
+  it("normalizes SafeViewportInsetsPx safely and keeps all racks & PENDING uncovered across 1440x900, 1366x768, and 1920x1080", () => {
+    // Clamping sanity check on extreme tiny viewport
+    const clamped = normalizeSafeViewportInsets(
+      { top: 400, bottom: 400, left: 500, right: 500 },
+      600,
+      500,
+    );
+    expect(clamped.left + clamped.right).toBeLessThanOrEqual(0.7201);
+    expect(clamped.top + clamped.bottom).toBeLessThanOrEqual(0.7201);
+
+    const snap = makeTestSnapshot();
+    snap.datacenter.servers = [
+      { id: "cp-0", rackId: "rack-a", slotU: 28, formFactor: "1U", model: "1U" },
+      { id: "cp-1", rackId: "rack-a", slotU: 24, formFactor: "1U", model: "1U" },
+      { id: "cp-2", rackId: "rack-a", slotU: 20, formFactor: "1U", model: "1U" },
+      { id: "worker-0", rackId: "rack-b", slotU: 28, formFactor: "2U", model: "2U" },
+      { id: "worker-1", rackId: "rack-b", slotU: 22, formFactor: "2U", model: "2U" },
+      { id: "worker-2", rackId: "rack-b", slotU: 16, formFactor: "2U", model: "2U" },
+      { id: "worker-3", rackId: "rack-c", slotU: 28, formFactor: "2U", model: "2U" },
+      { id: "worker-4", rackId: "rack-c", slotU: 22, formFactor: "2U", model: "2U" },
+      { id: "worker-5", rackId: "rack-c", slotU: 16, formFactor: "2U", model: "2U" },
+    ];
+    snap.nodes = [
+      makeNode({ id: "cp-0", role: "control-plane", schedulable: false }),
+      makeNode({ id: "cp-1", role: "control-plane", schedulable: false }),
+      makeNode({ id: "cp-2", role: "control-plane", schedulable: false }),
+      makeNode({ id: "worker-0", role: "worker" }),
+      makeNode({ id: "worker-1", role: "worker" }),
+      makeNode({ id: "worker-2", role: "worker" }),
+      makeNode({ id: "worker-3", role: "worker" }),
+      makeNode({ id: "worker-4", role: "worker" }),
+      makeNode({ id: "worker-5", role: "worker" }),
+    ];
+    const layout = computeDatacenterLayout(snap.datacenter.racks, snap.datacenter.servers);
+
+    const viewports = [
+      // < 1600px: side panels collapsed (~40px tabs), captions Off (96px bottom) & Compact (180px bottom)
+      { w: 1440, h: 900, insetsPx: { top: 44, bottom: 96, left: 40, right: 40 } },
+      { w: 1440, h: 900, insetsPx: { top: 44, bottom: 180, left: 40, right: 40 } },
+      { w: 1366, h: 768, insetsPx: { top: 44, bottom: 96, left: 40, right: 40 } },
+      { w: 1366, h: 768, insetsPx: { top: 44, bottom: 180, left: 40, right: 40 } },
+      // >= 1600px: side panels open (~310px each), captions Off (100px bottom) & Compact (184px bottom)
+      { w: 1920, h: 1080, insetsPx: { top: 44, bottom: 100, left: 310, right: 320 } },
+      { w: 1920, h: 1080, insetsPx: { top: 44, bottom: 184, left: 310, right: 320 } },
+    ];
+
+    for (const vp of viewports) {
+      const aspect = vp.w / vp.h;
+      const norm = normalizeSafeViewportInsets(vp.insetsPx, vp.w, vp.h);
+      const cam = computePresetCameraFraming("room", layout, snap.nodes, aspect, undefined, {
+        insets: norm,
+      });
+
+      // Every server front corner must project strictly inside the HUD-free safe rectangle
+      for (const sp of layout.servers) {
+        for (const corner of [
+          new THREE.Vector3(sp.centerX - RACK_WIDTH * 0.5, sp.topY, sp.frontZ),
+          new THREE.Vector3(sp.centerX + RACK_WIDTH * 0.5, sp.shelfCenterY, sp.shelfCenterZ),
+        ]) {
+          const p = projectWorldToScreenFrac(corner, cam, aspect);
+          expect(p.x).toBeGreaterThanOrEqual(norm.left - 0.01);
+          expect(p.x).toBeLessThanOrEqual(1 - norm.right + 0.01);
+          expect(p.y).toBeGreaterThanOrEqual(norm.top - 0.01);
+          expect(p.y).toBeLessThanOrEqual(1 - norm.bottom + 0.01);
+        }
+      }
+
+      // PENDING pad also stays clear of HUD panels and bottom bar
+      const pendingRight = projectWorldToScreenFrac(
+        new THREE.Vector3(layout.pendingOrigin.x + 0.78, layout.pendingOrigin.y + 0.8, layout.pendingOrigin.z),
+        cam,
+        aspect,
+      );
+      const pendingBot = projectWorldToScreenFrac(
+        new THREE.Vector3(layout.pendingOrigin.x, layout.pendingOrigin.y, layout.pendingOrigin.z + layout.pendingPadDepth * 0.5),
+        cam,
+        aspect,
+      );
+      expect(pendingRight.x).toBeLessThanOrEqual(1 - norm.right + 0.01);
+      expect(pendingBot.y).toBeLessThanOrEqual(1 - norm.bottom + 0.015);
+    }
   });
 });

@@ -6,8 +6,14 @@ import {
   type ClusterSnapshot,
   type Id,
   type NodeState,
+  type RoomStyle,
   type SceneController,
 } from "../core/contracts";
+import {
+  DataHallRoom,
+  LowFpsFallbackMonitor,
+  clampCameraToHall,
+} from "./room";
 import {
   SceneAnimationState,
   type ActiveFlightArc,
@@ -51,12 +57,15 @@ import {
   isNodeFailedState,
   isNodeNewVersion,
   isNodeUpdatingOrFaulted,
+  normalizeSafeViewportInsets,
   pickAutoFollowNodeId,
   type ActiveMoveEndpoint,
   type CameraFraming,
   type DatacenterLayout,
   type NetworkDevicePlacement,
   type RackPlacement,
+  type SafeViewportInsets,
+  type SafeViewportInsetsPx,
   type ServerPlacement,
   type VmLayoutData,
   type VmPlacement,
@@ -73,7 +82,6 @@ import {
   createDownLinkMarkerTexture,
   createDrainLockBadgeTexture,
   createFaultBadgeTexture,
-  createFloorTexture,
   createFollowMarkerTexture,
   createFrozenPodTexture,
   createGuestVmTileTexture,
@@ -451,25 +459,41 @@ interface CameraTween {
   isFollowTween?: boolean;
 }
 
+export interface ScenePerformanceStats {
+  fps: number;
+  drawCalls: number;
+  roomStyle: RoomStyle;
+  textureInitMs: number;
+}
+
 export interface SceneOptions {
   onUserCameraInteract?: () => void;
+  initialRoomStyle?: RoomStyle;
+  onRoomStyleAutoFallback?: (nextStyle: RoomStyle, message: string) => void;
 }
 
 export interface ExtendedSceneController extends SceneController {
   /** Toggle visibility of the 3D rack/cable network overlay. */
   setNetworkOverlay(on: boolean): void;
+  /** Switch how the room around the racks is drawn (daylight / simple / night). */
+  setRoomStyle(style: RoomStyle): void;
+  /** Pass HUD-occluded pixel insets so camera presets frame inside the free viewport. */
+  setSafeViewportInsets?(insets: SafeViewportInsetsPx): void;
+  /** Read current FPS, draw calls, active room style, and startup texture init timing. */
+  getPerformanceStats?(): ScenePerformanceStats;
 }
 
 export function createScene(
   container: HTMLElement,
   options?: SceneOptions,
 ): ExtendedSceneController {
+  const initialRoomStyle: RoomStyle = options?.initialRoomStyle ?? "daylight";
   const wrapper = document.createElement("div");
   wrapper.style.position = "relative";
   wrapper.style.width = "100%";
   wrapper.style.height = "100%";
   wrapper.style.overflow = "hidden";
-  wrapper.style.background = "#090d14";
+  wrapper.style.background = initialRoomStyle === "night" ? "#090d14" : "#dce6f2";
   container.appendChild(wrapper);
 
   const initialWidth = Math.max(1, container.clientWidth || 1280);
@@ -512,8 +536,6 @@ export function createScene(
   wrapper.appendChild(tooltipEl);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color("#090d14");
-  scene.fog = new THREE.FogExp2("#090d14", 0.02);
 
   const camera = new THREE.PerspectiveCamera(
     CAMERA_FOV_DEG,
@@ -521,37 +543,27 @@ export function createScene(
     0.1,
     120,
   );
-  camera.position.set(0, 4.2, 11.5);
+  camera.position.set(0, 4.8, 13.5);
 
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
   controls.minDistance = 1.6;
-  controls.maxDistance = 26;
+  controls.maxDistance = 23.5;
   controls.minPolarAngle = Math.PI * 0.08;
   controls.maxPolarAngle = Math.PI * 0.485;
-  controls.target.set(0, 2.2, 0.4);
+  controls.target.set(0, 2.6, 0.4);
   controls.update();
 
-  // Strictly one ambient light + one directional light
-  const ambientLight = new THREE.AmbientLight("#d7e4f8", 1.38);
-  scene.add(ambientLight);
-
-  const dirLight = new THREE.DirectionalLight("#f8fafc", 2.05);
-  dirLight.position.set(5.5, 11.5, 9.5);
-  dirLight.castShadow = true;
-  dirLight.shadow.mapSize.set(1024, 1024);
-  dirLight.shadow.camera.near = 1;
-  dirLight.shadow.camera.far = 32;
-  dirLight.shadow.camera.left = -9;
-  dirLight.shadow.camera.right = 9;
-  dirLight.shadow.camera.top = 8;
-  dirLight.shadow.camera.bottom = -4;
-  dirLight.shadow.bias = -0.0005;
-  scene.add(dirLight);
+  // Procedural data hall (Daylight / Simple / Night), lights, environment map, and floor
+  const textureInitStartMs = performance.now();
+  const room = new DataHallRoom(scene, renderer, {
+    anisotropy,
+    initialStyle: initialRoomStyle,
+  });
+  wrapper.style.background = room.getWrapperBackground();
 
   // Shared textures (generated once in code)
-  const floorTex = createFloorTexture(anisotropy);
   const railTex = createRackRailTexture(anisotropy);
   const blankingTex = createBlankingPanelTexture(anisotropy);
   const front1UTex = createServerFrontTexture("1U", anisotropy);
@@ -637,18 +649,7 @@ export function createScene(
     "#dbeafe",
     anisotropy,
   );
-
-  // Shared geometries & materials
-  const floorGeo = new THREE.PlaneGeometry(52, 36);
-  const floorMat = new THREE.MeshStandardMaterial({
-    map: floorTex,
-    roughness: 0.82,
-    metalness: 0.14,
-  });
-  const floorMesh = new THREE.Mesh(floorGeo, floorMat);
-  floorMesh.rotation.x = -Math.PI / 2;
-  floorMesh.receiveShadow = true;
-  scene.add(floorMesh);
+  const startupTextureInitMs = Math.max(0, performance.now() - textureInitStartMs);
 
   // Subtle illuminated cold-aisle floor guide strip
   const aisleStripGeo = new THREE.PlaneGeometry(10, 0.06);
@@ -656,10 +657,11 @@ export function createScene(
     color: "#1e3a5f",
     transparent: true,
     opacity: 0.75,
+    toneMapped: false,
   });
   const aisleStrip = new THREE.Mesh(aisleStripGeo, aisleStripMat);
   aisleStrip.rotation.x = -Math.PI / 2;
-  aisleStrip.position.set(0, 0.004, 1.32);
+  aisleStrip.position.set(0, 0.009, 1.32);
   scene.add(aisleStrip);
 
   const rackGroup = new THREE.Group();
@@ -1428,12 +1430,175 @@ export function createScene(
   let hasFramedInitial = false;
   let framedWithCommandLog = false;
   let autoFollow = false;
+  let userHasManuallyOrbited = false;
   let playbackSpeed = 1;
   let followedNodeId: Id | null = null;
   let followOffMarkerNodeId: Id | null = null;
   let lastFollowSignature = "";
   let cameraTween: CameraTween | null = null;
+  let lastViewportWidth = initialWidth;
+  let lastViewportHeight = initialHeight;
   let lastViewportAspect = initialWidth / initialHeight;
+  let safeInsetsPx: SafeViewportInsetsPx | null = null;
+  let normalizedSafeInsets: SafeViewportInsets | undefined = undefined;
+  let lastDrawCalls = 0;
+  const fpsMonitor = new LowFpsFallbackMonitor();
+
+  function disableToneMappingOnUnlit(root: THREE.Object3D): void {
+    root.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.Sprite) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const mat of mats) {
+          if (
+            mat instanceof THREE.MeshBasicMaterial ||
+            mat instanceof THREE.SpriteMaterial
+          ) {
+            if (mat.toneMapped) {
+              mat.toneMapped = false;
+              mat.needsUpdate = true;
+            }
+          }
+        }
+      }
+    });
+  }
+
+  function applyRoomStyleVisualContrast(style: RoomStyle): void {
+    const isLight = style !== "night";
+    wrapper.style.background = room.getWrapperBackground();
+
+    // Keep in-scene indicators, cables, beams, and translucent states razor-sharp against bright hall
+    aisleStripMat.color.set(isLight ? "#2563eb" : "#1e3a5f");
+    aisleStripMat.opacity = isLight ? 0.42 : 0.75;
+    pendingRimMat.color.set(isLight ? "#1e293b" : "#334155");
+    trustQuietHubMat.opacity = isLight ? 0.58 : 0.30;
+    networkCableDimMat.opacity = isLight ? 0.62 : 0.40;
+    storageRecoveryPathMat.opacity = isLight ? 0.76 : 0.56;
+    terminatingPodMat.opacity = isLight ? 0.42 : 0.24;
+    terminatingCageMat.opacity = isLight ? 0.90 : 0.76;
+    suspectPodMat.opacity = isLight ? 0.58 : 0.24;
+    suspectCageMat.opacity = isLight ? 0.90 : 0.72;
+
+    // Preserve exact sRGB contrast on all unlit signs/labels/LEDs/overlays under ACES Filmic
+    for (const grp of [
+      rackGroup,
+      vmLayerGroup,
+      guestVmGroup,
+      pendingGroup,
+      flightArcSegmentMesh,
+      flightHeadMesh,
+      evacCageMesh,
+      terminatingPodMesh,
+      terminatingCageMesh,
+      frozenCageMesh,
+      suspectPodMesh,
+      suspectCageMesh,
+      crashedCageMesh,
+      networkOverlayGroup,
+      vipLayerGroup,
+      zoneModeBannerMesh,
+      storageBayGroup,
+      storageRecoveryGroup,
+      storageHudGroup,
+      selfHealHudGroup,
+      trustLinkGroup,
+      dissolveGroup,
+    ]) {
+      disableToneMappingOnUnlit(grp);
+    }
+  }
+
+  function applyRoomStyle(nextStyle: RoomStyle): void {
+    room.setStyle(nextStyle);
+    fpsMonitor.resetWarmup();
+    applyRoomStyleVisualContrast(room.getStyle());
+  }
+
+  function recomputeNormalizedSafeInsets(): void {
+    if (!safeInsetsPx) {
+      normalizedSafeInsets = undefined;
+      return;
+    }
+    normalizedSafeInsets = normalizeSafeViewportInsets(
+      safeInsetsPx,
+      lastViewportWidth,
+      lastViewportHeight,
+    );
+  }
+
+  function getPresetFramingOptions(snapshot: ClusterSnapshot) {
+    return {
+      hasOperationLog: Boolean(snapshot.operationLog),
+      hasCommandLog: hasCommandOperationLog(snapshot),
+      hasGuestVms: hasGuestVmWorkloads(snapshot),
+      storageServerIds: getStorageServerIds(snapshot),
+      storageBannerTopY: storageHudPlacementsCache?.topExtentY,
+      selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
+      insets: normalizedSafeInsets,
+    };
+  }
+
+  function reframeForSafeInsets(instant: boolean): void {
+    if (
+      !hasFramedInitial ||
+      !currentLayout ||
+      !currentSnapshot ||
+      userHasManuallyOrbited
+    ) {
+      return;
+    }
+    if (autoFollow && followedNodeId) {
+      const activeMoves = anim.getActiveMovesForNode(followedNodeId);
+      const groupCarries = doesNodeGroupCarryInstances(
+        followedNodeId,
+        currentSnapshot,
+        activeMoves,
+      );
+      const framing = computeAutoFollowFraming(
+        followedNodeId,
+        currentSnapshot,
+        currentLayout,
+        lastViewportAspect,
+        currentVmLayout ?? undefined,
+        activeMoves,
+        groupCarries,
+        {
+          selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
+          insets: normalizedSafeInsets,
+        },
+      );
+      if (framing) {
+        if (instant) {
+          cameraTween = null;
+          camera.position.copy(framing.position);
+          controls.target.copy(framing.target);
+          controls.update();
+        } else {
+          startCameraTween(framing, 0.32, true);
+        }
+      }
+      return;
+    }
+
+    const framing = computePresetCameraFraming(
+      activePreset,
+      currentLayout,
+      currentSnapshot.nodes,
+      lastViewportAspect,
+      currentVmLayout ?? undefined,
+      getPresetFramingOptions(currentSnapshot),
+    );
+    if (instant) {
+      cameraTween = null;
+      camera.position.copy(framing.position);
+      controls.target.copy(framing.target);
+      controls.update();
+    } else {
+      startCameraTween(framing, 0.32, false);
+    }
+  }
+
+  applyRoomStyleVisualContrast(room.getStyle());
 
   let renderedPodsCache: RenderedPodInstance[] = [];
   let resolvedTrustLinksCache: ResolvedTrustLink[] = [];
@@ -1442,6 +1607,7 @@ export function createScene(
 
   const handleControlsStart = () => {
     cameraTween = null;
+    userHasManuallyOrbited = true;
     if (autoFollow) {
       autoFollow = false;
       followedNodeId = null;
@@ -1861,10 +2027,17 @@ export function createScene(
   function applyResize(): void {
     const w = Math.max(1, container.clientWidth);
     const h = Math.max(1, container.clientHeight);
+    const changed = w !== lastViewportWidth || h !== lastViewportHeight;
+    lastViewportWidth = w;
+    lastViewportHeight = h;
     lastViewportAspect = w / h;
     camera.aspect = lastViewportAspect;
     camera.updateProjectionMatrix();
     renderer.setSize(w, h, false);
+    if (changed && safeInsetsPx) {
+      recomputeNormalizedSafeInsets();
+      reframeForSafeInsets(true);
+    }
   }
 
   const resizeObserver =
@@ -2126,6 +2299,7 @@ export function createScene(
       vmLayerGroup.add(vv.group);
       vmVisuals.set(vp.nodeId, vv);
     }
+    disableToneMappingOnUnlit(vmLayerGroup);
   }
 
   function buildTopology(snapshot: ClusterSnapshot): void {
@@ -2176,6 +2350,8 @@ export function createScene(
       const span = Math.max(4, lastX - firstX);
       aisleStrip.scale.x = span / 10;
       aisleStrip.position.x = (firstX + lastX) * 0.5;
+      const maxRackH = Math.max(...currentLayout.racks.map((r) => r.totalHeight), 7.5);
+      room.updateLayoutClearance(firstX, lastX, maxRackH);
     }
 
     const nodeById = new Map(snapshot.nodes.map((n) => [n.id, n]));
@@ -2254,6 +2430,7 @@ export function createScene(
       rackGroup.add(dv.group);
       networkDeviceVisuals.set(nd.device.id, dv);
     }
+    disableToneMappingOnUnlit(rackGroup);
   }
 
   function startCameraTween(
@@ -4389,6 +4566,7 @@ export function createScene(
       lastNodeId: null,
       hasPositioned: false,
     };
+    disableToneMappingOnUnlit(group);
     guestVmTileMeshes.set(tileKey, mesh);
     return mesh;
   }
@@ -5229,6 +5407,7 @@ export function createScene(
     }
 
     storageBayGroup.visible = diskBayVisuals.size > 0;
+    disableToneMappingOnUnlit(storageBayGroup);
   }
 
   function refreshRecoveryFlowsCache(snapshot: ClusterSnapshot): void {
@@ -5470,6 +5649,7 @@ export function createScene(
         const mat = new THREE.MeshBasicMaterial({
           map: texture.texture,
           transparent: true,
+          toneMapped: false,
         });
         const mesh = new THREE.Mesh(rackStoragePillGeo, mat);
         mesh.renderOrder = 24;
@@ -5597,6 +5777,7 @@ export function createScene(
           const mat = new THREE.MeshBasicMaterial({
             map: texture.texture,
             transparent: true,
+            toneMapped: false,
           });
           const mesh = new THREE.Mesh(rackAzCapacityPillGeo, mat);
           mesh.renderOrder = 26;
@@ -5793,6 +5974,7 @@ export function createScene(
           groupCarries,
           {
             selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
+            insets: normalizedSafeInsets,
           },
         );
         if (framing) {
@@ -5806,14 +5988,7 @@ export function createScene(
           currentSnapshot.nodes,
           lastViewportAspect,
           currentVmLayout ?? undefined,
-          {
-            hasOperationLog: Boolean(currentSnapshot.operationLog),
-            hasCommandLog: hasCommandOperationLog(currentSnapshot),
-            hasGuestVms: hasGuestVmWorkloads(currentSnapshot),
-            storageServerIds: getStorageServerIds(currentSnapshot),
-            storageBannerTopY: storageHudPlacementsCache?.topExtentY,
-            selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
-          },
+          getPresetFramingOptions(currentSnapshot),
         );
         startCameraTween(framing, 0.85, true);
       }
@@ -5829,8 +6004,17 @@ export function createScene(
     if (disposed) return;
     rafId = requestAnimationFrame(tick);
 
-    const dt = clamp((nowMs - lastFrameMs) / 1000, 0, 0.1);
+    const rawDtSec = (nowMs - lastFrameMs) / 1000;
+    const dt = clamp(rawDtSec, 0, 0.1);
     lastFrameMs = nowMs;
+
+    const isTabVisible =
+      typeof document === "undefined" || document.visibilityState !== "hidden";
+    const fpsSample = fpsMonitor.recordFrame(rawDtSec, room.getStyle(), isTabVisible);
+    if (fpsSample.shouldFallback && fpsSample.nextStyle && fpsSample.message) {
+      applyRoomStyle(fpsSample.nextStyle);
+      options?.onRoomStyleAutoFallback?.(fpsSample.nextStyle, fpsSample.message);
+    }
 
     if (cameraTween) {
       cameraTween.elapsed += dt;
@@ -5847,6 +6031,7 @@ export function createScene(
     }
 
     controls.update();
+    clampCameraToHall(camera.position, controls.target);
 
     const { pods, flightArcs, dissolvingPods, dissolvingLabels } = anim.step(
       dt,
@@ -5854,6 +6039,7 @@ export function createScene(
       targetPodPositions,
       targetPodScales,
     );
+    room.step(anim.getRealTime());
     guestVmTracker.step(dt);
     networkTracker.step(dt);
     storageTracker.step(dt);
@@ -5876,6 +6062,7 @@ export function createScene(
     renderDissolveEffects(dissolvingPods, dissolvingLabels);
 
     renderer.render(scene, camera);
+    lastDrawCalls = renderer.info?.render?.calls ?? 0;
   };
   rafId = requestAnimationFrame(tick);
 
@@ -5897,6 +6084,7 @@ export function createScene(
           storageTracker.reset();
           selfHealTracker.reset();
           hasFramedInitial = false;
+          userHasManuallyOrbited = false;
         }
         buildTopology(snapshot);
       }
@@ -5936,8 +6124,6 @@ export function createScene(
         refreshSelfHealCaches(snapshot);
 
         const hasCmdLog = hasCommandOperationLog(snapshot);
-        const hasGuestVms = hasGuestVmWorkloads(snapshot);
-        const storageServerIds = getStorageServerIds(snapshot);
         if (!hasFramedInitial) {
           hasFramedInitial = true;
           framedWithCommandLog = hasCmdLog;
@@ -5947,22 +6133,17 @@ export function createScene(
             snapshot.nodes,
             lastViewportAspect,
             currentVmLayout ?? undefined,
-            {
-              hasOperationLog: Boolean(snapshot.operationLog),
-              hasCommandLog: hasCmdLog,
-              hasGuestVms,
-              storageServerIds,
-              storageBannerTopY: storageHudPlacementsCache?.topExtentY,
-              selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
-            },
+            getPresetFramingOptions(snapshot),
           );
           camera.position.copy(framing.position);
           controls.target.copy(framing.target);
           controls.update();
+          clampCameraToHall(camera.position, controls.target);
         } else if (
           !framedWithCommandLog &&
           hasCmdLog &&
           !autoFollow &&
+          !userHasManuallyOrbited &&
           snapshot.simSeconds <= 1
         ) {
           framedWithCommandLog = true;
@@ -5973,17 +6154,14 @@ export function createScene(
             lastViewportAspect,
             currentVmLayout ?? undefined,
             {
-              hasOperationLog: Boolean(snapshot.operationLog),
+              ...getPresetFramingOptions(snapshot),
               hasCommandLog: true,
-              hasGuestVms,
-              storageServerIds,
-              storageBannerTopY: storageHudPlacementsCache?.topExtentY,
-              selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
             },
           );
           camera.position.copy(framing.position);
           controls.target.copy(framing.target);
           controls.update();
+          clampCameraToHall(camera.position, controls.target);
         }
       }
 
@@ -6026,10 +6204,52 @@ export function createScene(
       renderNetworkOverlay();
     },
 
+    setRoomStyle(style: RoomStyle): void {
+      if (disposed) return;
+      applyRoomStyle(style);
+    },
+
+    setSafeViewportInsets(insets: SafeViewportInsetsPx): void {
+      if (disposed) return;
+      const next: SafeViewportInsetsPx = {
+        top: Number.isFinite(insets.top) ? Math.max(0, insets.top) : 0,
+        right: Number.isFinite(insets.right) ? Math.max(0, insets.right) : 0,
+        bottom: Number.isFinite(insets.bottom) ? Math.max(0, insets.bottom) : 0,
+        left: Number.isFinite(insets.left) ? Math.max(0, insets.left) : 0,
+      };
+      if (
+        safeInsetsPx &&
+        Math.abs(safeInsetsPx.top - next.top) < 1 &&
+        Math.abs(safeInsetsPx.right - next.right) < 1 &&
+        Math.abs(safeInsetsPx.bottom - next.bottom) < 1 &&
+        Math.abs(safeInsetsPx.left - next.left) < 1
+      ) {
+        return;
+      }
+      const hadPreviousInsets = safeInsetsPx !== null;
+      safeInsetsPx = next;
+      recomputeNormalizedSafeInsets();
+      // Snap cleanly on initial layout measurement so first paint has zero camera jump
+      const snapImmediately =
+        !hadPreviousInsets ||
+        Boolean(currentSnapshot && currentSnapshot.simSeconds <= 0.1 && !cameraTween);
+      reframeForSafeInsets(snapImmediately);
+    },
+
+    getPerformanceStats(): ScenePerformanceStats {
+      return {
+        fps: fpsMonitor.getFps(),
+        drawCalls: lastDrawCalls,
+        roomStyle: room.getStyle(),
+        textureInitMs: Math.round(startupTextureInitMs * 10) / 10,
+      };
+    },
+
     setCameraPreset(preset: CameraPreset): void {
       if (disposed) return;
       activePreset = preset;
       autoFollow = false;
+      userHasManuallyOrbited = false;
       followedNodeId = null;
       lastFollowSignature = "";
       if (!currentLayout || !currentSnapshot) return;
@@ -6039,14 +6259,7 @@ export function createScene(
         currentSnapshot.nodes,
         lastViewportAspect,
         currentVmLayout ?? undefined,
-        {
-          hasOperationLog: Boolean(currentSnapshot.operationLog),
-          hasCommandLog: hasCommandOperationLog(currentSnapshot),
-          hasGuestVms: hasGuestVmWorkloads(currentSnapshot),
-          storageServerIds: getStorageServerIds(currentSnapshot),
-          storageBannerTopY: storageHudPlacementsCache?.topExtentY,
-          selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
-        },
+        getPresetFramingOptions(currentSnapshot),
       );
       const durations = computeVisualDurations(playbackSpeed);
       startCameraTween(framing, durations.cameraPresetSeconds, false);
@@ -6057,6 +6270,7 @@ export function createScene(
       autoFollow = on;
       lastFollowSignature = "";
       if (on) {
+        userHasManuallyOrbited = false;
         followOffMarkerNodeId = null;
         if (currentSnapshot && currentLayout) {
           const nodeCandidate = pickAutoFollowNodeId(
@@ -6094,6 +6308,7 @@ export function createScene(
               groupCarries,
               {
                 selfHealBannerTopY: selfHealHudPlacementsCache?.topExtentY,
+                insets: normalizedSafeInsets,
               },
             );
             if (framing) {
@@ -6132,10 +6347,8 @@ export function createScene(
       controls.dispose();
 
       clearTopology();
+      room.dispose();
 
-      floorGeo.dispose();
-      floorMat.dispose();
-      floorTex.dispose();
       aisleStripGeo.dispose();
       aisleStripMat.dispose();
       railTex.dispose();
@@ -7348,7 +7561,10 @@ function createVipFlagVisual(
   const group = new THREE.Group();
 
   const poleGeo = new THREE.CylinderGeometry(0.014, 0.014, 0.30, 6);
-  const poleMat = new THREE.MeshBasicMaterial({ color: NETWORK_COLORS.apiVip });
+  const poleMat = new THREE.MeshBasicMaterial({
+    color: NETWORK_COLORS.apiVip,
+    toneMapped: false,
+  });
   const pole = new THREE.Mesh(poleGeo, poleMat);
   pole.position.set(-0.34, -0.04, 0);
   pole.renderOrder = 26;
@@ -7360,6 +7576,7 @@ function createVipFlagVisual(
     map: flagTexture.texture,
     transparent: true,
     side: THREE.DoubleSide,
+    toneMapped: false,
   });
   const flagMesh = new THREE.Mesh(flagGeo, flagMat);
   flagMesh.position.set(0.03, 0.01, 0.006);

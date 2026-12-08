@@ -768,7 +768,7 @@ export function createCatalogController(
       el(
         "span",
         "lesson-play-desc",
-        "Step through it with captions — good for presenting",
+        "Step through it — press C for captions",
       ),
     );
     walkthroughBtn.addEventListener("click", (ev) => {
