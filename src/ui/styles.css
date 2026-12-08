@@ -2996,6 +2996,52 @@ a.ui-btn {
   }
 }
 
+/* Keep all bottom-bar buttons (incl. labelled Captions, View settings gear, Fullscreen) inside 1366/1440px at Large & Extra large text sizes */
+html[data-text-size="large"] .controls-btn-collapse-label,
+html[data-text-size="xlarge"] .controls-btn-collapse-label {
+  display: none;
+}
+
+html[data-text-size="large"] .controls-bar-select {
+  width: 8.5rem;
+  max-width: 9rem;
+}
+
+html[data-text-size="xlarge"] .controls-bar-select {
+  width: 7rem;
+  max-width: 7.5rem;
+}
+
+html[data-text-size="xlarge"] .timeline-controls-bar {
+  padding: 0.2rem 0.35rem;
+  gap: 0.25rem;
+}
+
+html[data-text-size="xlarge"] .controls-row {
+  gap: 0.25rem;
+}
+
+html[data-text-size="xlarge"] .controls-group {
+  gap: 0.2rem;
+}
+
+html[data-text-size="xlarge"] .timeline-inline-wrap {
+  flex: 1 1 6rem;
+  min-width: 5rem;
+}
+
+html[data-text-size="xlarge"] .timeline-controls-bar .ui-btn {
+  padding: 0.2rem 0.36rem;
+}
+
+html[data-text-size="xlarge"] .speed-segmented .ui-btn {
+  padding: 0.2rem 0.32rem;
+}
+
+html[data-text-size="xlarge"] .hud-metric-label {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .caption-card,
   .caption-card-fade {
