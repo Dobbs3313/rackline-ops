@@ -26,12 +26,15 @@ import {
   resolveKeyAction,
   summarizeAlerts,
   summarizeBackups,
+  summarizeCertificates,
   summarizeControlPlane,
   summarizeDatastore,
   summarizeGroups,
   summarizeOperationLog,
   summarizeTerminalSessions,
+  summarizeTrustLinks,
   summarizeWorkloads,
+  type CaBadgeViewModel,
   type NodeComponentViewModel,
   type ScreenMode,
 } from "./viewModel";
@@ -157,6 +160,8 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   let commandSelectedIndex = 0;
   let commandOptionButtons: HTMLButtonElement[] = [];
   let lastRestoredBackupId: Id | null = null;
+  let certTimelineCollapsed = false;
+  const expandedTrustLinkGroups = new Set<string>();
   const collapsedComponentGroups = new Set<string>();
   const toggledLargeGroups = new Set<Id>();
   const decisionPrompts = new Map<Id, string>();
@@ -164,6 +169,8 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
   // Render memo keys to keep 60fps updates light and preserve DOM interactions
   let lastComponentsKey = "";
+  let lastCertsKey = "";
+  let lastTrustLinksKey = "";
   let lastDatastoreKey = "";
   let lastGroupsKey = "";
   let lastAlertsKey = "";
@@ -242,13 +249,14 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   topMetrics.append(versionMetric, phaseMetric, clockMetric, progressWrap);
   topBar.append(topIdentity, topMetrics);
 
-  // Left panel (Control Plane & Components)
+  // Left panel (Control Plane & Components, or Certificates when snapshot.certificates is present)
   const leftPanel = el("aside", "hud-panel hud-panel-left hud-panel-compact");
   const leftHeader = el("div", "hud-panel-header");
   const leftTitleGroup = el("div", "hud-panel-title-group");
   const leftTitle = el("h2", "hud-panel-title", "Control Plane");
+  const leftCertsBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftVocabBadge = el("span", "ui-badge");
-  leftTitleGroup.append(leftTitle);
+  leftTitleGroup.append(leftTitle, leftCertsBadge);
 
   const leftHeaderActions = el("div", "hud-panel-actions");
   const leftExpandBtn = el("button", "ui-btn ui-btn-compact");
@@ -270,7 +278,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   const datastoreCard = el("section", "datastore-card ui-hidden");
   datastoreCard.setAttribute("aria-label", "Consensus Datastore Quorum");
   const compGroupsContainer = el("div", "section-block hud-left-details");
-  leftBody.append(leftSubHeader, cpSummaryBox, datastoreCard, compGroupsContainer);
+  const certsPanelWrap = el("div", "certs-panel ui-hidden");
+  certsPanelWrap.setAttribute("aria-label", "Certificates");
+  leftBody.append(leftSubHeader, cpSummaryBox, datastoreCard, compGroupsContainer, certsPanelWrap);
   leftPanel.append(leftHeader, leftBody);
 
   function syncLeftPanelMode(): void {
@@ -339,6 +349,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
   const rightBody = el("div", "hud-panel-body");
 
+  const trustLinksSection = el("section", "section-block trust-links-section ui-hidden");
+  trustLinksSection.setAttribute("aria-label", "Trust Links");
+
   const groupsSection = el("section", "section-block");
   const groupsHeading = el("div", "section-heading hud-right-details");
   const groupsHeadingText = el("span", undefined, "Update Groups");
@@ -385,7 +398,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     eventLogList.classList.toggle("ui-hidden", eventLogCollapsed);
   });
 
-  rightBody.append(groupsSection, healthSection, workloadsSection, eventLogSection);
+  rightBody.append(trustLinksSection, groupsSection, healthSection, workloadsSection, eventLogSection);
   rightPanel.append(rightHeader, rightBody);
 
   function syncRightPanelMode(): void {
@@ -813,6 +826,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
       const title = el("h3", "lesson-card-title", lesson.title);
       const summary = el("p", "lesson-card-summary", lesson.summary);
+      summary.title = lesson.summary;
       card.append(topRow, title, summary);
       if (lesson.available) {
         const meta = el("div", "lesson-card-meta");
@@ -894,7 +908,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         btn.type = "button";
         const head = el("div", "scenario-card-head");
         head.append(el("kbd", "ui-kbd", sc.hotkey), el("span", undefined, sc.title));
-        btn.append(head, el("div", "scenario-card-summary", sc.summary));
+        const scSummary = el("div", "scenario-card-summary", sc.summary);
+        scSummary.title = sc.summary;
+        btn.append(head, scSummary);
         btn.addEventListener("click", () => {
           titleSelectedScenarioId = sc.id;
           renderTitleScreen();
@@ -987,10 +1003,30 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     const currentPhase = snapshot.phases.find((p) => p.id === snapshot.currentPhaseId);
     phaseValue.textContent = currentPhase?.label ?? snapshot.currentPhaseId;
     stallBadge.classList.toggle("ui-hidden", !snapshot.stalled || snapshot.finished);
-    finishedBadge.replaceChildren(
-      createIcon("check"),
-      el("span", undefined, opLabel ? `${opLabel} Complete` : "Completed"),
-    );
+
+    const hasCerts = Boolean(snapshot.certificates && snapshot.certificates.length > 0);
+    const certFinishedWithIssues =
+      hasCerts &&
+      snapshot.finished &&
+      (Boolean(snapshot.trustLinks?.some((l) => l.status === "broken")) ||
+        Boolean(snapshot.certificates?.some((c) => c.expiresAtSimSeconds - snapshot.simSeconds <= 0)) ||
+        snapshot.alerts.some((a) => a.severity === "critical"));
+
+    if (certFinishedWithIssues) {
+      finishedBadge.replaceChildren(
+        createIcon("error"),
+        el("span", undefined, "Completed with Issues"),
+      );
+      finishedBadge.style.borderColor = STATUS_COLORS.failed;
+      finishedBadge.style.color = STATUS_COLORS.failed;
+    } else {
+      finishedBadge.replaceChildren(
+        createIcon("check"),
+        el("span", undefined, hasCerts ? "Scenario Complete" : opLabel ? `${opLabel} Complete` : "Completed"),
+      );
+      finishedBadge.style.borderColor = STATUS_COLORS.newVersion;
+      finishedBadge.style.color = STATUS_COLORS.newVersion;
+    }
     finishedBadge.classList.toggle("ui-hidden", !snapshot.finished);
 
     clockValue.textContent = formatClock(snapshot.simSeconds);
@@ -998,7 +1034,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     const pct = Math.round(clamp01(snapshot.overallProgress) * 100);
     progressFill.style.width = `${pct}%`;
     progressFill.style.backgroundColor = snapshot.finished
-      ? STATUS_COLORS.newVersion
+      ? certFinishedWithIssues
+        ? STATUS_COLORS.failed
+        : STATUS_COLORS.newVersion
       : snapshot.stalled
         ? STATUS_COLORS.cordoned
         : STATUS_COLORS.oldVersion;
@@ -1254,6 +1292,481 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     datastoreCard.replaceChildren(fragments);
   }
 
+  function renderCertificates(snapshot: ClusterSnapshot): void {
+    const vm = summarizeCertificates(snapshot.certificates, snapshot.simSeconds);
+    if (!vm) {
+      hudLayer.classList.remove("hud-has-certs");
+      leftPanel.classList.remove("hud-panel-certs");
+      certsPanelWrap.classList.add("ui-hidden");
+      leftCertsBadge.classList.add("ui-hidden");
+      leftSubHeader.classList.remove("ui-hidden");
+      cpSummaryBox.classList.remove("ui-hidden");
+      compGroupsContainer.classList.remove("ui-hidden");
+      leftTitle.textContent = "Control Plane";
+      leftExpandBtn.title = "Expand or compact control plane details ([)";
+      leftCollapseBtn.title = "Collapse or restore control plane panel";
+      lastCertsKey = "";
+      return;
+    }
+
+    hudLayer.classList.add("hud-has-certs");
+    leftPanel.classList.add("hud-panel-certs");
+    certsPanelWrap.classList.remove("ui-hidden");
+    leftCertsBadge.classList.remove("ui-hidden");
+    leftSubHeader.classList.add("ui-hidden");
+    cpSummaryBox.classList.add("ui-hidden");
+    compGroupsContainer.classList.add("ui-hidden");
+    leftTitle.textContent = "Certificates";
+    leftExpandBtn.title = "Expand or compact certificates panel ([)";
+    leftCollapseBtn.title = "Collapse or restore certificates panel";
+
+    const key = JSON.stringify([
+      certTimelineCollapsed,
+      vm.overallLabel,
+      vm.expiredCount,
+      vm.expiringSoonCount,
+      vm.transitionalCount,
+      vm.needsPropagationCount,
+      vm.timeline.todayPct,
+      vm.timeline.futureSpanDays,
+      vm.timeline.expiredSpanDays,
+      ...vm.rows.map((r) => [
+        r.id,
+        r.name,
+        r.kind,
+        r.caStateLabel ?? "",
+        r.location,
+        r.configurable,
+        r.deploymentsText,
+        r.propagation ?? "",
+        r.rotationStatus ?? "",
+        r.signedByName ?? "",
+        r.daysLeftText,
+        r.daysLeftShortText,
+        r.urgency,
+      ]),
+      ...vm.timeline.bars.map((b) => [b.certId, b.barLeftPct, b.barWidthPct, b.isTransitional]),
+    ]);
+    if (key === lastCertsKey) return;
+    lastCertsKey = key;
+
+    leftCertsBadge.replaceChildren(
+      createIcon(vm.overallIcon),
+      el("span", undefined, vm.overallLabel),
+    );
+    leftCertsBadge.style.borderColor = vm.overallColor;
+    leftCertsBadge.style.color = vm.overallColor;
+
+    const fragments = document.createDocumentFragment();
+
+    // 1. Summary card
+    const summaryCard = el(
+      "section",
+      `certs-summary-card${vm.expiredCount > 0 ? " certs-summary-expired" : vm.transitionalCount > 0 || vm.needsPropagationCount > 0 ? " certs-summary-rotating" : ""}`,
+    );
+    summaryCard.setAttribute("aria-label", "Certificates Summary");
+
+    const sumHeader = el("div", "certs-summary-header");
+    const sumTitle = el("span", "certs-summary-counts ui-mono", `${vm.totalCount} total · ${vm.caCount} CA · ${vm.leafCount} Leaf`);
+    sumHeader.append(
+      sumTitle,
+      makeBadge(vm.overallIcon, vm.overallLabel, vm.overallColor, "certs-overall-badge"),
+    );
+
+    const sumPills = el("div", "certs-summary-pills");
+    if (vm.expiredCount > 0) {
+      sumPills.appendChild(
+        makeBadge("error", `${vm.expiredCount} Expired`, STATUS_COLORS.failed, "certs-stat-pill"),
+      );
+    }
+    if (vm.expiringSoonCount > 0) {
+      sumPills.appendChild(
+        makeBadge("warning", `${vm.expiringSoonCount} Expiring soon`, STATUS_COLORS.cordoned, "certs-stat-pill"),
+      );
+    }
+    if (vm.transitionalCount > 0) {
+      sumPills.appendChild(
+        makeBadge("working", `${vm.transitionalCount} Transitional`, STATUS_COLORS.working, "certs-stat-pill"),
+      );
+    }
+    if (vm.needsPropagationCount > 0) {
+      sumPills.appendChild(
+        makeBadge("working", `${vm.needsPropagationCount} Needs propagation`, STATUS_COLORS.working, "certs-stat-pill"),
+      );
+    }
+    if (sumPills.children.length === 0) {
+      sumPills.appendChild(
+        makeBadge("check", "All certificates valid", STATUS_COLORS.newVersion, "certs-stat-pill"),
+      );
+    }
+    summaryCard.append(sumHeader, sumPills);
+    fragments.appendChild(summaryCard);
+
+    // 2. Expiry Timeline
+    const timelineCard = el(
+      "section",
+      `cert-timeline-card${certTimelineCollapsed ? " cert-timeline-collapsed" : ""}`,
+    );
+    timelineCard.setAttribute("aria-label", "Certificate Expiry Timeline");
+
+    const tlHeaderBtn = el("button", "cert-timeline-header");
+    tlHeaderBtn.type = "button";
+    tlHeaderBtn.setAttribute("aria-expanded", String(!certTimelineCollapsed));
+    const tlHeaderLeft = el("span", "hud-panel-title-group");
+    tlHeaderLeft.append(
+      createIcon(certTimelineCollapsed ? "chevron-right" : "chevron-down"),
+      createIcon("clock"),
+      el("span", undefined, "Expiry Timeline"),
+    );
+    const tlTodayLegend = el("span", "cert-timeline-today-legend ui-mono", "│ Today");
+    tlHeaderBtn.append(tlHeaderLeft, tlTodayLegend);
+    tlHeaderBtn.addEventListener("click", (ev) => {
+      blurOnMouseClick(tlHeaderBtn, ev);
+      certTimelineCollapsed = !certTimelineCollapsed;
+      lastCertsKey = "";
+      if (lastSnapshot) renderCertificates(lastSnapshot);
+    });
+    timelineCard.appendChild(tlHeaderBtn);
+
+    if (!certTimelineCollapsed) {
+      const tlBody = el("div", "cert-timeline-body");
+
+      // Axis header aligned with bar tracks
+      const axisRow = el("div", "cert-timeline-axis-row");
+      axisRow.appendChild(el("span", "cert-timeline-axis-spacer", "Certificate"));
+      const axisTrack = el("div", "cert-timeline-axis-track ui-mono");
+      for (const tick of vm.timeline.axisTicks) {
+        const tickEl = el(
+          "span",
+          `cert-timeline-tick${tick.isToday ? " cert-timeline-tick-today" : ""}`,
+          tick.label,
+        );
+        tickEl.style.left = `${tick.pct}%`;
+        if (tick.pct <= 4) {
+          tickEl.classList.add("cert-timeline-tick-start");
+        } else if (tick.pct >= 96) {
+          tickEl.classList.add("cert-timeline-tick-end");
+        }
+        axisTrack.appendChild(tickEl);
+      }
+      axisRow.append(axisTrack, el("span", "cert-timeline-axis-days", "Left"));
+      tlBody.appendChild(axisRow);
+
+      const tlRows = el("div", "cert-timeline-rows");
+      for (const bar of vm.timeline.bars) {
+        const rowEl = el(
+          "div",
+          `cert-timeline-row${bar.expired ? " cert-timeline-row-expired" : bar.expiringSoon ? " cert-timeline-row-soon" : ""}`,
+        );
+        rowEl.setAttribute("data-cert-id", bar.certId);
+        rowEl.title = bar.tooltipText;
+
+        const labelEl = el("div", "cert-timeline-label");
+        const kindTag = el("span", `cert-kind-mini cert-kind-mini-${bar.kind}`, bar.kindLabel);
+        const nameSpan = el("span", "cert-timeline-name", bar.name);
+        labelEl.append(kindTag, nameSpan);
+
+        const trackEl = el("div", "cert-timeline-track");
+        const todayLine = el("span", "cert-timeline-today-line");
+        todayLine.style.left = `${vm.timeline.todayPct}%`;
+        todayLine.setAttribute("data-today-pct", String(vm.timeline.todayPct));
+
+        const barEl = el(
+          "span",
+          `cert-timeline-bar cert-timeline-bar-${bar.urgency}${bar.isTransitional ? " cert-timeline-bar-transitional" : ""}`,
+        );
+        barEl.style.left = `${bar.barLeftPct}%`;
+        barEl.style.width = `${bar.barWidthPct}%`;
+        barEl.style.backgroundColor = bar.urgencyColor;
+        trackEl.append(todayLine, barEl);
+
+        const daysEl = el("span", "cert-timeline-days ui-mono", bar.daysLeftShortText);
+        daysEl.style.color = bar.urgencyColor;
+
+        rowEl.append(labelEl, trackEl, daysEl);
+        tlRows.appendChild(rowEl);
+      }
+
+      tlBody.appendChild(tlRows);
+      timelineCard.appendChild(tlBody);
+    }
+
+    fragments.appendChild(timelineCard);
+
+    // 3. Certificates list (modeled on the Certificates page columns)
+    const listSection = el("section", "section-block certs-list-section");
+    const listHeading = el("div", "section-heading");
+    listHeading.append(
+      el("span", undefined, `Certificates (${vm.totalCount})`),
+      el("span", "ui-mono certs-list-sub", "Type · Propagation · Status · Days"),
+    );
+    const listWrap = el("div", "certs-list");
+
+    for (const row of vm.rows) {
+      const card = el(
+        "article",
+        `cert-card cert-card-${row.urgency}${row.cert.transitional ? " cert-card-transitional" : ""}`,
+      );
+      card.setAttribute("data-cert-id", row.id);
+      card.setAttribute("data-cert-kind", row.kind);
+      card.title = row.tooltipText;
+
+      // Top row: Name + Days left badge
+      const topRow = el("div", "cert-card-top");
+      const nameEl = el("span", "cert-name ui-mono", row.name);
+      nameEl.title = row.name;
+      const daysBadge = makeBadge(row.urgencyIcon, row.daysLeftText, row.urgencyColor, "cert-days-badge ui-mono");
+      topRow.append(nameEl, daysBadge);
+
+      // Badges row: Type (CA / Leaf), Active / Transitional / Inactive, Rotation Status
+      const badgesRow = el("div", "cert-badges-row");
+      const kindBadge = makeBadge(
+        row.kind === "ca" ? "shield" : "key",
+        row.kindLabel,
+        row.kind === "ca" ? "#7dd3fc" : "#cbd5e1",
+        `cert-kind-badge cert-kind-${row.kind}`,
+      );
+      badgesRow.appendChild(kindBadge);
+
+      if (row.caStateLabel && row.caStateIcon && row.caStateColor) {
+        badgesRow.appendChild(
+          makeBadge(row.caStateIcon, row.caStateLabel, row.caStateColor, "cert-state-badge"),
+        );
+      }
+
+      if (row.rotationStatus && row.rotationStatusIcon && row.rotationStatusColor) {
+        badgesRow.appendChild(
+          makeBadge(
+            row.rotationStatusIcon,
+            row.rotationStatus,
+            row.rotationStatusColor,
+            `cert-rotation-badge cert-rotation-${row.rotationStatusTone ?? "action"}`,
+          ),
+        );
+      }
+
+      // Attributes row: Propagation, Location, Configurable
+      const metaRow = el("div", "cert-meta-row");
+      if (row.propagation) {
+        const propItem = el("span", "cert-meta-item cert-meta-prop ui-mono");
+        const propColor =
+          row.propagationComplete === false
+            ? STATUS_COLORS.working
+            : row.propagationComplete === true
+              ? STATUS_COLORS.newVersion
+              : "#cbd5e1";
+        propItem.style.color = propColor;
+        propItem.append(
+          createIcon(row.propagationComplete === false ? "working" : "check"),
+          el("span", undefined, `Propagation: ${row.propagation}`),
+        );
+        metaRow.appendChild(propItem);
+      }
+
+      const locItem = el("span", "cert-meta-item ui-mono");
+      locItem.append(el("span", "cert-meta-key", "Location:"), el("span", "cert-meta-val", row.location));
+      metaRow.appendChild(locItem);
+
+      const cfgItem = el("span", "cert-meta-item ui-mono");
+      cfgItem.append(
+        el("span", "cert-meta-key", "Configurable:"),
+        el(
+          "span",
+          `cert-meta-val${row.configurable ? " cert-configurable-yes" : ""}`,
+          row.configurableLabel,
+        ),
+      );
+      metaRow.appendChild(cfgItem);
+
+      card.append(topRow, badgesRow, metaRow);
+
+      // Extended details (visible in expanded left panel mode)
+      if (row.deploymentsText || row.signedByName) {
+        const extraRow = el("div", "cert-extra-meta hud-left-details ui-mono");
+        if (row.deploymentsText) {
+          const depSpan = el("span", "cert-meta-item");
+          depSpan.append(
+            el("span", "cert-meta-key", "Deployments:"),
+            el("span", "cert-meta-val", row.deploymentsText),
+          );
+          extraRow.appendChild(depSpan);
+        }
+        if (row.signedByName) {
+          const sigSpan = el("span", "cert-meta-item");
+          sigSpan.append(
+            el("span", "cert-meta-key", "Signed by:"),
+            el("span", "cert-meta-val", row.signedByName),
+          );
+          extraRow.appendChild(sigSpan);
+        }
+        card.appendChild(extraRow);
+      }
+
+      listWrap.appendChild(card);
+    }
+
+    listSection.append(listHeading, listWrap);
+    fragments.appendChild(listSection);
+
+    certsPanelWrap.replaceChildren(fragments);
+  }
+
+  function renderTrustLinks(snapshot: ClusterSnapshot): void {
+    const vm = summarizeTrustLinks(snapshot.trustLinks, snapshot.nodes);
+    if (!vm) {
+      trustLinksSection.classList.add("ui-hidden");
+      lastTrustLinksKey = "";
+      return;
+    }
+
+    trustLinksSection.classList.remove("ui-hidden");
+    const expandedList = Array.from(expandedTrustLinkGroups).sort();
+    const key = JSON.stringify([
+      vm.totalCount,
+      vm.okCount,
+      vm.transitionCount,
+      vm.brokenCount,
+      vm.overallStatus,
+      expandedList,
+      ...vm.groups.map((g) => [
+        g.label,
+        g.okCount,
+        g.transitionCount,
+        g.brokenCount,
+        ...g.reasons.map((r) => [r.status, r.text, r.count]),
+        ...g.links.map((l) => [l.id, l.fromNodeName, l.toNodeName, l.status, l.reason ?? ""]),
+      ]),
+    ]);
+    if (key === lastTrustLinksKey) return;
+    lastTrustLinksKey = key;
+
+    const fragments = document.createDocumentFragment();
+
+    const heading = el("div", "section-heading");
+    const headingLeft = el("span", "trust-heading-left");
+    headingLeft.append(
+      createIcon(vm.brokenCount > 0 ? "unlink" : "link"),
+      el("span", undefined, `Trust Links (${vm.totalCount})`),
+    );
+    heading.append(
+      headingLeft,
+      makeBadge(vm.overallIcon, vm.overallLabel, vm.overallColor, "trust-overall-badge"),
+    );
+    fragments.appendChild(heading);
+
+    // Summary bar + meter
+    const summaryCard = el("div", `trust-summary-card trust-status-${vm.overallStatus}`);
+    const meter = el("div", "trust-meter");
+    meter.setAttribute("role", "img");
+    meter.setAttribute(
+      "aria-label",
+      `Trust links: ${vm.okCount} OK, ${vm.transitionCount} transitioning, ${vm.brokenCount} broken`,
+    );
+    if (vm.okCount > 0) {
+      const seg = el("span", "trust-meter-seg trust-meter-ok");
+      seg.style.width = `${vm.okPct}%`;
+      meter.appendChild(seg);
+    }
+    if (vm.transitionCount > 0) {
+      const seg = el("span", "trust-meter-seg trust-meter-transition");
+      seg.style.width = `${vm.transitionPct}%`;
+      meter.appendChild(seg);
+    }
+    if (vm.brokenCount > 0) {
+      const seg = el("span", "trust-meter-seg trust-meter-broken");
+      seg.style.width = `${vm.brokenPct}%`;
+      meter.appendChild(seg);
+    }
+
+    const countsRow = el("div", "trust-counts-row ui-mono");
+    const addCount = (icon: UiIconName, text: string, color: string, muted: boolean): void => {
+      const chip = el("span", `trust-count-chip${muted ? " trust-count-muted" : ""}`);
+      if (!muted) {
+        chip.style.color = color;
+        chip.style.borderColor = color;
+      }
+      chip.append(createIcon(icon), el("span", undefined, text));
+      countsRow.appendChild(chip);
+    };
+    addCount("check", `OK: ${vm.okCount}`, STATUS_COLORS.newVersion, vm.okCount === 0);
+    addCount("working", `Transition: ${vm.transitionCount}`, STATUS_COLORS.working, vm.transitionCount === 0);
+    addCount("error", `Broken: ${vm.brokenCount}`, STATUS_COLORS.failed, vm.brokenCount === 0);
+
+    summaryCard.append(meter, countsRow);
+    fragments.appendChild(summaryCard);
+
+    // Grouped breakdown
+    const groupsWrap = el("div", "trust-groups-list");
+    for (const group of vm.groups) {
+      const defaultOpen = group.overallStatus !== "ok" && group.links.length <= 4;
+      const isOpen = expandedTrustLinkGroups.has(group.label) ? !defaultOpen : defaultOpen;
+
+      const card = el("div", `trust-group-card trust-status-${group.overallStatus}`);
+      card.setAttribute("data-trust-group", group.label);
+
+      const headBtn = el("button", "trust-group-header");
+      headBtn.type = "button";
+      headBtn.setAttribute("aria-expanded", String(isOpen));
+      const headLeft = el("span", "trust-group-label-wrap");
+      headLeft.append(
+        createIcon(isOpen ? "chevron-down" : "chevron-right"),
+        el("span", "trust-group-label", group.label),
+      );
+      headBtn.append(
+        headLeft,
+        makeBadge(group.statusIcon, group.statusLabel, group.statusColor, "trust-group-badge"),
+      );
+      headBtn.addEventListener("click", (ev) => {
+        blurOnMouseClick(headBtn, ev);
+        if (expandedTrustLinkGroups.has(group.label)) {
+          expandedTrustLinkGroups.delete(group.label);
+        } else {
+          expandedTrustLinkGroups.add(group.label);
+        }
+        lastTrustLinksKey = "";
+        if (lastSnapshot) renderTrustLinks(lastSnapshot);
+      });
+      card.appendChild(headBtn);
+
+      if (group.reasons.length > 0) {
+        const reasonsBox = el("div", "trust-reasons-list");
+        for (const r of group.reasons) {
+          const reasonRow = el("div", `trust-reason-item trust-reason-${r.status}`);
+          reasonRow.append(
+            createIcon(r.status === "broken" ? "error" : "warning"),
+            el("span", undefined, r.count > 1 ? `${r.count}× ${r.text}` : r.text),
+          );
+          reasonsBox.appendChild(reasonRow);
+        }
+        card.appendChild(reasonsBox);
+      }
+
+      if (isOpen) {
+        const linksList = el("div", "trust-links-items");
+        for (const link of group.links) {
+          const itemEl = el("div", `trust-link-item trust-link-${link.status}`);
+          itemEl.setAttribute("data-trust-link-id", link.id);
+          const itemTop = el("div", "trust-link-item-top");
+          itemTop.append(
+            el("span", "trust-link-endpoints ui-mono", `${link.fromNodeName} → ${link.toNodeName}`),
+            makeBadge(link.statusIcon, link.statusLabel, link.statusColor, "trust-link-status-badge"),
+          );
+          itemEl.appendChild(itemTop);
+          if (link.reason) {
+            itemEl.appendChild(el("div", "trust-link-item-reason", link.reason));
+          }
+          linksList.appendChild(itemEl);
+        }
+        card.appendChild(linksList);
+      }
+
+      groupsWrap.appendChild(card);
+    }
+
+    fragments.appendChild(groupsWrap);
+    trustLinksSection.replaceChildren(fragments);
+  }
+
   function renderBackups(snapshot: ClusterSnapshot): void {
     const backups = summarizeBackups(snapshot.backups);
     if (backups.length === 0) {
@@ -1374,6 +1887,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         g.rolloutDetailText ?? "",
         g.completionText,
         g.assessmentLabel,
+        g.trustSummary?.summaryText ?? "",
         ...g.nodes.map((n) => [
           n.node.id,
           n.node.name,
@@ -1391,6 +1905,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
           n.progressPct ?? -1,
           n.podCount,
           n.cpuText,
+          n.trust?.summaryText ?? "",
           ...n.components.map((c) => [
             c.id,
             c.name,
@@ -1410,6 +1925,17 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
     const hostLabel = snapshot.vocabulary.host ?? "host";
     const fragments = document.createDocumentFragment();
+
+    const buildNodeTrustPill = (ca: CaBadgeViewModel): HTMLElement => {
+      const pill = el("span", "node-trust-pill ui-mono");
+      pill.style.borderColor = ca.color;
+      pill.style.color = ca.color;
+      pill.title = ca.label;
+      const dot = el("span", "node-trust-dot");
+      dot.style.backgroundColor = ca.color;
+      pill.append(dot, el("span", undefined, ca.shortLabel));
+      return pill;
+    };
 
     const buildNodeComponentPill = (comp: NodeComponentViewModel): HTMLElement => {
       const pill = el("span", "node-comp-pill ui-mono");
@@ -1482,6 +2008,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       metaRow.appendChild(metaCounts);
 
       header.append(topRow, barTrack, metaRow);
+
+      if (group.trustSummary) {
+        const trustSub = el("div", "pool-trust-summary ui-mono");
+        trustSub.style.color = group.trustSummary.toneColor;
+        trustSub.append(createIcon("shield"), el("span", undefined, group.trustSummary.summaryText));
+        header.appendChild(trustSub);
+      }
 
       const isActiveGroup =
         group.updatingCount > 0 ||
@@ -1627,6 +2160,29 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
           compTr.appendChild(compTd);
           tbody.appendChild(compTr);
         }
+
+        if (rowVm.trust) {
+          const trustTr = el("tr", "node-trust-row");
+          const trustTd = el("td", "node-trust-cell");
+          trustTd.setAttribute("colspan", "4");
+          const trustWrap = el("div", "node-trust-pills");
+          trustWrap.title = rowVm.trust.summaryText;
+          trustWrap.appendChild(el("span", "node-trust-label", "Trusts:"));
+          if (rowVm.trust.trustedCAs.length === 0) {
+            trustWrap.appendChild(el("span", "node-trust-none ui-mono", "none"));
+          } else {
+            for (const ca of rowVm.trust.trustedCAs) {
+              trustWrap.appendChild(buildNodeTrustPill(ca));
+            }
+          }
+          if (rowVm.trust.leafSignedBy) {
+            trustWrap.appendChild(el("span", "node-trust-label", "Leaf:"));
+            trustWrap.appendChild(buildNodeTrustPill(rowVm.trust.leafSignedBy));
+          }
+          trustTd.appendChild(trustWrap);
+          trustTr.appendChild(trustTd);
+          tbody.appendChild(trustTr);
+        }
       }
 
       table.append(thead, tbody);
@@ -1657,6 +2213,23 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         `${updatingGroupsCount} in flight${degradedGroupsCount > 0 ? ` · ${degradedGroupsCount} degraded` : ""} · press ] for all`,
       );
       summaryCard.append(sumTop, sumBarTrack, sumMeta);
+
+      const trustGroups = groups.filter((g) => g.trustSummary !== undefined);
+      if (trustGroups.length > 0) {
+        const totalTrustNodes = trustGroups.reduce((s, g) => s + (g.trustSummary?.nodesWithTrust ?? 0), 0);
+        const dualCaNodes = trustGroups.reduce((s, g) => s + (g.trustSummary?.trustsMultipleCount ?? 0), 0);
+        const fleetTrust = el("div", "pool-trust-summary ui-mono");
+        fleetTrust.style.color = dualCaNodes > 0 ? STATUS_COLORS.working : STATUS_COLORS.newVersion;
+        const fleetTrustText =
+          dualCaNodes === totalTrustNodes
+            ? `Trust: ${totalTrustNodes}/${totalTrustNodes} dual-CA`
+            : dualCaNodes > 0
+              ? `Trust: ${dualCaNodes}/${totalTrustNodes} dual-CA`
+              : `Trust: ${totalTrustNodes}/${totalTrustNodes} single-CA`;
+        fleetTrust.append(createIcon("shield"), el("span", undefined, fleetTrustText));
+        summaryCard.appendChild(fleetTrust);
+      }
+
       fragments.appendChild(summaryCard);
 
       const activeGroups = groups.filter(
@@ -1681,8 +2254,11 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         right.style.color = group.assessmentColor;
         right.textContent = group.completionText;
         pill.append(left, right);
-        if (group.rolloutDetailText) {
-          pill.title = `${group.name}: ${group.rolloutDetailText}`;
+        const pillTitleParts: string[] = [];
+        if (group.rolloutDetailText) pillTitleParts.push(group.rolloutDetailText);
+        if (group.trustSummary) pillTitleParts.push(group.trustSummary.summaryText);
+        if (pillTitleParts.length > 0) {
+          pill.title = `${group.name}: ${pillTitleParts.join(" · ")}`;
         }
         compactGrid.appendChild(pill);
       }
@@ -2704,7 +3280,11 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       lastEventLogVersion = -1;
       decisionPrompts.clear();
       toggledLargeGroups.clear();
+      expandedTrustLinkGroups.clear();
+      certTimelineCollapsed = false;
       lastComponentsKey = "";
+      lastCertsKey = "";
+      lastTrustLinksKey = "";
       lastDatastoreKey = "";
       lastGroupsKey = "";
       lastAlertsKey = "";
@@ -2715,6 +3295,15 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       lastBackupsKey = "";
       lastDecisionKey = "";
       lastScenarioSelectKey = "";
+      hudLayer.classList.remove("hud-has-certs");
+      leftPanel.classList.remove("hud-panel-certs");
+      certsPanelWrap.classList.add("ui-hidden");
+      leftCertsBadge.classList.add("ui-hidden");
+      trustLinksSection.classList.add("ui-hidden");
+      leftSubHeader.classList.remove("ui-hidden");
+      cpSummaryBox.classList.remove("ui-hidden");
+      compGroupsContainer.classList.remove("ui-hidden");
+      leftTitle.textContent = "Control Plane";
       datastoreCard.classList.add("ui-hidden");
       timelineBackups.classList.add("ui-hidden");
       opLogPanel.classList.add("ui-hidden");
@@ -2743,8 +3332,14 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
       renderScenarioSelect();
       renderTopBar(snapshot);
-      renderComponents(snapshot);
+      if (snapshot.certificates && snapshot.certificates.length > 0) {
+        renderCertificates(snapshot);
+      } else {
+        renderCertificates(snapshot);
+        renderComponents(snapshot);
+      }
       renderDatastore(snapshot);
+      renderTrustLinks(snapshot);
       renderGroups(snapshot);
       renderAlerts(snapshot);
       renderWorkloads(snapshot);

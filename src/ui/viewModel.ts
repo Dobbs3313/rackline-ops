@@ -3,6 +3,7 @@ import {
   WORKLOAD_PALETTE,
   type AlertState,
   type BackupMarker,
+  type CertificateState,
   type ClusterSnapshot,
   type ComponentState,
   type DatastoreState,
@@ -15,6 +16,7 @@ import {
   type ScenarioDefinition,
   type ScoreReport,
   type Severity,
+  type TrustLink,
   type UpdateGroupState,
   type WorkloadState,
 } from "../core/contracts";
@@ -112,6 +114,7 @@ export interface NodeRowViewModel {
   podCount: number;
   cpuText: string;
   components: NodeComponentViewModel[];
+  trust?: NodeTrustViewModel;
 }
 
 export interface GroupViewModel {
@@ -137,6 +140,7 @@ export interface GroupViewModel {
   rolloutDetailIcon?: StatusIconKind;
   rolloutDetailColor?: string;
   hasVms: boolean;
+  trustSummary?: GroupTrustSummaryViewModel;
   nodes: NodeRowViewModel[];
 }
 
@@ -249,6 +253,169 @@ export interface BackupMarkerViewModel {
   statusIcon: StatusIconKind;
   statusColor: string;
   tooltipText: string;
+}
+
+export type CertificateExpiryUrgency = "expired" | "expiring-soon" | "upcoming" | "healthy";
+
+export type CaRoleTone = "expired" | "transitional" | "new" | "old" | "inactive" | "active";
+
+export interface CaBadgeViewModel {
+  id: Id;
+  label: string;
+  shortLabel: string;
+  tone: CaRoleTone;
+  color: string;
+}
+
+export interface NodeTrustViewModel {
+  trustedCAs: CaBadgeViewModel[];
+  leafSignedBy?: CaBadgeViewModel;
+  trustsCount: number;
+  summaryText: string;
+}
+
+export interface GroupTrustSummaryViewModel {
+  nodesWithTrust: number;
+  trustsMultipleCount: number;
+  summaryText: string;
+  toneColor: string;
+}
+
+export interface CertificateRowViewModel {
+  cert: CertificateState;
+  id: Id;
+  name: string;
+  kind: "ca" | "leaf";
+  kindLabel: "CA" | "Leaf";
+  caStateLabel?: "Active" | "Transitional" | "Inactive";
+  caStateIcon?: StatusIconKind;
+  caStateColor?: string;
+  location: string;
+  configurable: boolean;
+  configurableLabel: "Yes" | "No";
+  deployments: string[];
+  deploymentsText: string;
+  propagation?: string;
+  propagationComplete?: boolean;
+  propagationPct?: number;
+  rotationStatus?: string;
+  rotationStatusIcon?: StatusIconKind;
+  rotationStatusColor?: string;
+  rotationStatusTone?: "error" | "working" | "action" | "ok";
+  signedById?: Id;
+  signedByName?: string;
+  remainingSeconds: number;
+  daysLeftExact: number;
+  daysLeftRounded: number;
+  daysLeftText: string;
+  daysLeftShortText: string;
+  expired: boolean;
+  expiringSoon: boolean;
+  urgency: CertificateExpiryUrgency;
+  urgencyIcon: StatusIconKind;
+  urgencyColor: string;
+  tooltipText: string;
+}
+
+export interface ExpiryTimelineBarViewModel {
+  certId: Id;
+  name: string;
+  kind: "ca" | "leaf";
+  kindLabel: "CA" | "Leaf";
+  caStateLabel?: "Active" | "Transitional" | "Inactive";
+  daysLeftExact: number;
+  daysLeftShortText: string;
+  daysLeftText: string;
+  expired: boolean;
+  expiringSoon: boolean;
+  urgency: CertificateExpiryUrgency;
+  urgencyIcon: StatusIconKind;
+  urgencyColor: string;
+  barLeftPct: number;
+  barWidthPct: number;
+  isTransitional: boolean;
+  tooltipText: string;
+}
+
+export interface ExpiryTimelineAxisTick {
+  pct: number;
+  label: string;
+  isToday?: boolean;
+}
+
+export interface ExpiryTimelineViewModel {
+  todayPct: number;
+  hasExpired: boolean;
+  minDays: number;
+  maxDays: number;
+  futureSpanDays: number;
+  expiredSpanDays: number;
+  axisTicks: ExpiryTimelineAxisTick[];
+  bars: ExpiryTimelineBarViewModel[];
+}
+
+export interface CertificatesSummaryViewModel {
+  totalCount: number;
+  caCount: number;
+  leafCount: number;
+  expiredCount: number;
+  expiringSoonCount: number;
+  transitionalCount: number;
+  needsPropagationCount: number;
+  overallIcon: StatusIconKind;
+  overallColor: string;
+  overallLabel: string;
+  rows: CertificateRowViewModel[];
+  timeline: ExpiryTimelineViewModel;
+}
+
+export interface TrustLinkItemViewModel {
+  id: Id;
+  fromNodeId: Id;
+  fromNodeName: string;
+  toNodeId: Id;
+  toNodeName: string;
+  label: string;
+  status: TrustLink["status"];
+  statusLabel: "OK" | "Transition" | "Broken";
+  statusIcon: StatusIconKind;
+  statusColor: string;
+  reason?: string;
+}
+
+export interface TrustLinkReasonSummary {
+  status: "broken" | "transition";
+  text: string;
+  count: number;
+}
+
+export interface TrustLinkGroupViewModel {
+  label: string;
+  totalCount: number;
+  okCount: number;
+  transitionCount: number;
+  brokenCount: number;
+  overallStatus: TrustLink["status"];
+  statusLabel: string;
+  statusIcon: StatusIconKind;
+  statusColor: string;
+  reasons: TrustLinkReasonSummary[];
+  links: TrustLinkItemViewModel[];
+}
+
+export interface TrustLinksSummaryViewModel {
+  totalCount: number;
+  okCount: number;
+  transitionCount: number;
+  brokenCount: number;
+  okPct: number;
+  transitionPct: number;
+  brokenPct: number;
+  overallStatus: TrustLink["status"];
+  overallLabel: string;
+  overallIcon: StatusIconKind;
+  overallColor: string;
+  groups: TrustLinkGroupViewModel[];
 }
 
 export interface DebriefAvailabilityRow {
@@ -701,6 +868,7 @@ function summarizeNodeRow(
   podCount: number,
   hostNameById: ReadonlyMap<Id, string>,
   nodeComponents: readonly ComponentState[],
+  caBadgeById: ReadonlyMap<Id, CaBadgeViewModel>,
 ): NodeRowViewModel {
   const isTargetVersion = node.targetVersion
     ? normalizeVersion(node.version) === normalizeVersion(node.targetVersion)
@@ -771,6 +939,8 @@ function summarizeNodeRow(
     summarizeNodeComponent(comp, node.targetVersion ?? snapshot.toVersion),
   );
 
+  const trust = node.trust ? summarizeNodeTrust(node.trust, caBadgeById) : undefined;
+
   return {
     node,
     assessmentKey,
@@ -796,11 +966,13 @@ function summarizeNodeRow(
     podCount,
     cpuText: `${node.allocatedCpu}/${node.capacityCpu}`,
     components,
+    trust,
   };
 }
 
 export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
   const { componentsByNodeId } = partitionComponents(snapshot.components, snapshot.nodes);
+  const caBadgeById = buildCaBadgeMap(snapshot.certificates, snapshot.simSeconds);
   const nodeById = new Map<Id, NodeState>();
   for (const node of snapshot.nodes) {
     nodeById.set(node.id, node);
@@ -846,6 +1018,7 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
         podCountByNode.get(n.id) ?? 0,
         hostNameById,
         componentsByNodeId.get(n.id) ?? [],
+        caBadgeById,
       ),
     );
 
@@ -936,6 +1109,8 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
       }
     }
 
+    const trustSummary = summarizeGroupTrust(nodeRows);
+
     return {
       id: group.id,
       name: group.name,
@@ -959,6 +1134,7 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
       rolloutDetailIcon,
       rolloutDetailColor,
       hasVms: groupNodes.some((n) => Boolean(n.hostServerId)),
+      trustSummary,
       nodes: nodeRows,
     };
   });
@@ -1519,6 +1695,736 @@ export function summarizeBackups(backups: readonly BackupMarker[] | undefined): 
       tooltipText: tooltipParts.join(" · "),
     };
   });
+}
+
+// ---------------------------------------------------------------------------
+// Certificates, Expiry Timeline, Trust Links & Per-Node Trust
+// ---------------------------------------------------------------------------
+
+const SECONDS_PER_DAY = 86400;
+const EXPIRING_SOON_DAYS = 90;
+
+function formatAxisSpanDays(days: number): string {
+  if (!Number.isFinite(days) || days <= 0) return "0d";
+  if (days >= 365 && Math.abs(days % 365) < 1) {
+    return `${Math.round(days / 365)}y`;
+  }
+  if (days >= 180) {
+    const months = Math.round(days / 30.4375);
+    if (months % 12 === 0) {
+      return `${months / 12}y`;
+    }
+    return `${months}m`;
+  }
+  return `${Math.round(days)}d`;
+}
+
+export function formatCertificateDaysLeft(remainingSeconds: number): {
+  daysLeftExact: number;
+  daysLeftRounded: number;
+  daysLeftText: string;
+  daysLeftShortText: string;
+  expired: boolean;
+  expiringSoon: boolean;
+  urgency: CertificateExpiryUrgency;
+  urgencyIcon: StatusIconKind;
+  urgencyColor: string;
+} {
+  const safeRemaining = Number.isFinite(remainingSeconds) ? remainingSeconds : 0;
+  const daysLeftExact = safeRemaining / SECONDS_PER_DAY;
+  const expired = safeRemaining <= 0;
+  const expiringSoon = !expired && daysLeftExact <= EXPIRING_SOON_DAYS;
+
+  let daysLeftRounded: number;
+  let daysLeftText: string;
+  let daysLeftShortText: string;
+
+  if (expired) {
+    const absSeconds = Math.abs(safeRemaining);
+    const absDays = absSeconds / SECONDS_PER_DAY;
+    daysLeftRounded = absSeconds === 0 ? 0 : -Math.max(1, Math.round(absDays));
+    if (absSeconds < 3600) {
+      daysLeftText = "Expired";
+      daysLeftShortText = "EXP";
+    } else if (absDays < 1) {
+      const hours = Math.max(1, Math.round(absSeconds / 3600));
+      daysLeftText = `Expired (${hours}h ago)`;
+      daysLeftShortText = `-${hours}h`;
+    } else {
+      const days = Math.max(1, Math.round(absDays));
+      daysLeftText = `Expired (${days}d ago)`;
+      daysLeftShortText = `-${days}d`;
+    }
+  } else if (daysLeftExact < 1) {
+    const hours = Math.max(1, Math.round(safeRemaining / 3600));
+    daysLeftRounded = 1;
+    daysLeftText = `${hours}h left`;
+    daysLeftShortText = `${hours}h`;
+  } else {
+    const days = Math.round(daysLeftExact);
+    daysLeftRounded = days;
+    daysLeftText = `${days}d left`;
+    daysLeftShortText = `${days}d`;
+  }
+
+  let urgency: CertificateExpiryUrgency = "healthy";
+  let urgencyIcon: StatusIconKind = "check";
+  let urgencyColor: string = STATUS_COLORS.newVersion;
+
+  if (expired) {
+    urgency = "expired";
+    urgencyIcon = "error";
+    urgencyColor = STATUS_COLORS.failed;
+  } else if (expiringSoon) {
+    urgency = "expiring-soon";
+    urgencyIcon = "warning";
+    urgencyColor = STATUS_COLORS.cordoned;
+  } else if (daysLeftExact <= 365) {
+    urgency = "upcoming";
+    urgencyIcon = "info";
+    urgencyColor = STATUS_COLORS.oldVersion;
+  }
+
+  return {
+    daysLeftExact,
+    daysLeftRounded,
+    daysLeftText,
+    daysLeftShortText,
+    expired,
+    expiringSoon,
+    urgency,
+    urgencyIcon,
+    urgencyColor,
+  };
+}
+
+function parsePropagation(propagation: string | undefined): {
+  complete?: boolean;
+  pct?: number;
+} {
+  if (!propagation) return {};
+  const match = /^\s*(\d+)\s+of\s+(\d+)\s*$/i.exec(propagation);
+  if (!match?.[1] || !match[2]) return {};
+  const current = Number(match[1]);
+  const total = Number(match[2]);
+  if (!Number.isFinite(current) || !Number.isFinite(total) || total <= 0) return {};
+  return {
+    complete: current >= total,
+    pct: Math.round(clamp01(current / total) * 100),
+  };
+}
+
+function classifyRotationStatus(status: string | undefined): {
+  icon?: StatusIconKind;
+  color?: string;
+  tone?: "error" | "working" | "action" | "ok";
+} {
+  const text = status?.trim();
+  if (!text) return {};
+  if (/\b(?:unknown|contact support|error|fail|expired)\b/i.test(text)) {
+    return { icon: "error", color: STATUS_COLORS.failed, tone: "error" };
+  }
+  if (/\b(?:needs propagation|propagat)/i.test(text)) {
+    return { icon: "working", color: STATUS_COLORS.working, tone: "working" };
+  }
+  if (/\b(?:ready to|rotate)\b/i.test(text)) {
+    return { icon: "info", color: "#7dd3fc", tone: "action" };
+  }
+  return { icon: "check", color: STATUS_COLORS.newVersion, tone: "ok" };
+}
+
+export function buildCaBadgeMap(
+  certificates: readonly CertificateState[] | undefined,
+  simSeconds: number,
+): Map<Id, CaBadgeViewModel> {
+  const map = new Map<Id, CaBadgeViewModel>();
+  if (!certificates || certificates.length === 0) return map;
+
+  const cas = certificates.filter((c) => c.kind === "ca");
+  const byName = new Map<string, CertificateState[]>();
+  for (const ca of cas) {
+    const list = byName.get(ca.name);
+    if (list) list.push(ca);
+    else byName.set(ca.name, [ca]);
+  }
+
+  for (const [name, group] of byName.entries()) {
+    if (group.length > 1) {
+      const sorted = [...group].sort((a, b) => a.expiresAtSimSeconds - b.expiresAtSimSeconds);
+      const latestExpiry = sorted[sorted.length - 1]?.expiresAtSimSeconds ?? 0;
+
+      for (const ca of group) {
+        const isExpired = ca.expiresAtSimSeconds - simSeconds <= 0;
+        const isLatest = ca.expiresAtSimSeconds === latestExpiry;
+
+        let tone: CaRoleTone = "active";
+        let color: string = STATUS_COLORS.newVersion;
+        let suffix = "active";
+        let shortSuffix = "Active";
+
+        if (isExpired) {
+          tone = "expired";
+          color = STATUS_COLORS.failed;
+          suffix = "expired";
+          shortSuffix = "Expired";
+        } else if (ca.transitional) {
+          tone = "transitional";
+          color = STATUS_COLORS.working;
+          suffix = "transitional";
+          shortSuffix = "New (trans.)";
+        } else if (ca.active && isLatest) {
+          tone = "new";
+          color = STATUS_COLORS.newVersion;
+          suffix = "new active";
+          shortSuffix = "New CA";
+        } else if (ca.active) {
+          tone = "old";
+          color = STATUS_COLORS.oldVersion;
+          suffix = "old active";
+          shortSuffix = "Old CA";
+        } else {
+          tone = "inactive";
+          color = "#94a3b8";
+          suffix = "inactive";
+          shortSuffix = "Old CA";
+        }
+
+        const shortName = byName.size > 1 ? `${name} (${shortSuffix})` : shortSuffix;
+        map.set(ca.id, {
+          id: ca.id,
+          label: `${name} (${suffix})`,
+          shortLabel: shortName,
+          tone,
+          color,
+        });
+      }
+    } else {
+      const ca = group[0];
+      if (!ca) continue;
+      const isExpired = ca.expiresAtSimSeconds - simSeconds <= 0;
+
+      let tone: CaRoleTone = "active";
+      let color: string = STATUS_COLORS.newVersion;
+      let label = name;
+      let shortLabel = name;
+
+      if (isExpired) {
+        tone = "expired";
+        color = STATUS_COLORS.failed;
+        label = `${name} (expired)`;
+        shortLabel = `${name} (expired)`;
+      } else if (ca.transitional) {
+        tone = "transitional";
+        color = STATUS_COLORS.working;
+        label = `${name} (transitional)`;
+        shortLabel = `${name} (trans.)`;
+      } else if (ca.active === false) {
+        tone = "inactive";
+        color = "#94a3b8";
+        label = `${name} (inactive)`;
+        shortLabel = `${name} (inactive)`;
+      }
+
+      map.set(ca.id, {
+        id: ca.id,
+        label,
+        shortLabel,
+        tone,
+        color,
+      });
+    }
+  }
+
+  return map;
+}
+
+function resolveCaBadge(id: Id, caBadgeById: ReadonlyMap<Id, CaBadgeViewModel>): CaBadgeViewModel {
+  const existing = caBadgeById.get(id);
+  if (existing) return existing;
+  return {
+    id,
+    label: id,
+    shortLabel: id,
+    tone: "active",
+    color: STATUS_COLORS.oldVersion,
+  };
+}
+
+function summarizeNodeTrust(
+  trust: NonNullable<NodeState["trust"]>,
+  caBadgeById: ReadonlyMap<Id, CaBadgeViewModel>,
+): NodeTrustViewModel {
+  const trustedCAs = trust.trusts.map((id) => resolveCaBadge(id, caBadgeById));
+  const leafSignedBy = trust.leafSignedBy
+    ? resolveCaBadge(trust.leafSignedBy, caBadgeById)
+    : undefined;
+
+  const trustsText =
+    trustedCAs.length === 0
+      ? "none"
+      : trustedCAs.map((c) => c.shortLabel).join(" + ");
+  const summaryParts = [`Trusts: ${trustsText}`];
+  if (leafSignedBy) {
+    summaryParts.push(`Leaf: ${leafSignedBy.shortLabel}`);
+  }
+
+  return {
+    trustedCAs,
+    leafSignedBy,
+    trustsCount: trustedCAs.length,
+    summaryText: summaryParts.join(" · "),
+  };
+}
+
+function summarizeGroupTrust(nodeRows: readonly NodeRowViewModel[]): GroupTrustSummaryViewModel | undefined {
+  const withTrust = nodeRows.filter((r) => r.trust !== undefined);
+  if (withTrust.length === 0) return undefined;
+
+  let trustsMultipleCount = 0;
+  let hasExpiredTrust = false;
+  let hasTransitionalTrust = false;
+  const leafCounts = new Map<string, number>();
+
+  for (const row of withTrust) {
+    const t = row.trust;
+    if (!t) continue;
+    if (t.trustsCount > 1) trustsMultipleCount++;
+    for (const ca of t.trustedCAs) {
+      if (ca.tone === "expired") hasExpiredTrust = true;
+      if (ca.tone === "transitional") hasTransitionalTrust = true;
+    }
+    if (t.leafSignedBy) {
+      if (t.leafSignedBy.tone === "expired") hasExpiredTrust = true;
+      leafCounts.set(t.leafSignedBy.shortLabel, (leafCounts.get(t.leafSignedBy.shortLabel) ?? 0) + 1);
+    }
+  }
+
+  const total = withTrust.length;
+  const trustLabel =
+    trustsMultipleCount === total
+      ? `Trust: ${total}/${total} dual-CA`
+      : trustsMultipleCount > 0
+        ? `Trust: ${trustsMultipleCount}/${total} dual-CA`
+        : `Trust: ${total}/${total} single-CA`;
+
+  let leafPart = "";
+  if (leafCounts.size === 1) {
+    const [onlyLabel] = leafCounts.keys();
+    if (onlyLabel) leafPart = ` · Leaf: ${onlyLabel}`;
+  } else if (leafCounts.size > 1) {
+    const top = [...leafCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 2)
+      .map(([lbl, cnt]) => `${cnt} ${lbl}`)
+      .join(", ");
+    leafPart = ` · Leaf: ${top}`;
+  }
+
+  const toneColor = hasExpiredTrust
+    ? STATUS_COLORS.failed
+    : hasTransitionalTrust || trustsMultipleCount > 0
+      ? STATUS_COLORS.working
+      : STATUS_COLORS.newVersion;
+
+  return {
+    nodesWithTrust: total,
+    trustsMultipleCount,
+    summaryText: `${trustLabel}${leafPart}`,
+    toneColor,
+  };
+}
+
+function buildExpiryTimeline(rows: readonly CertificateRowViewModel[]): ExpiryTimelineViewModel {
+  const hasExpired = rows.some((r) => r.expired);
+  const minDays = Math.min(0, ...rows.map((r) => r.daysLeftExact));
+  const maxPositive = Math.max(0, ...rows.map((r) => r.daysLeftExact));
+
+  let futureSpanDays = 365;
+  if (maxPositive <= 90) {
+    futureSpanDays = 90;
+  } else if (maxPositive <= 365) {
+    futureSpanDays = 365;
+  } else if (maxPositive <= 730) {
+    futureSpanDays = 730;
+  } else {
+    futureSpanDays = Math.ceil(maxPositive / 365) * 365;
+  }
+
+  const expiredSpanDays = hasExpired
+    ? Math.max(30, Math.ceil(Math.abs(minDays) / 30) * 30)
+    : 0;
+  const todayPct = hasExpired ? 24 : 3;
+  const futureWidthPct = 100 - todayPct;
+
+  const axisTicks: ExpiryTimelineAxisTick[] = [];
+  if (hasExpired) {
+    axisTicks.push({ pct: 0, label: `-${formatAxisSpanDays(expiredSpanDays)}` });
+  }
+  axisTicks.push({ pct: todayPct, label: "Today", isToday: true });
+  axisTicks.push({
+    pct: todayPct + futureWidthPct * 0.5,
+    label: `+${formatAxisSpanDays(futureSpanDays * 0.5)}`,
+  });
+  axisTicks.push({
+    pct: 100,
+    label: `+${formatAxisSpanDays(futureSpanDays)}`,
+  });
+
+  const bars: ExpiryTimelineBarViewModel[] = rows.map((row) => {
+    let barLeftPct: number;
+    let barWidthPct: number;
+    if (row.expired) {
+      const ratio = expiredSpanDays > 0 ? Math.abs(row.daysLeftExact) / expiredSpanDays : 1;
+      barWidthPct = Math.min(todayPct, Math.max(4, ratio * todayPct));
+      barLeftPct = Math.max(0, todayPct - barWidthPct);
+    } else {
+      const ratio = futureSpanDays > 0 ? row.daysLeftExact / futureSpanDays : 0;
+      barLeftPct = todayPct;
+      barWidthPct = Math.min(futureWidthPct, Math.max(2, ratio * futureWidthPct));
+    }
+
+    return {
+      certId: row.id,
+      name: row.name,
+      kind: row.kind,
+      kindLabel: row.kindLabel,
+      caStateLabel: row.caStateLabel,
+      daysLeftExact: row.daysLeftExact,
+      daysLeftShortText: row.daysLeftShortText,
+      daysLeftText: row.daysLeftText,
+      expired: row.expired,
+      expiringSoon: row.expiringSoon,
+      urgency: row.urgency,
+      urgencyIcon: row.urgencyIcon,
+      urgencyColor: row.urgencyColor,
+      barLeftPct: Number(barLeftPct.toFixed(2)),
+      barWidthPct: Number(barWidthPct.toFixed(2)),
+      isTransitional: Boolean(row.cert.transitional),
+      tooltipText: row.tooltipText,
+    };
+  });
+
+  return {
+    todayPct,
+    hasExpired,
+    minDays,
+    maxDays: maxPositive,
+    futureSpanDays,
+    expiredSpanDays,
+    axisTicks,
+    bars,
+  };
+}
+
+export function summarizeCertificates(
+  certificates: readonly CertificateState[] | undefined,
+  simSeconds: number,
+): CertificatesSummaryViewModel | null {
+  if (!certificates || certificates.length === 0) return null;
+
+  const caBadgeById = buildCaBadgeMap(certificates, simSeconds);
+
+  // Present CAs first, then Leaves, preserving snapshot order within each kind.
+  const ordered = [
+    ...certificates.filter((c) => c.kind === "ca"),
+    ...certificates.filter((c) => c.kind !== "ca"),
+  ];
+
+  let caCount = 0;
+  let leafCount = 0;
+  let expiredCount = 0;
+  let expiringSoonCount = 0;
+  let transitionalCount = 0;
+  let needsPropagationCount = 0;
+
+  const rows: CertificateRowViewModel[] = ordered.map((cert) => {
+    if (cert.kind === "ca") caCount++;
+    else leafCount++;
+
+    const remainingSeconds = cert.expiresAtSimSeconds - simSeconds;
+    const expiry = formatCertificateDaysLeft(remainingSeconds);
+    if (expiry.expired) expiredCount++;
+    else if (expiry.expiringSoon) expiringSoonCount++;
+
+    let caStateLabel: CertificateRowViewModel["caStateLabel"];
+    let caStateIcon: StatusIconKind | undefined;
+    let caStateColor: string | undefined;
+
+    if (cert.kind === "ca") {
+      if (cert.transitional) {
+        transitionalCount++;
+        caStateLabel = "Transitional";
+        caStateIcon = "working";
+        caStateColor = STATUS_COLORS.working;
+      } else if (cert.active === true) {
+        caStateLabel = "Active";
+        caStateIcon = "check";
+        caStateColor = STATUS_COLORS.newVersion;
+      } else if (cert.active === false) {
+        caStateLabel = "Inactive";
+        caStateIcon = "pause";
+        caStateColor = "#94a3b8";
+      }
+    }
+
+    const propParsed = parsePropagation(cert.propagation);
+    const rotStatus = classifyRotationStatus(cert.rotationStatus);
+    if (
+      rotStatus.tone === "working" ||
+      (propParsed.complete === false)
+    ) {
+      needsPropagationCount++;
+    }
+
+    const signedByName = cert.signedBy
+      ? caBadgeById.get(cert.signedBy)?.label ?? cert.signedBy
+      : undefined;
+
+    const deploymentsText = cert.deployments.join(", ");
+    const tooltipParts = [
+      cert.name,
+      cert.kind === "ca" ? (caStateLabel ? `CA (${caStateLabel})` : "CA") : "Leaf",
+      expiry.daysLeftText,
+      `Location: ${cert.location}`,
+      `Configurable: ${cert.configurable ? "Yes" : "No"}`,
+    ];
+    if (cert.propagation) tooltipParts.push(`Propagation: ${cert.propagation}`);
+    if (cert.rotationStatus) tooltipParts.push(`Status: ${cert.rotationStatus}`);
+    if (deploymentsText) tooltipParts.push(`Deployments: ${deploymentsText}`);
+    if (signedByName) tooltipParts.push(`Signed by: ${signedByName}`);
+
+    return {
+      cert,
+      id: cert.id,
+      name: cert.name,
+      kind: cert.kind,
+      kindLabel: cert.kind === "ca" ? "CA" : "Leaf",
+      caStateLabel,
+      caStateIcon,
+      caStateColor,
+      location: cert.location,
+      configurable: cert.configurable,
+      configurableLabel: cert.configurable ? "Yes" : "No",
+      deployments: [...cert.deployments],
+      deploymentsText,
+      propagation: cert.propagation,
+      propagationComplete: propParsed.complete,
+      propagationPct: propParsed.pct,
+      rotationStatus: cert.rotationStatus,
+      rotationStatusIcon: rotStatus.icon,
+      rotationStatusColor: rotStatus.color,
+      rotationStatusTone: rotStatus.tone,
+      signedById: cert.signedBy,
+      signedByName,
+      remainingSeconds,
+      ...expiry,
+      tooltipText: tooltipParts.join(" · "),
+    };
+  });
+
+  let overallIcon: StatusIconKind = "check";
+  let overallColor: string = STATUS_COLORS.newVersion;
+  let overallLabel = `${rows.length} Valid`;
+
+  if (expiredCount > 0) {
+    overallIcon = "error";
+    overallColor = STATUS_COLORS.failed;
+    overallLabel = `${expiredCount} Expired`;
+  } else if (transitionalCount > 0 || needsPropagationCount > 0) {
+    overallIcon = "working";
+    overallColor = STATUS_COLORS.working;
+    overallLabel =
+      needsPropagationCount > 0
+        ? `${needsPropagationCount} Propagating`
+        : `${transitionalCount} Transitional`;
+  } else if (expiringSoonCount > 0) {
+    overallIcon = "warning";
+    overallColor = STATUS_COLORS.cordoned;
+    overallLabel = `${expiringSoonCount} Expiring soon`;
+  }
+
+  return {
+    totalCount: rows.length,
+    caCount,
+    leafCount,
+    expiredCount,
+    expiringSoonCount,
+    transitionalCount,
+    needsPropagationCount,
+    overallIcon,
+    overallColor,
+    overallLabel,
+    rows,
+    timeline: buildExpiryTimeline(rows),
+  };
+}
+
+export function summarizeTrustLinks(
+  trustLinks: readonly TrustLink[] | undefined,
+  nodes: readonly NodeState[],
+): TrustLinksSummaryViewModel | null {
+  if (!trustLinks || trustLinks.length === 0) return null;
+
+  const nodeNameById = new Map<Id, string>();
+  for (const node of nodes) {
+    nodeNameById.set(node.id, node.name);
+  }
+
+  let okCount = 0;
+  let transitionCount = 0;
+  let brokenCount = 0;
+
+  const groupMap = new Map<string, TrustLinkItemViewModel[]>();
+
+  for (const link of trustLinks) {
+    let statusLabel: TrustLinkItemViewModel["statusLabel"] = "OK";
+    let statusIcon: StatusIconKind = "check";
+    let statusColor: string = STATUS_COLORS.newVersion;
+
+    if (link.status === "broken") {
+      brokenCount++;
+      statusLabel = "Broken";
+      statusIcon = "error";
+      statusColor = STATUS_COLORS.failed;
+    } else if (link.status === "transition") {
+      transitionCount++;
+      statusLabel = "Transition";
+      statusIcon = "working";
+      statusColor = STATUS_COLORS.working;
+    } else {
+      okCount++;
+    }
+
+    const item: TrustLinkItemViewModel = {
+      id: link.id,
+      fromNodeId: link.fromNodeId,
+      fromNodeName: nodeNameById.get(link.fromNodeId) ?? link.fromNodeId,
+      toNodeId: link.toNodeId,
+      toNodeName: nodeNameById.get(link.toNodeId) ?? link.toNodeId,
+      label: link.label,
+      status: link.status,
+      statusLabel,
+      statusIcon,
+      statusColor,
+      reason: link.reason?.trim() || undefined,
+    };
+
+    const existing = groupMap.get(link.label);
+    if (existing) existing.push(item);
+    else groupMap.set(link.label, [item]);
+  }
+
+  const groups: TrustLinkGroupViewModel[] = [];
+  for (const [label, links] of groupMap.entries()) {
+    let gOk = 0;
+    let gTrans = 0;
+    let gBroken = 0;
+    const reasonCounts = new Map<string, TrustLinkReasonSummary>();
+
+    for (const item of links) {
+      if (item.status === "broken") gBroken++;
+      else if (item.status === "transition") gTrans++;
+      else gOk++;
+
+      if (item.reason && (item.status === "broken" || item.status === "transition")) {
+        const rKey = `${item.status}|${item.reason}`;
+        const existing = reasonCounts.get(rKey);
+        if (existing) existing.count++;
+        else reasonCounts.set(rKey, { status: item.status, text: item.reason, count: 1 });
+      }
+    }
+
+    let overallStatus: TrustLink["status"] = "ok";
+    let statusIcon: StatusIconKind = "check";
+    let statusColor: string = STATUS_COLORS.newVersion;
+    let statusLabel = `${gOk}/${links.length} OK`;
+
+    if (gBroken > 0) {
+      overallStatus = "broken";
+      statusIcon = "error";
+      statusColor = STATUS_COLORS.failed;
+      statusLabel =
+        gBroken === links.length
+          ? `${gBroken} Broken`
+          : `${gBroken} Broken · ${gOk} OK`;
+    } else if (gTrans > 0) {
+      overallStatus = "transition";
+      statusIcon = "working";
+      statusColor = STATUS_COLORS.working;
+      statusLabel =
+        gTrans === links.length
+          ? `${gTrans} Transition`
+          : `${gTrans} Trans. · ${gOk} OK`;
+    }
+
+    const reasons = [...reasonCounts.values()].sort((a, b) => {
+      if (a.status !== b.status) return a.status === "broken" ? -1 : 1;
+      return b.count - a.count;
+    });
+
+    // Put broken/transitioning links first inside the group so they surface immediately when expanded.
+    const sortedLinks = [...links].sort((a, b) => {
+      const rank = (s: TrustLink["status"]): number => (s === "broken" ? 0 : s === "transition" ? 1 : 2);
+      return rank(a.status) - rank(b.status);
+    });
+
+    groups.push({
+      label,
+      totalCount: links.length,
+      okCount: gOk,
+      transitionCount: gTrans,
+      brokenCount: gBroken,
+      overallStatus,
+      statusLabel,
+      statusIcon,
+      statusColor,
+      reasons,
+      links: sortedLinks,
+    });
+  }
+
+  // Sort groups so broken groups appear at the top, then transitioning, then healthy.
+  groups.sort((a, b) => {
+    const rank = (s: TrustLink["status"]): number => (s === "broken" ? 0 : s === "transition" ? 1 : 2);
+    return rank(a.overallStatus) - rank(b.overallStatus);
+  });
+
+  const totalCount = trustLinks.length;
+  const okPct = okCount === 0 ? 0 : Math.round((okCount / totalCount) * 100);
+  const transitionPct = transitionCount === 0 ? 0 : Math.round((transitionCount / totalCount) * 100);
+  const brokenPct = brokenCount === 0 ? 0 : Math.round((brokenCount / totalCount) * 100);
+
+  let overallStatus: TrustLink["status"] = "ok";
+  let overallLabel = `All ${totalCount} OK`;
+  let overallIcon: StatusIconKind = "check";
+  let overallColor: string = STATUS_COLORS.newVersion;
+
+  if (brokenCount > 0) {
+    overallStatus = "broken";
+    overallLabel = `${brokenCount} Broken`;
+    overallIcon = "error";
+    overallColor = STATUS_COLORS.failed;
+  } else if (transitionCount > 0) {
+    overallStatus = "transition";
+    overallLabel = `${transitionCount} Transition`;
+    overallIcon = "working";
+    overallColor = STATUS_COLORS.working;
+  }
+
+  return {
+    totalCount,
+    okCount,
+    transitionCount,
+    brokenCount,
+    okPct,
+    transitionPct,
+    brokenPct,
+    overallStatus,
+    overallLabel,
+    overallIcon,
+    overallColor,
+    groups,
+  };
 }
 
 export function buildDebriefViewModel(

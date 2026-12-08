@@ -23,7 +23,12 @@ export type UiIconName =
   | "database"
   | "crown"
   | "archive"
-  | "rewind";
+  | "rewind"
+  | "shield"
+  | "key"
+  | "link"
+  | "unlink"
+  | "clock";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -159,6 +164,30 @@ const ICON_SHAPES: Record<UiIconName, SvgShapeSpec[]> = {
   rewind: [
     { tag: "polygon", points: "11 19 2 12 11 5 11 19" },
     { tag: "polygon", points: "22 19 13 12 22 5 22 19" },
+  ],
+  shield: [
+    { tag: "path", d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" },
+  ],
+  key: [
+    { tag: "circle", cx: "7.5", cy: "15.5", r: "4.5" },
+    { tag: "path", d: "m21 2-9.6 9.6" },
+    { tag: "path", d: "m15.5 7.5 3 3L22 7l-3-3" },
+  ],
+  link: [
+    { tag: "path", d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" },
+    { tag: "path", d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" },
+  ],
+  unlink: [
+    { tag: "path", d: "m18.84 12.25 1.72-1.71a5 5 0 0 0-7.07-7.07l-1.72 1.71" },
+    { tag: "path", d: "m5.17 11.75-1.71 1.71a5 5 0 0 0 7.07 7.07l1.71-1.71" },
+    { tag: "line", x1: "8", y1: "2", x2: "8", y2: "5" },
+    { tag: "line", x1: "2", y1: "8", x2: "5", y2: "8" },
+    { tag: "line", x1: "16", y1: "19", x2: "16", y2: "22" },
+    { tag: "line", x1: "19", y1: "16", x2: "22", y2: "16" },
+  ],
+  clock: [
+    { tag: "circle", cx: "12", cy: "12", r: "9" },
+    { tag: "polyline", points: "12 7 12 12 15.5 14" },
   ],
 };
 
