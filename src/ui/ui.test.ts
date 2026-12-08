@@ -99,6 +99,10 @@ class FakeNode {
   getAttribute(k: string): string | null {
     return this.attributes.get(k) ?? null;
   }
+  removeAttribute(k: string): void {
+    this.attributes.delete(k);
+    if (k === "class") this.className = "";
+  }
   appendChild<T extends FakeNode>(child: T): T {
     if (child.tagName === "#FRAGMENT") {
       for (const grand of [...child.children]) {
@@ -2960,6 +2964,309 @@ describe("createUI", () => {
     expect(hudLayer.classList.contains("hud-has-storage")).toBe(false);
     expect(storagePanel.classList.contains("ui-hidden")).toBe(true);
     expect(storageCamBtn.classList.contains("ui-hidden")).toBe(true);
+    expect(leftTitle.textContent).toBe("Control Plane");
+
+    ui.dispose();
+  });
+
+  it("renders Self-Healing panel, physical host states, cf app-style workload states, and terminal command picker without changing lessons 1-8", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: true, speed: 60, captionsOn: true, autoFollow: false };
+
+    // Lessons 1-8 (no selfHealing / hostStates / crashed / suspect): Self-Healing panel & top badge stay hidden
+    ui.startRun(SAMPLE_LESSONS[0]!, "walkthrough", "happy");
+    ui.update(makeSnapshot(), playback);
+
+    const hudLayer = root.findAll((n) => n.classList.contains("hud-layer"))[0]!;
+    const selfHealPanel = root.findAll((n) => n.classList.contains("selfheal-panel"))[0]!;
+    const topSelfHealBadge = root.findAll((n) => n.classList.contains("top-selfheal-badge"))[0]!;
+    const workloadsGrid = root.findAll((n) => n.classList.contains("workloads-grid"))[0]!;
+    expect(hudLayer.classList.contains("hud-has-selfheal")).toBe(false);
+    expect(selfHealPanel.classList.contains("ui-hidden")).toBe(true);
+    expect(topSelfHealBadge.classList.contains("ui-hidden")).toBe(true);
+    expect(workloadsGrid.classList.contains("workloads-grid-apps")).toBe(false);
+
+    // Self-healing snapshot with meltdown, physical hosts, alerts, crashed/suspect/pending/starting/evacuating instances, and terminal command picker
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "happy");
+    const shSnap = makeSnapshot({
+      simSeconds: 200,
+      fromVersion: "11.0.5",
+      toVersion: "11.0.5",
+      clusterVersion: "11.0.5",
+      vocabulary: {
+        node: "VM",
+        group: "Instance group",
+        component: "Tile",
+        drain: "Evacuate",
+        disruptionRule: "none",
+        host: "Hypervisor host",
+        workloadInstance: "App instance",
+        operation: "Self-Healing",
+      },
+      datacenter: {
+        racks: [
+          { id: "rack-a", label: "Rack A", floorIndex: 0, heightU: 42, zone: "z1" },
+          { id: "rack-b", label: "Rack B", floorIndex: 1, heightU: 42, zone: "z2" },
+        ],
+        servers: [
+          { id: "esxi-a1", name: "esxi-a1", rackId: "rack-a", slotU: 28, formFactor: "2U", model: "2U Server", zone: "z1" },
+          { id: "esxi-b2", name: "esxi-b2", rackId: "rack-b", slotU: 22, formFactor: "2U", model: "2U Server", zone: "z2" },
+        ],
+      },
+      nodes: [
+        {
+          id: "nats-1",
+          name: "nats/1",
+          role: "control-plane",
+          groupId: "nats",
+          lifecycle: "failed",
+          schedulable: false,
+          version: "11.0.5",
+          power: "off",
+          healthLed: "red",
+          capacityCpu: 2,
+          allocatedCpu: 0,
+          hostServerId: "esxi-b2",
+          zone: "z2",
+          activity: "unresponsive agent",
+        },
+        {
+          id: "cell-0",
+          name: "cell/0",
+          role: "worker",
+          groupId: "cell",
+          lifecycle: "ready",
+          schedulable: true,
+          version: "11.0.5",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 10,
+          allocatedCpu: 6,
+          capacityMemoryGiB: 10,
+          allocatedMemoryGiB: 6,
+          hostServerId: "esxi-a1",
+          zone: "z1",
+        },
+        {
+          id: "cell-1",
+          name: "cell/1",
+          role: "worker",
+          groupId: "cell",
+          lifecycle: "ready",
+          schedulable: true,
+          version: "11.0.5",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 10,
+          allocatedCpu: 0,
+          capacityMemoryGiB: 10,
+          allocatedMemoryGiB: 0,
+          hostServerId: "esxi-a1",
+          zone: "z1",
+        },
+        {
+          id: "cell-4",
+          name: "cell/4",
+          role: "worker",
+          groupId: "cell",
+          lifecycle: "failed",
+          schedulable: false,
+          version: "11.0.5",
+          power: "faulted",
+          healthLed: "red",
+          capacityCpu: 10,
+          allocatedCpu: 0,
+          capacityMemoryGiB: 10,
+          allocatedMemoryGiB: 0,
+          hostServerId: "esxi-b2",
+          zone: "z2",
+          activity: "unresponsive agent",
+        },
+      ],
+      workloads: [
+        {
+          id: "payments",
+          name: "payments",
+          kind: "app",
+          replicas: 2,
+          cpuPerReplica: 2,
+          memoryPerReplicaGiB: 2,
+          colorIndex: 1,
+          availableReplicas: 1,
+        },
+        {
+          id: "web-store",
+          name: "web-store",
+          kind: "app",
+          replicas: 3,
+          cpuPerReplica: 1,
+          memoryPerReplicaGiB: 1,
+          colorIndex: 0,
+          availableReplicas: 1,
+        },
+      ],
+      pods: [
+        { id: "payments-0", workloadId: "payments", nodeId: "cell-0", phase: "running" },
+        {
+          id: "payments-1",
+          workloadId: "payments",
+          nodeId: "cell-0",
+          phase: "crashed",
+          crashCount: 3,
+          restartAtSimSeconds: 228,
+        },
+        { id: "web-0", workloadId: "web-store", nodeId: "cell-0", phase: "evacuating" },
+        { id: "web-1-old", workloadId: "web-store", nodeId: "cell-4", phase: "running", suspect: true },
+        { id: "web-1-new", workloadId: "web-store", nodeId: "cell-0", phase: "starting" },
+        {
+          id: "web-2",
+          workloadId: "web-store",
+          nodeId: null,
+          phase: "pending",
+          reason: "insufficient resources: memory",
+        },
+      ],
+      components: [],
+      groups: [
+        {
+          id: "cell",
+          name: "cell",
+          nodeIds: ["cell-0", "cell-1", "cell-4"],
+          paused: false,
+          maxUnavailable: 1,
+          updatedCount: 2,
+          updatingCount: 0,
+          degradedCount: 1,
+        },
+      ],
+      alerts: [
+        {
+          id: "hm-timeout",
+          name: "agent-4 has timed out",
+          severity: "critical",
+          message: "No heartbeat received for 60s",
+          firedAtSimSeconds: 140,
+          nodeId: "cell-4",
+        },
+      ],
+      hostStates: [
+        { serverId: "esxi-a1", power: "on", healthLed: "green", activity: "HA restarting VMs" },
+        { serverId: "esxi-b2", power: "faulted", healthLed: "red", activity: "not responding" },
+      ],
+      selfHealing: {
+        name: "Auto-Resurrector",
+        enabled: true,
+        state: "meltdown",
+        unhealthy: 6,
+        total: 22,
+        detail: "We are in meltdown: 6 of 22 agents unhealthy (27%)",
+      },
+      operationLog: [
+        { at: 180, kind: "command", shellPrompt: "admin@ops:~$", text: "bosh instances" },
+        { at: 181, kind: "output", text: "cell/4  unresponsive agent  z2" },
+      ],
+      pendingDecision: {
+        id: "cck-pick",
+        style: "command",
+        shellPrompt: "admin@ops:~$",
+        prompt: "Pick the next diagnostic command:",
+        options: [
+          { id: "cck", label: "bosh -d cf cck" },
+          { id: "auto", label: "bosh -d cf cck --auto" },
+        ],
+      },
+    });
+
+    ui.update(shSnap, playback);
+
+    // Top bar & Left panel switch to Self-Healing with meltdown state, ratio, detail, alerts, cells, and hosts
+    expect(hudLayer.classList.contains("hud-has-selfheal")).toBe(true);
+    expect(selfHealPanel.classList.contains("ui-hidden")).toBe(false);
+    expect(topSelfHealBadge.classList.contains("ui-hidden")).toBe(false);
+    expect(topSelfHealBadge.textContent).toContain("Auto-Resurrector: MELTDOWN");
+    expect(topSelfHealBadge.getAttribute("data-selfheal-state")).toBe("meltdown");
+
+    const leftTitle = root.findAll((n) => n.classList.contains("hud-panel-title"))[0]!;
+    expect(leftTitle.textContent).toBe("Self-Healing");
+    expect(selfHealPanel.textContent).toContain("Auto-Resurrector");
+    expect(selfHealPanel.textContent).toContain("Enabled");
+    expect(selfHealPanel.textContent).toContain("Meltdown");
+    expect(selfHealPanel.textContent).toContain("6 / 22 unhealthy (27%)");
+    expect(selfHealPanel.textContent).toContain("We are in meltdown: 6 of 22 agents unhealthy (27%)");
+
+    // Alerts surfaced inside self-healing panel
+    expect(selfHealPanel.textContent).toContain("agent-4 has timed out");
+    expect(selfHealPanel.textContent).toContain("No heartbeat received for 60s");
+
+    // Compute cells table: healthy, empty recreated cell, failed cell with activity, and other affected VMs
+    expect(selfHealPanel.textContent).toContain("cell/0");
+    expect(selfHealPanel.textContent).toContain("cell/1");
+    expect(selfHealPanel.textContent).toContain("0 · empty");
+    expect(selfHealPanel.textContent).toContain("cell/4");
+    expect(selfHealPanel.textContent).toContain("unresponsive agent");
+    expect(selfHealPanel.textContent).toContain("Other affected VMs (1): nats/1 (z2)");
+
+    // Physical hosts table: power, LED, activity, and unhealthy VM counts
+    expect(selfHealPanel.textContent).toContain("esxi-a1");
+    expect(selfHealPanel.textContent).toContain("HA restarting VMs");
+    expect(selfHealPanel.textContent).toContain("esxi-b2");
+    expect(selfHealPanel.textContent).toContain("not responding");
+    expect(selfHealPanel.textContent).toContain("Faulted");
+    expect(selfHealPanel.textContent).toContain("2 (2 down)");
+
+    // Collapsible workers & hosts sections toggle cleanly
+    const sectionHeaders = selfHealPanel.findAll((n) => n.classList.contains("selfheal-section-header"));
+    expect(sectionHeaders.length).toBe(3); // alerts, workers, hosts
+    sectionHeaders[2]!.click(); // collapse hosts
+    expect(selfHealPanel.findAll((n) => n.classList.contains("selfheal-hosts-table"))).toHaveLength(0);
+    selfHealPanel.findAll((n) => n.classList.contains("selfheal-section-header"))[2]!.click(); // reopen hosts
+    expect(selfHealPanel.findAll((n) => n.classList.contains("selfheal-hosts-table"))).toHaveLength(1);
+
+    // cf app-style Workloads panel renders crashed (with crashCount + backoff), suspect, pending+reason, starting, evacuating
+    expect(workloadsGrid.classList.contains("workloads-grid-apps")).toBe(true);
+    expect(workloadsGrid.textContent).toContain("payments");
+    expect(workloadsGrid.textContent).toContain("1/2");
+    expect(workloadsGrid.textContent).toContain("1 crashed");
+    expect(workloadsGrid.textContent).toContain("crashes: 3");
+    expect(workloadsGrid.textContent).toContain("restart in 28s");
+    expect(workloadsGrid.textContent).toContain("web-store");
+    expect(workloadsGrid.textContent).toContain("1 suspect");
+    expect(workloadsGrid.textContent).toContain("1 starting");
+    expect(workloadsGrid.textContent).toContain("1 evacuating");
+    expect(workloadsGrid.textContent).toContain("1 pending (insufficient resources: memory)");
+    expect(workloadsGrid.textContent).toContain("insufficient resources: memory");
+
+    // Advancing simSeconds updates the crashed instance backoff countdown cleanly
+    ui.update({ ...shSnap, simSeconds: 210 }, playback);
+    expect(workloadsGrid.textContent).toContain("restart in 18s");
+
+    // Terminal & command picker work seamlessly alongside Self-Healing panel
+    const opLog = root.findAll((n) => n.classList.contains("op-log-panel"))[0]!;
+    expect(opLog.classList.contains("op-log-terminal")).toBe(true);
+    expect(opLog.textContent).toContain("Self-Healing Terminal");
+    expect(opLog.textContent).toContain("bosh instances");
+    expect(opLog.textContent).toContain("cell/4  unresponsive agent  z2");
+
+    fakeDoc.dispatchKey({ key: "1" });
+    expect(cb.onAction).toHaveBeenCalledWith({
+      type: "choose",
+      decisionId: "cck-pick",
+      optionId: "cck",
+    });
+
+    // Event log formats pod-crashed cleanly
+    ui.handleEvents([{ type: "pod-crashed", at: 210, podId: "payments-1", nodeId: "cell-0", crashCount: 3 }]);
+    const eventLogList = root.findAll((n) => n.classList.contains("event-log-list"))[0]!;
+    expect(eventLogList.textContent).toContain("Instance payments-1 crashed (3)");
+
+    // Switching back to a standard Lesson 1-8 snapshot hides Self-Healing UI cleanly
+    ui.update(makeSnapshot(), playback);
+    expect(hudLayer.classList.contains("hud-has-selfheal")).toBe(false);
+    expect(selfHealPanel.classList.contains("ui-hidden")).toBe(true);
+    expect(topSelfHealBadge.classList.contains("ui-hidden")).toBe(true);
+    expect(workloadsGrid.classList.contains("workloads-grid-apps")).toBe(false);
     expect(leftTitle.textContent).toBe("Control Plane");
 
     ui.dispose();

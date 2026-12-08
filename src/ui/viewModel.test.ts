@@ -33,6 +33,7 @@ import {
   summarizeMigrations,
   summarizeNetwork,
   summarizeOperationLog,
+  summarizeSelfHealing,
   summarizeStorage,
   summarizeTerminalSessions,
   summarizeTrustLinks,
@@ -2275,6 +2276,341 @@ describe("storage view models (Lesson 8)", () => {
       storageBlocked: false,
       runningCount: 1,
       readyIcon: "check",
+    });
+  });
+});
+
+describe("self-healing and host state view models (Lesson 9)", () => {
+  it("returns null for snapshots without selfHealing or hostStates (Lessons 1-8 unchanged)", () => {
+    const plain = makeSnapshot();
+    expect(summarizeSelfHealing(plain)).toBeNull();
+    const workloads = summarizeWorkloads(plain);
+    expect(workloads.every((w) => w.crashedCount === 0 && w.suspectCount === 0)).toBe(true);
+  });
+
+  it("summarizes all selfHealing states, meltdown ratios, hosts, worker capacity, empty healthy cells, and other affected VMs", () => {
+    const snap = makeSnapshot({
+      simSeconds: 180,
+      platformId: "generic-paas",
+      platformName: "Generic PaaS",
+      vocabulary: {
+        node: "VM",
+        group: "Instance group",
+        component: "Service",
+        drain: "Evacuate",
+        disruptionRule: "none",
+        host: "Hypervisor host",
+        workloadInstance: "App instance",
+        operation: "Self-Healing",
+      },
+      datacenter: {
+        racks: [
+          { id: "rack-a", label: "Rack A", floorIndex: 0, heightU: 42, zone: "z1" },
+          { id: "rack-b", label: "Rack B", floorIndex: 1, heightU: 42, zone: "z2" },
+        ],
+        servers: [
+          { id: "host-a1", name: "hv-a1", rackId: "rack-a", slotU: 20, formFactor: "2U", model: "2U Server", zone: "z1" },
+          { id: "host-b1", name: "hv-b1", rackId: "rack-b", slotU: 20, formFactor: "2U", model: "2U Server", zone: "z2" },
+        ],
+      },
+      nodes: [
+        {
+          id: "ctrl-0",
+          name: "controller/0",
+          role: "control-plane",
+          groupId: "ctrl",
+          lifecycle: "failed",
+          schedulable: false,
+          version: "11.0.5",
+          power: "off",
+          healthLed: "red",
+          capacityCpu: 4,
+          allocatedCpu: 0,
+          hostServerId: "host-b1",
+          zone: "z2",
+          activity: "unresponsive agent",
+        },
+        {
+          id: "cell-0",
+          name: "cell/0",
+          role: "worker",
+          groupId: "cell",
+          lifecycle: "ready",
+          schedulable: true,
+          version: "11.0.5",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 8,
+          allocatedCpu: 4,
+          capacityMemoryGiB: 10,
+          allocatedMemoryGiB: 6,
+          hostServerId: "host-a1",
+          zone: "z1",
+        },
+        {
+          id: "cell-1",
+          name: "cell/1",
+          role: "worker",
+          groupId: "cell",
+          lifecycle: "ready",
+          schedulable: true,
+          version: "11.0.5",
+          power: "on",
+          healthLed: "green",
+          capacityCpu: 8,
+          allocatedCpu: 0,
+          capacityMemoryGiB: 10,
+          allocatedMemoryGiB: 0,
+          hostServerId: "host-a1",
+          zone: "z1",
+        },
+        {
+          id: "cell-2",
+          name: "cell/2",
+          role: "worker",
+          groupId: "cell",
+          lifecycle: "failed",
+          schedulable: false,
+          version: "11.0.5",
+          power: "faulted",
+          healthLed: "red",
+          capacityCpu: 8,
+          allocatedCpu: 0,
+          capacityMemoryGiB: 10,
+          allocatedMemoryGiB: 0,
+          hostServerId: "host-b1",
+          zone: "z2",
+          activity: "unresponsive agent",
+        },
+      ],
+      workloads: [
+        {
+          id: "app-web",
+          name: "web-store",
+          kind: "app",
+          replicas: 2,
+          cpuPerReplica: 1,
+          memoryPerReplicaGiB: 2,
+          colorIndex: 0,
+          availableReplicas: 1,
+        },
+      ],
+      pods: [
+        { id: "web-0", workloadId: "app-web", nodeId: "cell-0", phase: "running" },
+        { id: "web-1-old", workloadId: "app-web", nodeId: "cell-2", phase: "running", suspect: true },
+        { id: "web-1-new", workloadId: "app-web", nodeId: null, phase: "pending", reason: "insufficient resources: memory" },
+      ],
+      hostStates: [
+        { serverId: "host-a1", power: "on", healthLed: "green", activity: "HA restarting VMs" },
+        { serverId: "host-b1", power: "faulted", healthLed: "red", activity: "not responding" },
+      ],
+      selfHealing: {
+        name: "Auto-Resurrector",
+        enabled: true,
+        state: "meltdown",
+        unhealthy: 6,
+        total: 22,
+        detail: "We are in meltdown: 6 of 22 agents unhealthy (27%)",
+      },
+      alerts: [
+        {
+          id: "hm-1",
+          name: "We are in meltdown",
+          severity: "critical",
+          message: "Skipping resurrection for instances",
+          firedAtSimSeconds: 120,
+        },
+      ],
+    });
+
+    const vm = summarizeSelfHealing(snap)!;
+    expect(vm.panelTitle).toBe("Self-Healing");
+    expect(vm.system).toMatchObject({
+      name: "Auto-Resurrector",
+      enabled: true,
+      enabledLabel: "Enabled",
+      state: "meltdown",
+      stateLabel: "Meltdown",
+      stateTone: "meltdown",
+      unhealthy: 6,
+      total: 22,
+      unhealthyPct: 27,
+      ratioText: "6 / 22 unhealthy (27%)",
+      detail: "We are in meltdown: 6 of 22 agents unhealthy (27%)",
+    });
+
+    // Worker capacity excludes offline/failed cell-2 from available free capacity:
+    // healthy cell-0 (6/10) + cell-1 (0/10) = 6/20 allocated => 14/20 free (70% free)
+    expect(vm.workerTotal).toBe(3);
+    expect(vm.workerHealthyCount).toBe(2);
+    expect(vm.workerUnhealthyCount).toBe(1);
+    expect(vm.workerEmptyHealthyCount).toBe(1);
+    expect(vm.fleetFreePct).toBe(70);
+    // Fleet capacity tone escalates to error because a pod is pending
+    expect(vm.fleetCapacityTone).toBe("error");
+
+    // Empty healthy recreated cell-1 is flagged
+    const cell1 = vm.workers.find((w) => w.id === "cell-1")!;
+    expect(cell1.isEmptyHealthy).toBe(true);
+    expect(cell1.instanceCount).toBe(0);
+
+    // Failed cell-2 shows offline capacity and suspect count
+    const cell2 = vm.workers.find((w) => w.id === "cell-2")!;
+    expect(cell2.stateTone).toBe("error");
+    expect(cell2.capacityText).toBe("offline");
+    expect(cell2.suspectInstanceCount).toBe(1);
+    expect(cell2.activity).toBe("unresponsive agent");
+
+    // Non-worker unhealthy VM is surfaced
+    expect(vm.unhealthyOtherNodes).toHaveLength(1);
+    expect(vm.unhealthyOtherNodes[0]).toMatchObject({
+      id: "ctrl-0",
+      name: "controller/0",
+      zone: "z2",
+    });
+
+    // Zones
+    expect(vm.zones).toHaveLength(2);
+    expect(vm.zones[0]).toMatchObject({ zone: "z1", healthyNodes: 2, totalNodes: 2, freePct: 70 });
+    expect(vm.zones[1]).toMatchObject({ zone: "z2", healthyNodes: 0, totalNodes: 1, freeText: "offline", tone: "error" });
+
+    // Hosts
+    expect(vm.hosts).toHaveLength(2);
+    expect(vm.hosts[0]).toMatchObject({
+      serverId: "host-a1",
+      name: "hv-a1",
+      zone: "z1",
+      power: "on",
+      statusTone: "warning",
+      activity: "HA restarting VMs",
+      vmCount: 2,
+      unhealthyVmCount: 0,
+    });
+    expect(vm.hosts[1]).toMatchObject({
+      serverId: "host-b1",
+      name: "hv-b1",
+      zone: "z2",
+      power: "faulted",
+      statusTone: "error",
+      activity: "not responding",
+      vmCount: 2,
+      unhealthyVmCount: 2,
+    });
+
+    // Check remaining selfHealing state labels/tones
+    for (const [state, expectedLabel, expectedTone] of [
+      ["idle", "Idle", "ok"],
+      ["scanning", "Scanning", "active"],
+      ["repairing", "Repairing", "active"],
+      ["blocked", "Blocked", "blocked"],
+      ["disabled", "Disabled", "disabled"],
+    ] as const) {
+      const next = summarizeSelfHealing(
+        makeSnapshot({
+          selfHealing: { name: "Repairer", enabled: state !== "disabled", state },
+        }),
+      )!;
+      expect(next.system?.stateLabel).toBe(expectedLabel);
+      expect(next.system?.stateTone).toBe(expectedTone);
+    }
+  });
+
+  it("summarizes crashed instances with crashCount/backoff countdown, suspect instances, and pending placement reasons", () => {
+    const snap = makeSnapshot({
+      simSeconds: 215,
+      workloads: [
+        {
+          id: "payments",
+          name: "payments",
+          kind: "app",
+          replicas: 3,
+          cpuPerReplica: 2,
+          memoryPerReplicaGiB: 2,
+          colorIndex: 1,
+          availableReplicas: 1,
+        },
+        {
+          id: "portal",
+          name: "admin-portal",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 1,
+          memoryPerReplicaGiB: 1,
+          colorIndex: 2,
+          availableReplicas: 0,
+        },
+      ],
+      pods: [
+        { id: "payments-0", workloadId: "payments", nodeId: "w-0", phase: "running" },
+        {
+          id: "payments-1",
+          workloadId: "payments",
+          nodeId: "w-1",
+          phase: "crashed",
+          crashCount: 4,
+          restartAtSimSeconds: 275,
+        },
+        {
+          id: "payments-2",
+          workloadId: "payments",
+          nodeId: "w-1",
+          phase: "crashed",
+          crashCount: 200,
+        },
+        { id: "portal-0-old", workloadId: "portal", nodeId: "w-1", phase: "running", suspect: true },
+        {
+          id: "portal-0-new",
+          workloadId: "portal",
+          nodeId: null,
+          phase: "pending",
+          reason: "insufficient resources: memory",
+        },
+      ],
+    });
+
+    const wms = summarizeWorkloads(snap);
+    expect(wms[0]).toMatchObject({
+      name: "payments",
+      runningCount: 1,
+      crashedCount: 2,
+      suspectCount: 0,
+      readyIcon: "warning",
+    });
+    expect(wms[0]!.instances[1]).toMatchObject({
+      id: "payments-1",
+      indexLabel: "#1",
+      stateKey: "crashed",
+      crashCount: 4,
+      restartInSeconds: 60,
+      restartInText: "1m 00s",
+    });
+    expect(wms[0]!.instances[2]).toMatchObject({
+      id: "payments-2",
+      indexLabel: "#2",
+      stateKey: "crashed",
+      crashCount: 200,
+      restartInSeconds: undefined,
+      restartInText: undefined,
+    });
+
+    expect(wms[1]).toMatchObject({
+      name: "admin-portal",
+      runningCount: 0,
+      suspectCount: 1,
+      pendingCount: 1,
+      pendingReasons: ["insufficient resources: memory"],
+      readyIcon: "error",
+      readyColor: STATUS_COLORS.failed,
+    });
+    expect(wms[1]!.instances[0]).toMatchObject({
+      id: "portal-0-old",
+      stateKey: "suspect",
+      suspect: true,
+    });
+    expect(wms[1]!.instances[1]).toMatchObject({
+      id: "portal-0-new",
+      stateKey: "pending",
+      reason: "insufficient resources: memory",
     });
   });
 });

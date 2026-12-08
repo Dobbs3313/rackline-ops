@@ -16,6 +16,11 @@ import { createCatalogController } from "./catalog";
 import { createIcon, type UiIconName } from "./icons";
 import "./styles.css";
 import {
+  buildSelfHealPanelContent,
+  buildSelfHealPanelMemoKey,
+  type SelfHealPanelUiState,
+} from "./selfHealPanel";
+import {
   buildStoragePanelContent,
   buildStoragePanelMemoKey,
   type StoragePanelUiState,
@@ -40,6 +45,7 @@ import {
   summarizeMigrations,
   summarizeNetwork,
   summarizeOperationLog,
+  summarizeSelfHealing,
   summarizeStorage,
   summarizeTerminalSessions,
   summarizeTrustLinks,
@@ -199,6 +205,11 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     osdsCollapsed: false,
     toggledChecks: new Set<string>(),
   };
+  const selfHealPanelState: SelfHealPanelUiState = {
+    workersCollapsed: false,
+    hostsCollapsed: false,
+    alertsCollapsed: false,
+  };
   let eventLogCollapsed = true;
   let decisionMinimized = false;
   let commandDecisionId: Id = "";
@@ -217,6 +228,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   let lastCertsKey = "";
   let lastNetworkKey = "";
   let lastStorageKey = "";
+  let lastSelfHealKey = "";
+  let lastSelfHealSecond = -1;
   let lastVmsKey = "";
   let lastMigrationsKey = "";
   let lastTrustLinksKey = "";
@@ -290,6 +303,9 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const finishedBadge = makeBadge("check", "Completed", STATUS_COLORS.newVersion, "ui-hidden");
   phaseMetric.append(phaseLabel, phaseValue, stallBadge, finishedBadge);
 
+  const topSelfHealBadge = el("span", "ui-badge top-selfheal-badge ui-hidden");
+  topSelfHealBadge.setAttribute("aria-label", "Self-healing status");
+
   const clockMetric = el("div", "hud-metric");
   const clockLabel = el("span", "hud-metric-label", "Clock");
   const clockValue = el("span", "hud-metric-value ui-mono", "00:00:00");
@@ -302,7 +318,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const progressText = el("span", "hud-metric-value ui-mono", "0%");
   progressWrap.append(progressTrack, progressText);
 
-  topMetrics.append(versionMetric, phaseMetric, clockMetric, progressWrap);
+  topMetrics.append(versionMetric, phaseMetric, topSelfHealBadge, clockMetric, progressWrap);
   topBar.append(topIdentity, topMetrics);
 
   // Left panel (Control Plane & Components, or Certificates when snapshot.certificates is present)
@@ -313,8 +329,9 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const leftCertsBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftNetBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftStorageBadge = el("span", "ui-badge ui-mono ui-hidden");
+  const leftSelfHealBadge = el("span", "ui-badge ui-mono ui-hidden");
   const leftVocabBadge = el("span", "ui-badge");
-  leftTitleGroup.append(leftTitle, leftCertsBadge, leftNetBadge, leftStorageBadge);
+  leftTitleGroup.append(leftTitle, leftCertsBadge, leftNetBadge, leftStorageBadge, leftSelfHealBadge);
 
   const leftHeaderActions = el("div", "hud-panel-actions");
   const leftExpandBtn = el("button", "ui-btn ui-btn-compact");
@@ -339,6 +356,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   networkPanelWrap.setAttribute("aria-label", "Network");
   const storagePanelWrap = el("div", "storage-panel ui-hidden");
   storagePanelWrap.setAttribute("aria-label", "Storage");
+  const selfHealPanelWrap = el("div", "selfheal-panel ui-hidden");
+  selfHealPanelWrap.setAttribute("aria-label", "Self-Healing");
   const vmsSection = el("section", "section-block vms-section ui-hidden");
   vmsSection.setAttribute("aria-label", "Virtual Machines");
   const compGroupsContainer = el("div", "section-block hud-left-details");
@@ -350,6 +369,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     datastoreCard,
     networkPanelWrap,
     storagePanelWrap,
+    selfHealPanelWrap,
     vmsSection,
     compGroupsContainer,
     certsPanelWrap,
@@ -425,14 +445,14 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const trustLinksSection = el("section", "section-block trust-links-section ui-hidden");
   trustLinksSection.setAttribute("aria-label", "Trust Links");
 
-  const groupsSection = el("section", "section-block");
+  const groupsSection = el("section", "section-block hud-groups-section");
   const groupsHeading = el("div", "section-heading hud-right-details");
   const groupsHeadingText = el("span", undefined, "Update Groups");
   groupsHeading.appendChild(groupsHeadingText);
   const groupsList = el("div", "section-block");
   groupsSection.append(groupsHeading, groupsList);
 
-  const healthSection = el("section", "section-block");
+  const healthSection = el("section", "section-block hud-health-section");
   const healthHeading = el("div", "section-heading");
   const healthHeadingText = el("span", undefined, "Update Health");
   const healthStatusPill = el("span", "ui-badge");
@@ -443,7 +463,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
   const migrationsSection = el("section", "section-block migrations-section ui-hidden");
   migrationsSection.setAttribute("aria-label", "Migrations");
 
-  const workloadsSection = el("section", "section-block");
+  const workloadsSection = el("section", "section-block hud-workloads-section");
   const workloadsHeaderBtn = el("button", "comp-group-header hud-right-details");
   workloadsHeaderBtn.type = "button";
   const workloadsHeaderText = el("span", undefined, "Workloads & Capacity");
@@ -959,6 +979,55 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       finishedBadge.style.color = STATUS_COLORS.newVersion;
     }
     finishedBadge.classList.toggle("ui-hidden", !snapshot.finished);
+
+    if (snapshot.selfHealing) {
+      const sh = snapshot.selfHealing;
+      const shStateColor =
+        sh.state === "meltdown"
+          ? STATUS_COLORS.failed
+          : sh.state === "blocked"
+            ? STATUS_COLORS.cordoned
+            : sh.state === "repairing"
+              ? STATUS_COLORS.working
+              : sh.state === "scanning"
+                ? "#38bdf8"
+                : sh.state === "disabled"
+                  ? "#94a3b8"
+                  : STATUS_COLORS.newVersion;
+      const shStateIcon: UiIconName =
+        sh.state === "meltdown"
+          ? "error"
+          : sh.state === "blocked"
+            ? "lock"
+            : sh.state === "scanning" || sh.state === "repairing"
+              ? "working"
+              : sh.state === "disabled"
+                ? "pause"
+                : "check";
+      const shStateLabel =
+        sh.state === "meltdown"
+          ? "MELTDOWN"
+          : sh.state.charAt(0).toUpperCase() + sh.state.slice(1);
+      topSelfHealBadge.classList.remove("ui-hidden");
+      topSelfHealBadge.setAttribute("data-selfheal-state", sh.state);
+      topSelfHealBadge.style.borderColor = shStateColor;
+      topSelfHealBadge.style.color = shStateColor;
+      const light = el("span", `selfheal-status-light selfheal-light-${sh.state}`);
+      light.style.backgroundColor = shStateColor;
+      topSelfHealBadge.replaceChildren(
+        light,
+        createIcon(shStateIcon),
+        el("span", undefined, `${sh.name}: ${shStateLabel}`),
+      );
+      topSelfHealBadge.title = sh.detail
+        ? `${sh.name} (${sh.enabled ? "Enabled" : "Disabled"} · ${shStateLabel}): ${sh.detail}`
+        : `${sh.name} (${sh.enabled ? "Enabled" : "Disabled"} · ${shStateLabel})`;
+    } else {
+      topSelfHealBadge.classList.add("ui-hidden");
+      if (typeof topSelfHealBadge.removeAttribute === "function") {
+        topSelfHealBadge.removeAttribute("data-selfheal-state");
+      }
+    }
 
     clockValue.textContent = formatClock(snapshot.simSeconds);
 
@@ -1693,6 +1762,71 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       },
     });
     storagePanelWrap.replaceChildren(fragments);
+  }
+
+  function renderSelfHealPanel(snapshot: ClusterSnapshot): void {
+    const hasCerts = Boolean(snapshot.certificates && snapshot.certificates.length > 0);
+    const hasHigherPriorityLeftPanel = hasCerts || snapshot.network !== undefined || snapshot.storage !== undefined;
+    const vm = hasHigherPriorityLeftPanel ? null : summarizeSelfHealing(snapshot);
+    if (!vm) {
+      hudLayer.classList.remove("hud-has-selfheal");
+      leftPanel.classList.remove("hud-panel-selfheal");
+      selfHealPanelWrap.classList.add("ui-hidden");
+      leftSelfHealBadge.classList.add("ui-hidden");
+      healthHeadingText.textContent = "Update Health";
+      lastSelfHealKey = "";
+      lastSelfHealSecond = -1;
+      return;
+    }
+
+    hudLayer.classList.add("hud-has-selfheal");
+    leftPanel.classList.add("hud-panel-selfheal");
+    selfHealPanelWrap.classList.remove("ui-hidden");
+    leftSelfHealBadge.classList.remove("ui-hidden");
+
+    leftSubHeader.classList.add("ui-hidden");
+    cpSummaryBox.classList.add("ui-hidden");
+    const hasClusterComponents =
+      groupComponents(snapshot.components, snapshot.toVersion, snapshot.nodes).length > 0;
+    compGroupsContainer.classList.toggle("ui-hidden", !hasClusterComponents);
+    leftTitle.textContent = vm.panelTitle;
+    leftExpandBtn.title = "Expand or compact self-healing panel ([)";
+    leftCollapseBtn.title = "Collapse or restore self-healing panel";
+    healthHeadingText.textContent = "Health & Alerts";
+
+    const secondBucket = Math.floor(snapshot.simSeconds);
+    const key = buildSelfHealPanelMemoKey(vm, selfHealPanelState);
+    if (key === lastSelfHealKey && (vm.alerts.length === 0 || secondBucket === lastSelfHealSecond)) {
+      return;
+    }
+    lastSelfHealKey = key;
+    lastSelfHealSecond = secondBucket;
+
+    leftSelfHealBadge.replaceChildren(
+      createIcon(vm.overallIcon),
+      el("span", undefined, vm.overallLabel),
+    );
+    leftSelfHealBadge.style.borderColor = vm.overallColor;
+    leftSelfHealBadge.style.color = vm.overallColor;
+
+    const fragments = buildSelfHealPanelContent(vm, selfHealPanelState, {
+      onToggleWorkers: () => {
+        selfHealPanelState.workersCollapsed = !selfHealPanelState.workersCollapsed;
+        lastSelfHealKey = "";
+        if (lastSnapshot) renderSelfHealPanel(lastSnapshot);
+      },
+      onToggleHosts: () => {
+        selfHealPanelState.hostsCollapsed = !selfHealPanelState.hostsCollapsed;
+        lastSelfHealKey = "";
+        if (lastSnapshot) renderSelfHealPanel(lastSnapshot);
+      },
+      onToggleAlerts: () => {
+        selfHealPanelState.alertsCollapsed = !selfHealPanelState.alertsCollapsed;
+        lastSelfHealKey = "";
+        if (lastSnapshot) renderSelfHealPanel(lastSnapshot);
+      },
+    });
+    selfHealPanelWrap.replaceChildren(fragments);
   }
 
   function renderVirtualMachines(snapshot: ClusterSnapshot): void {
@@ -3478,9 +3612,13 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     workloadsSection.classList.remove("ui-hidden");
 
     const hasNetwork = snapshot.network !== undefined;
+    const hasSelfHealAppView =
+      snapshot.selfHealing !== undefined ||
+      workloads.some((w) => w.crashedCount > 0 || w.suspectCount > 0);
     const key = JSON.stringify([
       hasGuestVms,
       hasNetwork,
+      hasSelfHealAppView,
       snapshot.vocabulary.workloadInstance ?? "",
       ...workloads.map((w) => [
         w.id,
@@ -3493,9 +3631,30 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
         w.terminatingCount,
         w.unreachableCount,
         w.pendingCount,
+        w.crashedCount,
+        w.suspectCount,
         w.pendingReasons,
         w.storageBlocked,
-        w.affectedPods.map((p) => [p.id, p.phase, p.unreachable, p.nodeName ?? ""]),
+        w.affectedPods.map((p) => [
+          p.id,
+          p.phase,
+          p.unreachable,
+          p.suspect ?? false,
+          p.nodeName ?? "",
+          p.crashCount ?? -1,
+          p.restartInText ?? "",
+        ]),
+        hasSelfHealAppView
+          ? w.instances.map((inst) => [
+              inst.id,
+              inst.indexLabel,
+              inst.stateKey,
+              inst.nodeName ?? "",
+              inst.crashCount ?? -1,
+              inst.restartInText ?? "",
+              inst.reason ?? "",
+            ])
+          : null,
         w.disruptionText ?? "",
       ]),
     ]);
@@ -3505,6 +3664,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     const totalPending = workloads.reduce((sum, w) => sum + w.pendingCount, 0);
     const totalUnreachable = workloads.reduce((sum, w) => sum + w.unreachableCount, 0);
     const totalTerminating = workloads.reduce((sum, w) => sum + w.terminatingCount, 0);
+    const totalCrashed = workloads.reduce((sum, w) => sum + w.crashedCount, 0);
+    const totalSuspect = workloads.reduce((sum, w) => sum + w.suspectCount, 0);
     const totalStorageBlocked = workloads.filter((w) => w.storageBlocked).length;
     const baseTitle = hasGuestVms
       ? "Container Workloads"
@@ -3513,6 +3674,8 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
         : "Workloads & Capacity";
     const summaryParts: string[] = [];
     if (totalStorageBlocked > 0) summaryParts.push(`${totalStorageBlocked} I/O blocked`);
+    if (totalCrashed > 0) summaryParts.push(`${totalCrashed} crashed`);
+    if (totalSuspect > 0) summaryParts.push(`${totalSuspect} suspect`);
     if (totalUnreachable > 0) summaryParts.push(`${totalUnreachable} unreachable`);
     if (totalTerminating > 0 && (hasNetwork || totalUnreachable > 0)) {
       summaryParts.push(`${totalTerminating} Terminating`);
@@ -3521,7 +3684,173 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
     workloadsHeaderText.textContent =
       summaryParts.length > 0 ? `${baseTitle} (${summaryParts.join(" · ")})` : baseTitle;
 
+    workloadsGrid.classList.toggle("workloads-grid-apps", hasSelfHealAppView);
+
     const fragments = document.createDocumentFragment();
+    if (hasSelfHealAppView) {
+      for (const w of workloads) {
+        const cardClasses = ["workload-chip", "workload-app-card"];
+        if (w.storageBlocked) cardClasses.push("workload-chip-storage-blocked");
+        else if (w.availableReplicas === 0 && w.replicas > 0) cardClasses.push("workload-app-down");
+        else if (w.crashedCount > 0) cardClasses.push("workload-app-crashed");
+        else if (w.pendingCount > 0 || w.suspectCount > 0 || w.availableReplicas < w.replicas) {
+          cardClasses.push("workload-app-degraded");
+        }
+
+        const card = el("div", cardClasses.join(" "));
+        card.setAttribute("data-workload-id", w.id);
+        if (w.storageBlocked) {
+          card.setAttribute("data-storage-blocked", "true");
+        }
+
+        const head = el("div", "workload-app-head");
+        const nameWrap = el("div", "workload-chip-head");
+        const swatch = el("span", "workload-swatch");
+        swatch.style.backgroundColor = w.color;
+        nameWrap.append(swatch, el("span", "workload-app-name", w.name));
+        if (w.memoryPerReplicaGiB !== undefined && w.memoryPerReplicaGiB > 0) {
+          const memLabel =
+            w.memoryPerReplicaGiB < 1
+              ? `${Math.round(w.memoryPerReplicaGiB * 1024)} MiB`
+              : `${Number.isInteger(w.memoryPerReplicaGiB) ? w.memoryPerReplicaGiB : w.memoryPerReplicaGiB.toFixed(1)} GiB`;
+          nameWrap.appendChild(el("span", "workload-app-mem ui-mono", memLabel));
+        }
+
+        const countBadge = el("span", "workload-app-count ui-mono");
+        countBadge.style.color = w.readyColor;
+        countBadge.style.borderColor = w.readyColor;
+        countBadge.setAttribute("data-app-instances", `${w.availableReplicas}/${w.replicas}`);
+        countBadge.append(
+          createIcon(w.readyIcon),
+          el("span", undefined, `${w.availableReplicas}/${w.replicas}`),
+        );
+        head.append(nameWrap, countBadge);
+        card.appendChild(head);
+
+        // State summary badges for non-running states
+        const alertsWrap = el("div", "workload-phase-alerts");
+        let hasPhaseAlert = false;
+        if (w.crashedCount > 0) {
+          hasPhaseAlert = true;
+          const cr = el("span", "workload-phase-item workload-phase-crashed ui-mono");
+          cr.style.color = STATUS_COLORS.failed;
+          cr.append(createIcon("error"), el("span", undefined, `${w.crashedCount} crashed`));
+          alertsWrap.appendChild(cr);
+        }
+        if (w.suspectCount > 0) {
+          hasPhaseAlert = true;
+          const susp = el("span", "workload-phase-item workload-phase-suspect ui-mono");
+          susp.style.color = STATUS_COLORS.cordoned;
+          susp.append(createIcon("warning"), el("span", undefined, `${w.suspectCount} suspect`));
+          alertsWrap.appendChild(susp);
+        }
+        if (w.evacuatingCount > 0) {
+          hasPhaseAlert = true;
+          const evac = el("span", "workload-phase-item ui-mono");
+          evac.style.color = "#38bdf8";
+          evac.append(createIcon("evacuate"), el("span", undefined, `${w.evacuatingCount} evacuating`));
+          alertsWrap.appendChild(evac);
+        }
+        if (w.startingCount > 0) {
+          hasPhaseAlert = true;
+          const starting = el("span", "workload-phase-item ui-mono");
+          starting.style.color = STATUS_COLORS.working;
+          starting.append(createIcon("working"), el("span", undefined, `${w.startingCount} starting`));
+          alertsWrap.appendChild(starting);
+        }
+        if (w.pendingCount > 0) {
+          hasPhaseAlert = true;
+          const pend = el("span", "workload-phase-item workload-phase-pending ui-mono");
+          pend.style.color = STATUS_COLORS.failed;
+          const reasonSuffix = w.pendingReasons.length > 0 ? ` (${w.pendingReasons[0]})` : "";
+          pend.append(createIcon("warning"), el("span", undefined, `${w.pendingCount} pending${reasonSuffix}`));
+          alertsWrap.appendChild(pend);
+        }
+        if (hasPhaseAlert) {
+          card.appendChild(alertsWrap);
+        }
+
+        // Per-instance strip (cf app-style instance pills)
+        if (w.instances.length > 0) {
+          const strip = el("div", "workload-instances-strip ui-mono");
+          for (const inst of w.instances) {
+            const pill = el("span", `workload-inst-pill workload-inst-${inst.stateKey}`);
+            pill.setAttribute("data-instance-id", inst.id);
+            pill.setAttribute("data-instance-state", inst.stateKey);
+            pill.style.borderColor = inst.stateColor;
+            pill.style.color = inst.stateColor;
+
+            let pillText = `${inst.indexLabel} ${inst.stateKey}`;
+            if (inst.stateKey === "crashed") {
+              const crashTag = inst.crashCount !== undefined ? ` ×${inst.crashCount}` : "";
+              const restartTag = inst.restartInText ? ` · ${inst.restartInText}` : "";
+              pillText = `${inst.indexLabel} crashed${crashTag}${restartTag}`;
+            }
+
+            const titleParts = [`${w.name} ${inst.indexLabel} (${inst.id}): ${inst.stateLabel}`];
+            if (inst.nodeName) titleParts.push(`on ${inst.nodeName}${inst.zone ? ` (${inst.zone})` : ""}`);
+            if (inst.crashCount !== undefined) titleParts.push(`crashes: ${inst.crashCount}`);
+            if (inst.restartInText) titleParts.push(`restart: ${inst.restartInText}`);
+            if (inst.reason) titleParts.push(inst.reason);
+            pill.title = titleParts.join(" · ");
+
+            pill.append(createIcon(inst.stateIcon), el("span", undefined, pillText));
+            strip.appendChild(pill);
+          }
+          card.appendChild(strip);
+        }
+
+        // Detailed rows for crashed / suspect / pending / starting / evacuating instances
+        const detailInstances = w.instances.filter(
+          (inst) => inst.stateKey !== "running" || inst.unreachable,
+        );
+        if (detailInstances.length > 0) {
+          const detailsList = el("div", "workload-instance-details ui-mono");
+          const shown = detailInstances.slice(0, 6);
+          for (const inst of shown) {
+            const row = el("div", `workload-inst-detail-row workload-inst-detail-${inst.stateKey}`);
+            const parts: string[] = [`${inst.indexLabel} ${inst.stateKey}`];
+            if (inst.stateKey === "crashed") {
+              if (inst.crashCount !== undefined) {
+                parts.push(`crashes: ${inst.crashCount}`);
+              }
+              if (inst.restartInText) {
+                parts.push(
+                  inst.restartInText === "restarting…"
+                    ? "restarting…"
+                    : `restart in ${inst.restartInText}`,
+                );
+              } else {
+                parts.push("no further restarts");
+              }
+            }
+            if (inst.reason) {
+              parts.push(inst.reason);
+            }
+            if (inst.nodeName) {
+              parts.push(`(${inst.nodeName}${inst.zone ? ` · ${inst.zone}` : ""})`);
+            }
+            row.textContent = parts.join(" · ");
+            detailsList.appendChild(row);
+          }
+          if (detailInstances.length > shown.length) {
+            detailsList.appendChild(
+              el("div", "workload-inst-detail-row", `+${detailInstances.length - shown.length} more`),
+            );
+          }
+          card.appendChild(detailsList);
+        }
+
+        if (w.disruptionText) {
+          card.title = w.disruptionText;
+        }
+        fragments.appendChild(card);
+      }
+
+      workloadsGrid.replaceChildren(fragments);
+      return;
+    }
+
     for (const w of workloads) {
       const chip = el(
         "div",
@@ -4523,10 +4852,15 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       netBondsCollapsed = false;
       storagePanelState.osdsCollapsed = false;
       storagePanelState.toggledChecks.clear();
+      selfHealPanelState.workersCollapsed = false;
+      selfHealPanelState.hostsCollapsed = false;
+      selfHealPanelState.alertsCollapsed = false;
       lastComponentsKey = "";
       lastCertsKey = "";
       lastNetworkKey = "";
       lastStorageKey = "";
+      lastSelfHealKey = "";
+      lastSelfHealSecond = -1;
       lastVmsKey = "";
       lastMigrationsKey = "";
       lastTrustLinksKey = "";
@@ -4540,14 +4874,18 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       lastBackupsKey = "";
       lastDecisionKey = "";
       lastScenarioSelectKey = "";
-      hudLayer.classList.remove("hud-has-certs", "hud-has-virt", "hud-has-network", "hud-has-storage");
-      leftPanel.classList.remove("hud-panel-certs", "hud-panel-virt", "hud-panel-network", "hud-panel-storage");
+      hudLayer.classList.remove("hud-has-certs", "hud-has-virt", "hud-has-network", "hud-has-storage", "hud-has-selfheal");
+      leftPanel.classList.remove("hud-panel-certs", "hud-panel-virt", "hud-panel-network", "hud-panel-storage", "hud-panel-selfheal");
       certsPanelWrap.classList.add("ui-hidden");
       leftCertsBadge.classList.add("ui-hidden");
       networkPanelWrap.classList.add("ui-hidden");
       leftNetBadge.classList.add("ui-hidden");
       storagePanelWrap.classList.add("ui-hidden");
       leftStorageBadge.classList.add("ui-hidden");
+      selfHealPanelWrap.classList.add("ui-hidden");
+      leftSelfHealBadge.classList.add("ui-hidden");
+      topSelfHealBadge.classList.add("ui-hidden");
+      healthHeadingText.textContent = "Update Health";
       vmsSection.classList.add("ui-hidden");
       migrationsSection.classList.add("ui-hidden");
       trustLinksSection.classList.add("ui-hidden");
@@ -4601,6 +4939,7 @@ export function createUI(root: HTMLElement, cb: ExtendedUICallbacks): ExtendedUI
       renderDatastore(snapshot);
       renderNetworkPanel(snapshot);
       renderStoragePanel(snapshot);
+      renderSelfHealPanel(snapshot);
       renderVirtualMachines(snapshot);
       renderTrustLinks(snapshot);
       renderGroups(snapshot);
