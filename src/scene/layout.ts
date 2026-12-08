@@ -1082,7 +1082,20 @@ export function computeAllPodPlacements(
   const vmBuckets = new Map<Id, PodState[]>();
   const pendingPods: PodState[] = [];
 
+  // Guest VM workloads (workload.vm) render on their own larger VM tile layer,
+  // never as small container pod cubes.
+  let guestVmWorkloadIds: Set<Id> | null = null;
+  for (const wl of snapshot.workloads) {
+    if (wl.vm) {
+      if (!guestVmWorkloadIds) guestVmWorkloadIds = new Set<Id>();
+      guestVmWorkloadIds.add(wl.id);
+    }
+  }
+
   for (const pod of snapshot.pods) {
+    if (guestVmWorkloadIds?.has(pod.workloadId)) {
+      continue;
+    }
     if (!pod.nodeId || pod.phase === "pending") {
       pendingPods.push(pod);
       continue;
@@ -1204,6 +1217,7 @@ export interface SafeViewportInsets {
 export interface CameraFramingOptions {
   hasOperationLog?: boolean;
   hasCommandLog?: boolean;
+  hasGuestVms?: boolean;
   insets?: SafeViewportInsets;
 }
 
@@ -1415,6 +1429,7 @@ export function computePresetCameraFraming(
       ? computeVmPlacements(layout, nodes)
       : undefined);
   const hasVms = Boolean(resolvedVmLayout && resolvedVmLayout.vms.length > 0);
+  const hasGuestVms = Boolean(options?.hasGuestVms);
   const hasCommandLog = Boolean(options?.hasCommandLog);
   const insets =
     options?.insets ??
@@ -1422,6 +1437,10 @@ export function computePresetCameraFraming(
 
   if (preset === "room" || layout.racks.length === 0) {
     const box = buildRoomBoundingBox(layout, resolvedVmLayout);
+    if (hasGuestVms && !hasVms) {
+      box.min.y = Math.max(0.1, box.min.y - 0.30);
+      box.max.z = Math.max(box.max.z, SERVER_FRONT_Z + 0.67);
+    }
     return frameBoxInSafeViewport(box, aspect, insets, 4, 7, hasVms ? 1.02 : 1.04);
   }
 
@@ -1496,6 +1515,10 @@ export function computePresetCameraFraming(
 
   // For workers view, include the Pending pad alongside the occupied U range
   if (preset === "workers") {
+    if (hasGuestVms && !hasVms) {
+      box.min.y = Math.max(0.1, box.min.y - 0.30);
+      box.max.z = Math.max(box.max.z, SERVER_FRONT_Z + 0.67);
+    }
     box.expandByPoint(
       new THREE.Vector3(
         layout.pendingOrigin.x + Math.max(layout.pendingPadWidth * 0.5, 0.78) + 0.08,
@@ -1585,16 +1608,18 @@ export function computeNodeFollowFraming(
   if (!sp) return null;
 
   const rack = layout.rackById.get(sp.rackId);
+  const guestExtraBottom = options?.hasGuestVms ? 0.24 : 0;
+  const guestExtraFront = options?.hasGuestVms ? 0.22 : 0;
   const box = new THREE.Box3(
     new THREE.Vector3(
       sp.centerX - RACK_WIDTH * 0.68,
-      Math.max(0.15, sp.centerY - 0.92),
+      Math.max(0.15, sp.centerY - 0.92 - guestExtraBottom),
       -0.1,
     ),
     new THREE.Vector3(
       sp.centerX + RACK_WIDTH * 0.68,
       Math.min(rack ? rack.totalHeight : 7.5, sp.centerY + 0.92),
-      POD_SHELF_Z + 0.55,
+      POD_SHELF_Z + 0.55 + guestExtraFront,
     ),
   );
 
@@ -1624,10 +1649,13 @@ export function computeAutoFollowFraming(
   const vm = vmLayout?.vmById.get(nodeId);
   const resolvedHasCmdLog = options?.hasCommandLog ?? hasCommandOperationLog(snapshot);
   const resolvedHasOpLog = options?.hasOperationLog ?? Boolean(snapshot.operationLog);
+  const resolvedHasGuestVms =
+    options?.hasGuestVms ?? snapshot.workloads.some((w) => Boolean(w.vm));
   const resolvedOptions: CameraFramingOptions = {
     ...options,
     hasOperationLog: resolvedHasOpLog,
     hasCommandLog: resolvedHasCmdLog,
+    hasGuestVms: resolvedHasGuestVms,
   };
   if (!vm || !groupCarriesInstances || activeMoves.length === 0) {
     return computeNodeFollowFraming(nodeId, layout, aspect, vmLayout, resolvedOptions);
