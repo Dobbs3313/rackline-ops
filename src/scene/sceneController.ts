@@ -63,23 +63,30 @@ import {
 } from "./layout";
 import {
   createBlankingPanelTexture,
+  createCopyCountBannerTexture,
   createCordonTagTexture,
   createDatastoreBadgeTexture,
+  createDiskBayTexture,
   createDissolveLabelTexture,
   createDownLinkMarkerTexture,
+  createDrainLockBadgeTexture,
   createFaultBadgeTexture,
   createFloorTexture,
   createFollowMarkerTexture,
+  createFrozenPodTexture,
   createGuestVmTileTexture,
   createHazardStripeTexture,
+  createIoBlockedBadgeTexture,
   createNetworkDeviceFrontTexture,
   createNoNetworkBadgeTexture,
   createNodePlateTexture,
   createNodeTimerStripTexture,
+  createNooutBannerTexture,
   createPendingSignTexture,
   createPodTexture,
   createRackHeaderTexture,
   createRackRailTexture,
+  createRackStoragePillTexture,
   createRewindBannerTexture,
   createServerFrontTexture,
   createStatusTagTexture,
@@ -92,15 +99,21 @@ import {
   createVmActivityTexture,
   createVmBlockTexture,
   createZoneModeBannerTexture,
+  drawCopyCountBanner,
   drawDatastoreBadge,
+  drawDiskBay,
   drawDissolveLabel,
+  drawDrainLockBadge,
   drawFollowMarkerTag,
   drawGuestVmTile,
   drawHostPlate,
+  drawIoBlockedBadge,
   drawNetworkDeviceFront,
   drawNodePlate,
   drawNodeTimerStrip,
+  drawNooutBanner,
   drawPendingSign,
+  drawRackStoragePill,
   drawRewindBanner,
   drawTaintBadge,
   drawTrustBadge,
@@ -111,6 +124,23 @@ import {
   drawZoneModeBanner,
   type DynamicCanvasTexture,
 } from "./textures";
+import {
+  STORAGE_COLORS,
+  StorageAnimationTracker,
+  computeRackStorageSummaries,
+  computeRecoveryFlowSpeedScale,
+  computeServerDiskBays,
+  computeStorageCopyHealth,
+  computeStorageHudPlacements,
+  getBlockedWorkloadsOnServer,
+  getStorageServerIds,
+  hasStorageData,
+  resolveNooutFlags,
+  resolveRecoveryFlowPaths,
+  type ResolvedDiskBay,
+  type ResolvedRecoveryFlow,
+  type StorageHudPlacements,
+} from "./storage";
 import {
   NETWORK_COLORS,
   NetworkAnimationTracker,
@@ -164,6 +194,8 @@ const INITIAL_POD_CAPACITY = 256;
 const INITIAL_NETWORK_CABLE_ACTIVE_CAPACITY = 1024;
 const INITIAL_NETWORK_CABLE_DIM_CAPACITY = 512;
 const INITIAL_NETWORK_BEAD_CAPACITY = 256;
+const INITIAL_STORAGE_RECOVERY_PATH_CAPACITY = 256;
+const INITIAL_STORAGE_RECOVERY_BEAD_CAPACITY = 128;
 const DOWN_LINK_MARKER_POOL_SIZE = 32;
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
 
@@ -202,6 +234,7 @@ interface ServerVisual {
   placement: ServerPlacement;
   group: THREE.Group;
   chassisMat: THREE.MeshStandardMaterial;
+  driveLedMesh: THREE.Mesh;
   driveLedMat: THREE.MeshBasicMaterial;
   plateMat: THREE.MeshBasicMaterial;
   plateMesh: THREE.Mesh;
@@ -245,6 +278,14 @@ interface ServerVisual {
   taintBadgeMat: THREE.MeshBasicMaterial;
   taintBadgeTexture: DynamicCanvasTexture | null;
   lastTaintBadgeKey: string;
+  drainLockMesh: THREE.Mesh;
+  drainLockMat: THREE.MeshBasicMaterial;
+  drainLockTexture: DynamicCanvasTexture | null;
+  lastDrainLockKey: string;
+  ioBlockedMesh: THREE.Mesh;
+  ioBlockedMat: THREE.MeshBasicMaterial;
+  ioBlockedTexture: DynamicCanvasTexture | null;
+  lastIoBlockedKey: string;
   shelfGroup: THREE.Group;
   shelfEdgeMat: THREE.MeshBasicMaterial;
   hitMesh: THREE.Mesh;
@@ -269,6 +310,30 @@ interface VipFlagVisual {
   flagTexture: DynamicCanvasTexture;
   lastFlagKey: string;
   hitMesh: THREE.Mesh;
+}
+
+interface DiskBayVisual {
+  diskId: Id;
+  serverId: Id;
+  group: THREE.Group;
+  carrierMesh: THREE.Mesh;
+  carrierMat: THREE.MeshStandardMaterial;
+  faceMesh: THREE.Mesh;
+  faceMat: THREE.MeshBasicMaterial;
+  faceTexture: DynamicCanvasTexture;
+  ledMesh: THREE.Mesh;
+  ledMat: THREE.MeshBasicMaterial;
+  hitMesh: THREE.Mesh;
+  lastDrawKey: string;
+  resolved: ResolvedDiskBay;
+}
+
+interface RackStoragePillVisual {
+  rackId: Id;
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  texture: DynamicCanvasTexture;
+  lastKey: string;
 }
 
 interface DissolvePodPoolSlot {
@@ -445,6 +510,7 @@ export function createScene(
   const downLinkMarkerTex = createDownLinkMarkerTexture(anisotropy);
   const podTex = createPodTexture(anisotropy);
   const unreachablePodTex = createUnreachablePodTexture(anisotropy);
+  const frozenPodTex = createFrozenPodTexture(anisotropy);
 
   const writingOsTagTex = createStatusTagTexture(
     "WRITING OS",
@@ -666,6 +732,31 @@ export function createScene(
   );
   terminatingCageMesh.renderOrder = 10;
   scene.add(terminatingCageMesh);
+
+  // Frozen/paused pods when workload.storageBlocked === true (zero-cost when count === 0)
+  const frozenPodMat = new THREE.MeshStandardMaterial({
+    color: "#ffffff",
+    map: frozenPodTex,
+    roughness: 0.30,
+    metalness: 0.14,
+  });
+  let frozenPodMesh = createPodInstancedMesh(podGeo, frozenPodMat, podCapacity);
+  frozenPodMesh.renderOrder = 8;
+  scene.add(frozenPodMesh);
+
+  const frozenCageMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.84,
+    depthWrite: false,
+  });
+  let frozenCageMesh = createPodInstancedMesh(
+    terminatingCageGeo,
+    frozenCageMat,
+    podCapacity,
+  );
+  frozenCageMesh.renderOrder = 10;
+  scene.add(frozenCageMesh);
 
   // Thick 3D tubular flight arc pool (instanced cylinders + nose spheres so arcs stay bold in room view)
   const arcSegmentGeo = new THREE.CylinderGeometry(1, 1, 1, 8, 1);
@@ -894,6 +985,79 @@ export function createScene(
   let zoneModeBannerTexture: DynamicCanvasTexture | null = null;
   let lastZoneModeBannerKey = "";
 
+  // Storage visual layers (hidden and zero-cost unless datacenter.disks / snapshot.storage is present)
+  const storageBayGroup = new THREE.Group();
+  storageBayGroup.visible = false;
+  scene.add(storageBayGroup);
+
+  const storageUnitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const storageUnitPlaneGeo = new THREE.PlaneGeometry(1, 1);
+  const storageBayHitMat = new THREE.MeshBasicMaterial({ visible: false });
+
+  const storageRecoveryGroup = new THREE.Group();
+  storageRecoveryGroup.visible = false;
+  scene.add(storageRecoveryGroup);
+
+  const storageRecoveryPathMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.56,
+    depthWrite: false,
+  });
+  const storageRecoveryBeadMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.96,
+    depthWrite: false,
+  });
+  let storageRecoveryPathCapacity = INITIAL_STORAGE_RECOVERY_PATH_CAPACITY;
+  let storageRecoveryBeadCapacity = INITIAL_STORAGE_RECOVERY_BEAD_CAPACITY;
+  let storageRecoveryPathMesh = createDynamicInstancedMesh(
+    networkCableGeo,
+    storageRecoveryPathMat,
+    storageRecoveryPathCapacity,
+    14,
+  );
+  let storageRecoveryBeadMesh = createDynamicInstancedMesh(
+    networkBeadGeo,
+    storageRecoveryBeadMat,
+    storageRecoveryBeadCapacity,
+    17,
+  );
+  storageRecoveryGroup.add(storageRecoveryPathMesh, storageRecoveryBeadMesh);
+
+  const storageHudGroup = new THREE.Group();
+  storageHudGroup.visible = false;
+  scene.add(storageHudGroup);
+
+  const copyCountBannerGeo = new THREE.PlaneGeometry(3.46, 0.58);
+  const copyCountBannerMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    opacity: 0.98,
+    depthTest: false,
+  });
+  const copyCountBannerMesh = new THREE.Mesh(copyCountBannerGeo, copyCountBannerMat);
+  copyCountBannerMesh.renderOrder = 34;
+  copyCountBannerMesh.visible = false;
+  storageHudGroup.add(copyCountBannerMesh);
+  let copyCountBannerTexture: DynamicCanvasTexture | null = null;
+  let lastCopyCountBannerKey = "";
+
+  const nooutBannerGeo = new THREE.PlaneGeometry(2.14, 0.43);
+  const nooutBannerMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    opacity: 0.98,
+    depthTest: false,
+  });
+  const nooutBannerMesh = new THREE.Mesh(nooutBannerGeo, nooutBannerMat);
+  nooutBannerMesh.renderOrder = 34;
+  nooutBannerMesh.visible = false;
+  storageHudGroup.add(nooutBannerMesh);
+  let nooutBannerTexture: DynamicCanvasTexture | null = null;
+  let lastNooutBannerKey = "";
+
+  const rackStoragePillGeo = new THREE.PlaneGeometry(1.74, 0.274);
+
   const trustQuietHubMat = new THREE.MeshBasicMaterial({
     color: "#ffffff",
     transparent: true,
@@ -1048,6 +1212,7 @@ export function createScene(
   const anim = new SceneAnimationState();
   const guestVmTracker = new GuestVmAnimationTracker();
   const networkTracker = new NetworkAnimationTracker();
+  const storageTracker = new StorageAnimationTracker();
   let currentSnapshot: ClusterSnapshot | null = null;
   let currentLayout: DatacenterLayout | null = null;
   let currentVmLayout: VmLayoutData | null = null;
@@ -1062,6 +1227,19 @@ export function createScene(
   const serverVisuals = new Map<Id, ServerVisual>();
   const networkDeviceVisuals = new Map<Id, NetworkDeviceVisual>();
   const vipFlagVisuals = new Map<Id, VipFlagVisual>();
+  const diskBayVisuals = new Map<Id, DiskBayVisual>();
+  const serversWithDisks = new Set<Id>();
+  const rackStoragePillVisuals = new Map<Id, RackStoragePillVisual>();
+  let currentDiskLayoutKey = "";
+  let resolvedDiskBaysCache: ResolvedDiskBay[] = [];
+  let storageCopyHealthCache: ReturnType<typeof computeStorageCopyHealth> = null;
+  let rackStorageSummariesCache: ReturnType<typeof computeRackStorageSummaries> = [];
+  let nooutFlagsCache: ReturnType<typeof resolveNooutFlags> | null = null;
+  let storageHudPlacementsCache: StorageHudPlacements | null = null;
+  const blockedWorkloadsByServerCache = new Map<Id, string[]>();
+  const activeRecoveryNodesCache = new Set<Id>();
+  let resolvedRecoveryFlowsCache: ResolvedRecoveryFlow[] = [];
+  let lastRecoveryFlowsKey = "";
   const vmVisuals = new Map<Id, VmVisual>();
   const guestVmTileMeshes = new Map<string, GuestVmTileMesh>();
   const guestVmStateByKey = new Map<string, GuestVmTileVisualState>();
@@ -1201,10 +1379,39 @@ export function createScene(
           : "Pending";
       const phaseLabel = podState?.phase ?? "running";
       const unreachSuffix = podState?.unreachable ? " · unreachable" : "";
+      const blockedSuffix = wl?.storageBlocked ? " · I/O blocked" : "";
       const reasonSuffix = podState?.reason ? ` · ${podState.reason}` : "";
-      const text = `${wl?.name ?? hitPod.workloadId} (${hitPod.podId}) · ${phaseLabel}${unreachSuffix} · ${locLabel}${reasonSuffix}`;
-      showTooltip(text, hitPod.colorHex, localX, localY);
+      const text = `${wl?.name ?? hitPod.workloadId} (${hitPod.podId}) · ${phaseLabel}${unreachSuffix}${blockedSuffix} · ${locLabel}${reasonSuffix}`;
+      showTooltip(text, wl?.storageBlocked ? STORAGE_COLORS.frozenBorder : hitPod.colorHex, localX, localY);
       return;
+    }
+
+    // Check storage drive bays (sit on the front bezel of storage servers)
+    if (diskBayVisuals.size > 0 && storageBayGroup.visible) {
+      const diskHitMeshes: THREE.Object3D[] = [];
+      for (const bv of diskBayVisuals.values()) {
+        diskHitMeshes.push(bv.hitMesh);
+      }
+      const diskHits = raycaster.intersectObjects(diskHitMeshes, false);
+      if (diskHits.length > 0) {
+        const diskId = diskHits[0]!.object.userData["diskId"] as Id | undefined;
+        const bv = diskId ? diskBayVisuals.get(diskId) : undefined;
+        if (bv) {
+          const bay = bv.resolved;
+          const accent =
+            bay.health === "failed"
+              ? STORAGE_COLORS.diskFailedAlert
+              : bay.health === "new"
+                ? STORAGE_COLORS.diskNew
+                : bay.health === "removed"
+                  ? "#64748b"
+                  : bay.fillLevel === "full"
+                    ? STORAGE_COLORS.fillFull
+                    : bay.ledColorHex;
+          showTooltip(bay.tooltipText, accent, localX, localY);
+          return;
+        }
+      }
     }
 
     // Check VIP flags next if present
@@ -1383,7 +1590,11 @@ export function createScene(
             bareMetalNode.id,
           );
           const bondSuffix = bondSummary ? ` · ${bondSummary}` : "";
-          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle}${readySuffix}${unreachSuffix}${taintSuffix}${bondSuffix}${activitySuffix}${dsSuffix}${trustSuffix} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
+          const drainLock = currentSnapshot.storage
+            ? storageTracker.getDrainBlockLock(bareMetalNode.id)
+            : null;
+          const lockSuffix = drainLock ? ` · drain blocked: ${drainLock.pdbLabel}` : "";
+          const text = `${bareMetalNode.name} · ${bareMetalNode.version} · ${bareMetalNode.lifecycle}${readySuffix}${unreachSuffix}${taintSuffix}${bondSuffix}${lockSuffix}${activitySuffix}${dsSuffix}${trustSuffix} · ${bareMetalNode.allocatedCpu}/${bareMetalNode.capacityCpu} CPU`;
           showTooltip(
             text,
             bareMetalNode.unreachable
@@ -1497,9 +1708,47 @@ export function createScene(
     migrationBeamBeadMesh.count = 0;
   }
 
+  function clearStorageLayer(): void {
+    for (const bv of diskBayVisuals.values()) {
+      bv.carrierMat.dispose();
+      bv.faceMat.dispose();
+      bv.faceTexture.texture.dispose();
+      bv.ledMat.dispose();
+      storageBayGroup.remove(bv.group);
+    }
+    diskBayVisuals.clear();
+    serversWithDisks.clear();
+    currentDiskLayoutKey = "";
+    storageBayGroup.visible = false;
+
+    for (const pill of rackStoragePillVisuals.values()) {
+      pill.mat.dispose();
+      pill.texture.texture.dispose();
+      storageHudGroup.remove(pill.mesh);
+    }
+    rackStoragePillVisuals.clear();
+    copyCountBannerMesh.visible = false;
+    nooutBannerMesh.visible = false;
+    storageHudGroup.visible = false;
+
+    resolvedRecoveryFlowsCache = [];
+    lastRecoveryFlowsKey = "";
+    resolvedDiskBaysCache = [];
+    storageCopyHealthCache = null;
+    rackStorageSummariesCache = [];
+    nooutFlagsCache = null;
+    storageHudPlacementsCache = null;
+    blockedWorkloadsByServerCache.clear();
+    activeRecoveryNodesCache.clear();
+    storageRecoveryPathMesh.count = 0;
+    storageRecoveryBeadMesh.count = 0;
+    storageRecoveryGroup.visible = false;
+  }
+
   function clearTopology(): void {
     clearVmLayer();
     clearGuestVmLayer();
+    clearStorageLayer();
     resolvedTrustLinksCache = [];
     trustReasonLabelsCache = [];
     lastTrustLinksKey = "";
@@ -1539,6 +1788,8 @@ export function createScene(
       sv.trustBadgeTexture?.texture.dispose();
       sv.timerStripTexture?.texture.dispose();
       sv.taintBadgeTexture?.texture.dispose();
+      sv.drainLockTexture?.texture.dispose();
+      sv.ioBlockedTexture?.texture.dispose();
     }
     for (const rv of rackVisuals.values()) {
       rv.headerTex?.dispose();
@@ -1886,6 +2137,8 @@ export function createScene(
         sv.noNetworkBadgeMesh.visible = false;
         sv.timerStripMesh.visible = false;
         sv.taintBadgeMesh.visible = false;
+        sv.drainLockMesh.visible = false;
+        sv.ioBlockedMesh.visible = false;
         continue;
       }
 
@@ -1949,7 +2202,9 @@ export function createScene(
         sv.chassisMat.color.set("#1c2432");
       }
 
-      // Drive activity micro-LED bar
+      // Drive activity micro-LED bar (hidden when real per-disk drive bays are mounted)
+      const hasDiskBays = serversWithDisks.has(serverId);
+      sv.driveLedMesh.visible = !hasDiskBays;
       if (provisionStage === "bmc-power-on") {
         const bmcPulse = 0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.5);
         sv.driveLedMat.color
@@ -2075,6 +2330,15 @@ export function createScene(
       sv.cordonTagMesh.visible = cordoned;
       sv.faultBadgeMesh.visible = isFailed;
       if (isFailed) {
+        if (hasDiskBays) {
+          sv.faultBadgeMesh.position.set(
+            0.31,
+            sv.placement.chassisHeight * 0.5 + 0.11,
+            sv.placement.frontZ + 0.055,
+          );
+        } else {
+          sv.faultBadgeMesh.position.set(-0.56, 0, sv.placement.frontZ + 0.045);
+        }
         const faultScale = 1 + 0.07 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 7));
         sv.faultBadgeMesh.scale.set(faultScale, faultScale, 1);
       }
@@ -2082,8 +2346,44 @@ export function createScene(
       // Cut-off server "NO NETWORK" badge
       sv.noNetworkBadgeMesh.visible = isUnreachable && !isFailed;
       if (sv.noNetworkBadgeMesh.visible) {
+        if (hasDiskBays) {
+          sv.noNetworkBadgeMesh.position.set(
+            0.31,
+            sv.placement.chassisHeight * 0.5 + 0.105,
+            sv.placement.frontZ + 0.056,
+          );
+        } else {
+          sv.noNetworkBadgeMesh.position.set(-0.55, 0, sv.placement.frontZ + 0.052);
+        }
         const pulse = 1 + 0.035 * (0.5 + 0.5 * Math.sin(anim.getRealTime() * 6.5));
         sv.noNetworkBadgeMesh.scale.set(pulse, pulse, 1);
+      }
+
+      // Storage drain-blocked lock badge (only when snapshot.storage is present)
+      const drainLock = snapshot.storage
+        ? storageTracker.getDrainBlockLock(serverId)
+        : null;
+      if (drainLock) {
+        if (!sv.drainLockTexture) {
+          sv.drainLockTexture = createDrainLockBadgeTexture(anisotropy);
+          sv.drainLockMat.map = sv.drainLockTexture.texture;
+          sv.drainLockMat.needsUpdate = true;
+        }
+        const lockKey = `${drainLock.pdbLabel}|${drainLock.workloadId}`;
+        if (sv.lastDrainLockKey !== lockKey) {
+          sv.lastDrainLockKey = lockKey;
+          drawDrainLockBadge(sv.drainLockTexture, drainLock);
+        }
+        sv.drainLockMesh.visible = true;
+        sv.drainLockMesh.position.set(
+          0.42,
+          sv.placement.chassisHeight * 0.5 + 0.115,
+          sv.placement.frontZ + 0.074,
+        );
+        const lockPulse = 1 + 0.025 * (0.5 + 0.5 * Math.sin(storageTracker.getRealTime() * 6.5));
+        sv.drainLockMesh.scale.set(lockPulse, lockPulse, 1);
+      } else {
+        sv.drainLockMesh.visible = false;
       }
 
       // Per-node countdown timer strip above a cut-off server (e.g. "NotReady in 40 s")
@@ -2139,6 +2439,30 @@ export function createScene(
         }
       } else {
         sv.taintBadgeMesh.visible = false;
+      }
+
+      // Frozen / I/O-blocked workload shelf badge (only when workload.storageBlocked is true)
+      const blockedNames = blockedWorkloadsByServerCache.get(serverId);
+      if (blockedNames && blockedNames.length > 0 && sv.shelfGroup.visible) {
+        if (!sv.ioBlockedTexture) {
+          sv.ioBlockedTexture = createIoBlockedBadgeTexture(anisotropy);
+          sv.ioBlockedMat.map = sv.ioBlockedTexture.texture;
+          sv.ioBlockedMat.needsUpdate = true;
+        }
+        const blockedKey = blockedNames.join("|");
+        if (sv.lastIoBlockedKey !== blockedKey) {
+          sv.lastIoBlockedKey = blockedKey;
+          drawIoBlockedBadge(sv.ioBlockedTexture, blockedNames);
+        }
+        sv.ioBlockedMesh.visible = true;
+        const belowShift = taintSummary ? -0.26 : -0.105;
+        sv.ioBlockedMesh.position.set(
+          0,
+          sv.placement.shelfCenterY - sv.placement.centerY + belowShift,
+          sv.placement.shelfCenterZ + POD_SHELF_DEPTH * 0.5 + 0.032,
+        );
+      } else {
+        sv.ioBlockedMesh.visible = false;
       }
 
       // Perimeter outline (Failed red > Unreachable orange-red > Cordon amber > Re-provisioning cyan/blue > Version/Ready green flash > Move highlight > Rewind pulse)
@@ -2278,7 +2602,12 @@ export function createScene(
         }
       }
 
-      const showFollowTag = activeFocus || (!autoFollow && followOffMarkerNodeId === serverId);
+      const isExplicitShellFocus =
+        activeFocus && /^(?:admin\s+)?shell\s*:/i.test(node.activity?.trim() ?? "");
+      const suppressDuplicateDrainFocus = Boolean(drainLock && !isExplicitShellFocus);
+      const showFollowTag =
+        (activeFocus && !suppressDuplicateDrainFocus) ||
+        (!autoFollow && followOffMarkerNodeId === serverId && !drainLock);
       sv.followMarkerMesh.visible = showFollowTag;
       if (showFollowTag) {
         const stepLabel = activeFocus
@@ -2301,7 +2630,9 @@ export function createScene(
           sv.followMarkerMesh.scale.set(1.06, 0.76, 1);
           sv.followMarkerMesh.position.set(
             0,
-            sv.placement.chassisHeight * 0.5 + (cordoned ? 0.275 : 0.165) + bob,
+            sv.placement.chassisHeight * 0.5 +
+              (drainLock ? 0.42 : cordoned ? 0.275 : 0.165) +
+              bob,
             POD_SHELF_Z + POD_SHELF_DEPTH * 0.5 + 0.03,
           );
         } else {
@@ -2793,11 +3124,20 @@ export function createScene(
   function ensurePodCapacity(needed: number): void {
     if (needed <= podCapacity) return;
     const nextCapacity = Math.max(needed * 2, podCapacity * 2);
-    scene.remove(podInstancedMesh, unreachablePodMesh, terminatingPodMesh, terminatingCageMesh);
+    scene.remove(
+      podInstancedMesh,
+      unreachablePodMesh,
+      terminatingPodMesh,
+      terminatingCageMesh,
+      frozenPodMesh,
+      frozenCageMesh,
+    );
     podInstancedMesh.dispose();
     unreachablePodMesh.dispose();
     terminatingPodMesh.dispose();
     terminatingCageMesh.dispose();
+    frozenPodMesh.dispose();
+    frozenCageMesh.dispose();
     podCapacity = nextCapacity;
     podInstancedMesh = createPodInstancedMesh(podGeo, podMat, podCapacity);
     unreachablePodMesh = createPodInstancedMesh(podGeo, unreachablePodMat, podCapacity);
@@ -2810,11 +3150,28 @@ export function createScene(
       podCapacity,
     );
     terminatingCageMesh.renderOrder = 10;
-    scene.add(podInstancedMesh, unreachablePodMesh, terminatingPodMesh, terminatingCageMesh);
+    frozenPodMesh = createPodInstancedMesh(podGeo, frozenPodMat, podCapacity);
+    frozenPodMesh.renderOrder = 8;
+    frozenCageMesh = createPodInstancedMesh(
+      terminatingCageGeo,
+      frozenCageMat,
+      podCapacity,
+    );
+    frozenCageMesh.renderOrder = 10;
+    scene.add(
+      podInstancedMesh,
+      unreachablePodMesh,
+      terminatingPodMesh,
+      terminatingCageMesh,
+      frozenPodMesh,
+      frozenCageMesh,
+    );
   }
 
   const dummyObj = new THREE.Object3D();
   const tempColor = new THREE.Color();
+  const tempStorageColor = new THREE.Color();
+  const tempStorageColor2 = new THREE.Color();
   const tempArcVec = new THREE.Vector3();
   const tempArcNextVec = new THREE.Vector3();
   const tempArcDir = new THREE.Vector3();
@@ -2833,8 +3190,10 @@ export function createScene(
     let normalIdx = 0;
     let unreachableIdx = 0;
     let terminatingIdx = 0;
+    let frozenIdx = 0;
     const realTime = anim.getRealTime();
     const termPulse = 0.5 + 0.5 * Math.sin(realTime * 5.2);
+    const frostShimmer = 0.5 + 0.5 * Math.sin(realTime * 2.2);
 
     for (let i = 0; i < pods.length; i++) {
       const pod = pods[i]!;
@@ -2870,6 +3229,23 @@ export function createScene(
         tempColor.set(pod.colorHex).lerp(new THREE.Color("#cbd5e1"), 0.36);
         unreachablePodMesh.setColorAt(unreachableIdx, tempColor);
         unreachableIdx++;
+        continue;
+      }
+
+      if (!pod.inFlight && pod.storageBlocked) {
+        // Frosted paused cube with icy crystal cage (seated on shelf, I/O blocked)
+        frozenPodMesh.setMatrixAt(frozenIdx, dummyObj.matrix);
+        tempColor.set(pod.colorHex).lerp(tempStorageColor2.set(STORAGE_COLORS.frozenTint), 0.62);
+        frozenPodMesh.setColorAt(frozenIdx, tempColor);
+
+        dummyObj.scale.setScalar(pod.scale * 1.04);
+        dummyObj.updateMatrix();
+        frozenCageMesh.setMatrixAt(frozenIdx, dummyObj.matrix);
+        tempColor
+          .set(STORAGE_COLORS.frozenBorder)
+          .lerp(tempStorageColor2.set("#e0f2fe"), 0.35 + 0.35 * frostShimmer);
+        frozenCageMesh.setColorAt(frozenIdx, tempColor);
+        frozenIdx++;
         continue;
       }
 
@@ -2913,6 +3289,19 @@ export function createScene(
       }
       terminatingPodMat.opacity = 0.14 + 0.16 * termPulse;
       terminatingCageMat.opacity = 0.42 + 0.42 * termPulse;
+    }
+
+    frozenPodMesh.count = frozenIdx;
+    frozenCageMesh.count = frozenIdx;
+    if (frozenIdx > 0) {
+      frozenPodMesh.instanceMatrix.needsUpdate = true;
+      frozenCageMesh.instanceMatrix.needsUpdate = true;
+      if (frozenPodMesh.instanceColor) {
+        frozenPodMesh.instanceColor.needsUpdate = true;
+      }
+      if (frozenCageMesh.instanceColor) {
+        frozenCageMesh.instanceColor.needsUpdate = true;
+      }
     }
 
     // Thick 3D pulsing outline cages around "evacuating" pods until removed
@@ -4164,14 +4553,467 @@ export function createScene(
     zoneModeBannerMesh.position.set(cx, bannerY + bob, SERVER_FRONT_Z + 0.42);
   }
 
+  function ensureStorageRecoveryCapacities(
+    neededPathSegs: number,
+    neededBeads: number,
+  ): void {
+    if (neededPathSegs > storageRecoveryPathCapacity) {
+      storageRecoveryGroup.remove(storageRecoveryPathMesh);
+      storageRecoveryPathMesh.dispose();
+      storageRecoveryPathCapacity = Math.max(
+        neededPathSegs * 2,
+        storageRecoveryPathCapacity * 2,
+      );
+      storageRecoveryPathMesh = createDynamicInstancedMesh(
+        networkCableGeo,
+        storageRecoveryPathMat,
+        storageRecoveryPathCapacity,
+        14,
+      );
+      storageRecoveryGroup.add(storageRecoveryPathMesh);
+    }
+    if (neededBeads > storageRecoveryBeadCapacity) {
+      storageRecoveryGroup.remove(storageRecoveryBeadMesh);
+      storageRecoveryBeadMesh.dispose();
+      storageRecoveryBeadCapacity = Math.max(
+        neededBeads * 2,
+        storageRecoveryBeadCapacity * 2,
+      );
+      storageRecoveryBeadMesh = createDynamicInstancedMesh(
+        networkBeadGeo,
+        storageRecoveryBeadMat,
+        storageRecoveryBeadCapacity,
+        17,
+      );
+      storageRecoveryGroup.add(storageRecoveryBeadMesh);
+    }
+  }
+
+  function syncDiskBaysLayout(
+    snapshot: ClusterSnapshot,
+    resolvedBays: readonly ResolvedDiskBay[],
+  ): void {
+    const key = (snapshot.datacenter.disks ?? [])
+      .map((d) => `${d.id}:${d.serverId}:${d.bay}:${d.sizeTiB}`)
+      .join(";");
+    if (key === currentDiskLayoutKey) return;
+    currentDiskLayoutKey = key;
+
+    for (const bv of diskBayVisuals.values()) {
+      bv.carrierMat.dispose();
+      bv.faceMat.dispose();
+      bv.faceTexture.texture.dispose();
+      bv.ledMat.dispose();
+      storageBayGroup.remove(bv.group);
+    }
+    diskBayVisuals.clear();
+    serversWithDisks.clear();
+
+    if (!currentLayout || resolvedBays.length === 0) {
+      storageBayGroup.visible = false;
+      return;
+    }
+
+    for (const bay of resolvedBays) {
+      const sp = currentLayout.serverById.get(bay.serverId);
+      if (!sp) continue;
+      serversWithDisks.add(bay.serverId);
+
+      const group = new THREE.Group();
+      group.position.set(
+        sp.centerX + bay.localX,
+        sp.centerY + bay.localY,
+        sp.frontZ + 0.008,
+      );
+
+      // 3D drive carrier sled protrusion (hidden when health === "removed")
+      const carrierMat = new THREE.MeshStandardMaterial({
+        color: "#1e293b",
+        roughness: 0.45,
+        metalness: 0.38,
+      });
+      const carrierMesh = new THREE.Mesh(storageUnitBoxGeo, carrierMat);
+      carrierMesh.scale.set(bay.width, bay.height, 0.018);
+      carrierMesh.position.z = 0.006;
+      group.add(carrierMesh);
+
+      // Crisp dynamic front face (OSD label, status icon, fill bar with 75/80/85% ticks)
+      const faceTexture = createDiskBayTexture(anisotropy);
+      const faceMat = new THREE.MeshBasicMaterial({
+        map: faceTexture.texture,
+        transparent: true,
+      });
+      const faceMesh = new THREE.Mesh(storageUnitPlaneGeo, faceMat);
+      faceMesh.scale.set(bay.width, bay.height, 1);
+      faceMesh.position.z = 0.017;
+      group.add(faceMesh);
+
+      // 3D glowing drive status LED seated in the top-left LED socket of the bay face
+      const ledMat = new THREE.MeshBasicMaterial({ color: bay.ledColorHex });
+      const ledW = bay.width * (28 / 256);
+      const ledH = bay.height * (28 / 208);
+      const ledMesh = new THREE.Mesh(storageUnitBoxGeo, ledMat);
+      ledMesh.scale.set(ledW, ledH, 0.012);
+      // Matches socket (14..52, 14..52) on the 256x208 canvas -> center (33, 33)
+      const ledLocalX = (-0.5 + 33 / 256) * bay.width;
+      const ledLocalY = (0.5 - 33 / 208) * bay.height;
+      ledMesh.position.set(ledLocalX, ledLocalY, 0.022);
+      group.add(ledMesh);
+
+      // Invisible hit-test plane for per-disk hover tooltip
+      const hitMesh = new THREE.Mesh(storageUnitPlaneGeo, storageBayHitMat);
+      hitMesh.scale.set(bay.width + 0.01, bay.height + 0.01, 1);
+      hitMesh.position.z = 0.044;
+      hitMesh.userData["diskId"] = bay.disk.id;
+      group.add(hitMesh);
+
+      storageBayGroup.add(group);
+      diskBayVisuals.set(bay.disk.id, {
+        diskId: bay.disk.id,
+        serverId: bay.serverId,
+        group,
+        carrierMesh,
+        carrierMat,
+        faceMesh,
+        faceMat,
+        faceTexture,
+        ledMesh,
+        ledMat,
+        hitMesh,
+        lastDrawKey: "",
+        resolved: bay,
+      });
+    }
+
+    storageBayGroup.visible = diskBayVisuals.size > 0;
+  }
+
+  function refreshRecoveryFlowsCache(snapshot: ClusterSnapshot): void {
+    const flows = snapshot.storage?.recovery?.flows;
+    if (!flows || flows.length === 0 || !currentLayout) {
+      resolvedRecoveryFlowsCache = [];
+      activeRecoveryNodesCache.clear();
+      lastRecoveryFlowsKey = "";
+      return;
+    }
+    const flowsPart = flows.map((f) => `${f.fromNodeId}>${f.toNodeId}:${f.pgs}`).join(";");
+    const key = `${currentTopologyKey}|${lastNetworkLinksKey}|${flowsPart}`;
+    if (key === lastRecoveryFlowsKey) return;
+    lastRecoveryFlowsKey = key;
+
+    resolvedRecoveryFlowsCache = resolveRecoveryFlowPaths(
+      snapshot,
+      currentLayout,
+      resolvedNetworkLinksCache,
+    );
+    activeRecoveryNodesCache.clear();
+    for (const flow of resolvedRecoveryFlowsCache) {
+      activeRecoveryNodesCache.add(flow.fromNodeId);
+      activeRecoveryNodesCache.add(flow.toNodeId);
+    }
+  }
+
+  function refreshStorageCaches(snapshot: ClusterSnapshot): void {
+    blockedWorkloadsByServerCache.clear();
+    if (snapshot.workloads.some((w) => Boolean(w.storageBlocked))) {
+      for (const sp of currentLayout?.servers ?? []) {
+        const blocked = getBlockedWorkloadsOnServer(snapshot, sp.server.id);
+        if (blocked.length > 0) {
+          blockedWorkloadsByServerCache.set(
+            sp.server.id,
+            blocked.map((w) => w.name),
+          );
+        }
+      }
+    }
+
+    if (!currentLayout || !hasStorageData(snapshot)) {
+      if (diskBayVisuals.size > 0 || storageHudGroup.visible || storageRecoveryGroup.visible) {
+        clearStorageLayer();
+      }
+      return;
+    }
+
+    resolvedDiskBaysCache = computeServerDiskBays(snapshot, currentLayout);
+    syncDiskBaysLayout(snapshot, resolvedDiskBaysCache);
+    storageCopyHealthCache = computeStorageCopyHealth(snapshot);
+    rackStorageSummariesCache = computeRackStorageSummaries(snapshot, currentLayout);
+    nooutFlagsCache = resolveNooutFlags(snapshot, currentLayout);
+    const storageRackIds = new Set<Id>(rackStorageSummariesCache.map((s) => s.rackId));
+    storageHudPlacementsCache = computeStorageHudPlacements(
+      currentLayout,
+      storageRackIds,
+      getStorageServerIds(snapshot),
+    );
+    refreshRecoveryFlowsCache(snapshot);
+  }
+
+  function renderStorageVisuals(snapshot: ClusterSnapshot | null): void {
+    if (!snapshot || !currentLayout || !hasStorageData(snapshot)) {
+      if (diskBayVisuals.size > 0 || storageHudGroup.visible || storageRecoveryGroup.visible) {
+        clearStorageLayer();
+      }
+      return;
+    }
+
+    const realTime = storageTracker.getRealTime();
+
+    // 1. Drive bays (zero per-frame allocations)
+    for (let i = 0; i < resolvedDiskBaysCache.length; i++) {
+      const bay = resolvedDiskBaysCache[i]!;
+      const bv = diskBayVisuals.get(bay.disk.id);
+      if (!bv) continue;
+      bv.resolved = bay;
+
+      const pct = Math.round(bay.usedFraction * 100);
+      const drawKey = `${bay.health}|${bay.osdId ?? ""}|${bay.osdUp ? "1" : "0"}|${bay.osdIn ? "1" : "0"}|${pct}|${bay.fillLevel}|${bay.ratios.nearfull}|${bay.ratios.backfillfull}|${bay.ratios.full}`;
+      if (bv.lastDrawKey !== drawKey) {
+        bv.lastDrawKey = drawKey;
+        drawDiskBay(bv.faceTexture, bay);
+      }
+
+      const isRemoved = bay.health === "removed";
+      bv.carrierMesh.visible = !isRemoved;
+      bv.faceMesh.position.z = isRemoved ? 0.004 : 0.017;
+      bv.ledMesh.visible = !isRemoved;
+
+      const flash = storageTracker.getDiskFlashStrength(bay.disk.id);
+      if (flash > 0.02) {
+        const pop = 1 + flash * 0.08;
+        bv.group.scale.set(pop, pop, 1);
+      } else {
+        bv.group.scale.set(1, 1, 1);
+      }
+
+      if (!isRemoved) {
+        if (bay.ledMode === "failed") {
+          const faultBlink = 0.5 + 0.5 * Math.sin(realTime * 8.5 + i);
+          tempStorageColor
+            .set(STORAGE_COLORS.diskFailed)
+            .lerp(tempStorageColor2.set(STORAGE_COLORS.diskFailedAlert), faultBlink);
+          bv.ledMat.color.copy(tempStorageColor);
+        } else if (bay.ledMode === "new") {
+          const readyPulse = 0.5 + 0.5 * Math.sin(realTime * 4.5 + i);
+          tempStorageColor
+            .set(STORAGE_COLORS.diskNew)
+            .lerp(tempStorageColor2.set(STORAGE_COLORS.diskNewBright), readyPulse * 0.75);
+          bv.ledMat.color.copy(tempStorageColor);
+        } else if (bay.ledMode === "ok-degraded") {
+          const degPulse = 0.5 + 0.5 * Math.sin(realTime * 3.0 + i);
+          tempStorageColor
+            .set("#78350f")
+            .lerp(tempStorageColor2.set(STORAGE_COLORS.diskOkDegraded), 0.45 + 0.55 * degPulse);
+          bv.ledMat.color.copy(tempStorageColor);
+        } else {
+          // Healthy active drive: brisk cyan-emerald activity blink when server is in recovery
+          const busy = activeRecoveryNodesCache.has(bay.serverId);
+          const blinkHz = busy ? 11.0 : 4.2;
+          const act = 0.5 + 0.5 * Math.sin(realTime * blinkHz + i * 2.1);
+          tempStorageColor
+            .set(busy ? STORAGE_COLORS.recoveryBead : "#16a34a")
+            .lerp(tempStorageColor2.set(STORAGE_COLORS.diskOk), busy ? 0.35 + 0.45 * act : 0.45 + 0.55 * act);
+          bv.ledMat.color.copy(tempStorageColor);
+        }
+      }
+    }
+
+    // 2. Recovery traffic along Lesson 7's cables
+    if (resolvedRecoveryFlowsCache.length > 0) {
+      storageRecoveryGroup.visible = true;
+      let neededPathSegs = 0;
+      let neededBeads = 0;
+      for (const flow of resolvedRecoveryFlowsCache) {
+        neededPathSegs += Math.max(0, flow.points.length - 1);
+        neededBeads += flow.beadCount;
+      }
+      ensureStorageRecoveryCapacities(neededPathSegs, neededBeads);
+
+      const speedScale = computeRecoveryFlowSpeedScale(playbackSpeed);
+      const glowPulse = 0.5 + 0.5 * Math.sin(realTime * 4.8);
+      let segIdx = 0;
+      let beadIdx = 0;
+
+      for (let fIdx = 0; fIdx < resolvedRecoveryFlowsCache.length; fIdx++) {
+        const flow = resolvedRecoveryFlowsCache[fIdx]!;
+        const tubeRadius = clamp(0.015 + Math.sqrt(flow.pgs) * 0.0014, 0.016, 0.028);
+        tempStorageColor
+          .set(STORAGE_COLORS.recoveryPath)
+          .lerp(tempStorageColor2.set("#e0f2fe"), 0.20 + 0.22 * glowPulse);
+
+        for (let p = 1; p < flow.points.length && segIdx < storageRecoveryPathCapacity; p++) {
+          const p0 = flow.points[p - 1]!;
+          const p1 = flow.points[p]!;
+          tempArcDir.subVectors(p1, p0);
+          const segLen = tempArcDir.length();
+          if (segLen < 1e-4) continue;
+          tempArcMid.addVectors(p0, p1).multiplyScalar(0.5);
+          tempArcMid.z += 0.012;
+          tempArcDir.divideScalar(segLen);
+          tempArcQuat.setFromUnitVectors(UP_AXIS, tempArcDir);
+          tempScaleVec.set(tubeRadius, segLen + tubeRadius * 0.4, tubeRadius);
+          tempMatrix.compose(tempArcMid, tempArcQuat, tempScaleVec);
+          storageRecoveryPathMesh.setMatrixAt(segIdx, tempMatrix);
+          storageRecoveryPathMesh.setColorAt(segIdx, tempStorageColor);
+          segIdx++;
+        }
+
+        for (let b = 0; b < flow.beadCount && beadIdx < storageRecoveryBeadCapacity; b++) {
+          const tBead =
+            (realTime * flow.beadSpeed * speedScale + b / flow.beadCount + fIdx * 0.23) % 1;
+          evaluatePolyline(
+            flow.points,
+            flow.cumulativeLengths,
+            flow.totalLength,
+            tBead,
+            tempArcVec,
+          );
+          tempArcVec.z += 0.018;
+          dummyObj.position.copy(tempArcVec);
+          dummyObj.rotation.set(0, 0, 0);
+          const pulseScale = flow.beadRadius * (0.94 + 0.14 * Math.sin(realTime * 8 + b));
+          dummyObj.scale.setScalar(pulseScale);
+          dummyObj.updateMatrix();
+          storageRecoveryBeadMesh.setMatrixAt(beadIdx, dummyObj.matrix);
+          tempStorageColor
+            .set(STORAGE_COLORS.recoveryBead)
+            .lerp(tempStorageColor2.set("#ffffff"), 0.45);
+          storageRecoveryBeadMesh.setColorAt(beadIdx, tempStorageColor);
+          beadIdx++;
+        }
+      }
+
+      storageRecoveryPathMesh.count = segIdx;
+      if (segIdx > 0) {
+        storageRecoveryPathMesh.instanceMatrix.needsUpdate = true;
+        if (storageRecoveryPathMesh.instanceColor) {
+          storageRecoveryPathMesh.instanceColor.needsUpdate = true;
+        }
+      }
+      storageRecoveryBeadMesh.count = beadIdx;
+      if (beadIdx > 0) {
+        storageRecoveryBeadMesh.instanceMatrix.needsUpdate = true;
+        if (storageRecoveryBeadMesh.instanceColor) {
+          storageRecoveryBeadMesh.instanceColor.needsUpdate = true;
+        }
+      }
+    } else {
+      storageRecoveryGroup.visible = false;
+      storageRecoveryPathMesh.count = 0;
+      storageRecoveryBeadMesh.count = 0;
+    }
+
+    // 3. Copy-count banner, per-rack storage pills, and cluster/rack `noout` tags
+    const copyHealth = storageCopyHealthCache;
+    const rackSummaries = rackStorageSummariesCache;
+    const nooutFlags = nooutFlagsCache;
+    const hudPlacements = storageHudPlacementsCache;
+
+    if ((!copyHealth && rackSummaries.length === 0) || !hudPlacements) {
+      storageHudGroup.visible = false;
+      return;
+    }
+
+    storageHudGroup.visible = true;
+
+    const activePillRacks = new Set<Id>();
+    for (const summary of rackSummaries) {
+      const rp = currentLayout.rackById.get(summary.rackId);
+      if (!rp) continue;
+      activePillRacks.add(summary.rackId);
+
+      let pill = rackStoragePillVisuals.get(summary.rackId);
+      if (!pill) {
+        const texture = createRackStoragePillTexture(anisotropy);
+        const mat = new THREE.MeshBasicMaterial({
+          map: texture.texture,
+          transparent: true,
+        });
+        const mesh = new THREE.Mesh(rackStoragePillGeo, mat);
+        mesh.renderOrder = 24;
+        storageHudGroup.add(mesh);
+        pill = { rackId: summary.rackId, mesh, mat, texture, lastKey: "" };
+        rackStoragePillVisuals.set(summary.rackId, pill);
+      }
+      const pillKey = `${summary.upOsds}/${summary.totalOsds}|${summary.status}|${summary.hasNoout ? "1" : "0"}|${summary.maxFillLevel}|${Math.round(summary.maxUsedFraction * 100)}`;
+      if (pill.lastKey !== pillKey) {
+        pill.lastKey = pillKey;
+        drawRackStoragePill(pill.texture, summary);
+      }
+      pill.mesh.visible = true;
+      const pillY = hudPlacements.rackPillYByRack.get(summary.rackId) ?? hudPlacements.copyBannerY - 0.45;
+      pill.mesh.position.set(rp.centerX, pillY, SERVER_FRONT_Z + 0.08);
+    }
+
+    for (const [rackId, pill] of [...rackStoragePillVisuals]) {
+      if (!activePillRacks.has(rackId)) {
+        pill.mat.dispose();
+        pill.texture.texture.dispose();
+        storageHudGroup.remove(pill.mesh);
+        rackStoragePillVisuals.delete(rackId);
+      }
+    }
+
+    if (copyHealth) {
+      if (!copyCountBannerTexture) {
+        copyCountBannerTexture = createCopyCountBannerTexture(anisotropy);
+        copyCountBannerMat.map = copyCountBannerTexture.texture;
+        copyCountBannerMat.needsUpdate = true;
+      }
+      const copyKey = `${copyHealth.healthyCopies}/${copyHealth.size}|${copyHealth.severity}|${copyHealth.headline}|${copyHealth.detail}`;
+      if (lastCopyCountBannerKey !== copyKey) {
+        lastCopyCountBannerKey = copyKey;
+        drawCopyCountBanner(copyCountBannerTexture, copyHealth);
+      }
+      copyCountBannerMesh.visible = true;
+      const pulseScale =
+        copyHealth.severity === "blocked"
+          ? 1 + 0.025 * (0.5 + 0.5 * Math.sin(realTime * 6.5))
+          : 1;
+      copyCountBannerMesh.scale.set(pulseScale, pulseScale, 1);
+      copyCountBannerMesh.position.set(
+        hudPlacements.clusterCenterX,
+        hudPlacements.copyBannerY,
+        SERVER_FRONT_Z + 0.16,
+      );
+    } else {
+      copyCountBannerMesh.visible = false;
+    }
+
+    if (nooutFlags?.clusterNoout) {
+      if (!nooutBannerTexture) {
+        nooutBannerTexture = createNooutBannerTexture(anisotropy);
+        nooutBannerMat.map = nooutBannerTexture.texture;
+        nooutBannerMat.needsUpdate = true;
+      }
+      const nooutKey = nooutFlags.clusterFlags.join("|");
+      if (lastNooutBannerKey !== nooutKey) {
+        lastNooutBannerKey = nooutKey;
+        drawNooutBanner(nooutBannerTexture, nooutFlags.clusterFlags);
+      }
+      nooutBannerMesh.visible = true;
+      nooutBannerMesh.position.set(
+        hudPlacements.clusterCenterX,
+        copyHealth ? hudPlacements.nooutBannerY : hudPlacements.copyBannerY,
+        SERVER_FRONT_Z + 0.16,
+      );
+    } else {
+      nooutBannerMesh.visible = false;
+    }
+  }
+
   function checkAutoFollow(): void {
     if (!autoFollow || !currentSnapshot || !currentLayout) return;
 
-    const candidate = pickAutoFollowNodeId(
+    const nodeCandidate = pickAutoFollowNodeId(
       currentSnapshot.nodes,
       anim.getRecentActiveNodes(),
       followedNodeId,
     );
+    const candidate =
+      nodeCandidate ??
+      (currentSnapshot.storage
+        ? storageTracker.pickStorageAutoFollowNodeId(currentSnapshot, followedNodeId)
+        : null);
 
     const activeMoves = candidate ? anim.getActiveMovesForNode(candidate) : [];
     const groupCarries = candidate
@@ -4214,6 +5056,8 @@ export function createScene(
             hasOperationLog: Boolean(currentSnapshot.operationLog),
             hasCommandLog: hasCommandOperationLog(currentSnapshot),
             hasGuestVms: hasGuestVmWorkloads(currentSnapshot),
+            storageServerIds: getStorageServerIds(currentSnapshot),
+            storageBannerTopY: storageHudPlacementsCache?.topExtentY,
           },
         );
         startCameraTween(framing, 0.85, true);
@@ -4257,6 +5101,7 @@ export function createScene(
     );
     guestVmTracker.step(dt);
     networkTracker.step(dt);
+    storageTracker.step(dt);
     renderedPodsCache = pods;
 
     if (currentSnapshot) {
@@ -4268,6 +5113,7 @@ export function createScene(
     renderGuestVms(currentSnapshot, dt);
     renderTrustLinks();
     renderNetworkOverlay();
+    renderStorageVisuals(currentSnapshot);
     renderVipFlags(currentSnapshot);
     renderZoneModeBanner(currentSnapshot);
     renderDissolveEffects(dissolvingPods, dissolvingLabels);
@@ -4291,13 +5137,14 @@ export function createScene(
           anim.reset();
           guestVmTracker.reset();
           networkTracker.reset();
+          storageTracker.reset();
           hasFramedInitial = false;
         }
         buildTopology(snapshot);
       }
 
       if (!networkOverlayExplicit) {
-        networkOverlayOn = Boolean(snapshot.network);
+        networkOverlayOn = Boolean(snapshot.network || snapshot.storage);
       }
 
       const vmTopoKey = computeVmTopologyKey(snapshot);
@@ -4323,9 +5170,13 @@ export function createScene(
         );
         guestVmTracker.syncSnapshot(snapshot);
         networkTracker.syncSnapshot(snapshot, currentLayout);
+        storageTracker.syncSnapshot(snapshot);
+        refreshNetworkLinksCache(snapshot);
+        refreshStorageCaches(snapshot);
 
         const hasCmdLog = hasCommandOperationLog(snapshot);
         const hasGuestVms = hasGuestVmWorkloads(snapshot);
+        const storageServerIds = getStorageServerIds(snapshot);
         if (!hasFramedInitial) {
           hasFramedInitial = true;
           framedWithCommandLog = hasCmdLog;
@@ -4339,6 +5190,8 @@ export function createScene(
               hasOperationLog: Boolean(snapshot.operationLog),
               hasCommandLog: hasCmdLog,
               hasGuestVms,
+              storageServerIds,
+              storageBannerTopY: storageHudPlacementsCache?.topExtentY,
             },
           );
           camera.position.copy(framing.position);
@@ -4361,6 +5214,8 @@ export function createScene(
               hasOperationLog: Boolean(snapshot.operationLog),
               hasCommandLog: true,
               hasGuestVms,
+              storageServerIds,
+              storageBannerTopY: storageHudPlacementsCache?.topExtentY,
             },
           );
           camera.position.copy(framing.position);
@@ -4371,7 +5226,7 @@ export function createScene(
 
       updatePendingVisuals(snapshot);
       refreshTrustLinksCache(snapshot);
-      refreshNetworkLinksCache(snapshot);
+      renderStorageVisuals(snapshot);
       applyServerStates(snapshot);
       applyVmStates(snapshot);
       applyNetworkDevices(snapshot);
@@ -4387,6 +5242,7 @@ export function createScene(
       if (disposed) return;
       anim.handleEvents(events, currentSnapshot, currentLayout, currentVmLayout);
       networkTracker.handleEvents(events, currentLayout);
+      storageTracker.handleEvents(events, currentSnapshot);
       for (const ev of events) {
         if (ev.type === "drain-blocked") {
           guestVmTracker.recordDrainBlocked(ev.nodeId, ev.workloadId);
@@ -4422,6 +5278,8 @@ export function createScene(
           hasOperationLog: Boolean(currentSnapshot.operationLog),
           hasCommandLog: hasCommandOperationLog(currentSnapshot),
           hasGuestVms: hasGuestVmWorkloads(currentSnapshot),
+          storageServerIds: getStorageServerIds(currentSnapshot),
+          storageBannerTopY: storageHudPlacementsCache?.topExtentY,
         },
       );
       const durations = computeVisualDurations(playbackSpeed);
@@ -4435,11 +5293,16 @@ export function createScene(
       if (on) {
         followOffMarkerNodeId = null;
         if (currentSnapshot && currentLayout) {
-          const candidate = pickAutoFollowNodeId(
+          const nodeCandidate = pickAutoFollowNodeId(
             currentSnapshot.nodes,
             anim.getRecentActiveNodes(),
             null,
           );
+          const candidate =
+            nodeCandidate ??
+            (currentSnapshot.storage
+              ? storageTracker.pickStorageAutoFollowNodeId(currentSnapshot, null)
+              : null);
           followedNodeId = candidate;
           if (candidate) {
             const activeMoves = anim.getActiveMovesForNode(candidate);
@@ -4484,6 +5347,7 @@ export function createScene(
       anim.setPlaybackSpeed(playbackSpeed);
       guestVmTracker.setPlaybackSpeed(playbackSpeed);
       networkTracker.setPlaybackSpeed(playbackSpeed);
+      storageTracker.setPlaybackSpeed(playbackSpeed);
     },
 
     dispose(): void {
@@ -4515,6 +5379,7 @@ export function createScene(
       downLinkMarkerTex.dispose();
       podTex.dispose();
       unreachablePodTex.dispose();
+      frozenPodTex.dispose();
       writingOsTagTex.dispose();
       updatingTagTex.dispose();
       postTagTex.dispose();
@@ -4561,6 +5426,25 @@ export function createScene(
       terminatingCageGeo.dispose();
       terminatingCageMat.dispose();
       terminatingCageMesh.dispose();
+      frozenPodMat.dispose();
+      frozenPodMesh.dispose();
+      frozenCageMat.dispose();
+      frozenCageMesh.dispose();
+
+      storageUnitBoxGeo.dispose();
+      storageUnitPlaneGeo.dispose();
+      storageBayHitMat.dispose();
+      storageRecoveryPathMat.dispose();
+      storageRecoveryBeadMat.dispose();
+      storageRecoveryPathMesh.dispose();
+      storageRecoveryBeadMesh.dispose();
+      copyCountBannerGeo.dispose();
+      copyCountBannerMat.dispose();
+      copyCountBannerTexture?.texture.dispose();
+      nooutBannerGeo.dispose();
+      nooutBannerMat.dispose();
+      nooutBannerTexture?.texture.dispose();
+      rackStoragePillGeo.dispose();
 
       networkCableGeo.dispose();
       networkBeadGeo.dispose();
@@ -5376,6 +6260,34 @@ function createServerVisual(
   group.add(taintBadgeMesh);
   disposables.push(taintBadgeGeo, taintBadgeMat);
 
+  // Storage drain-blocked lock badge above nameplate (lazy texture, only when snapshot.storage is set)
+  const drainLockGeo = new THREE.PlaneGeometry(1.04, 0.22);
+  const drainLockMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+  });
+  const drainLockMesh = new THREE.Mesh(drainLockGeo, drainLockMat);
+  drainLockMesh.position.set(0.42, sp.chassisHeight * 0.5 + 0.115, sp.frontZ + 0.074);
+  drainLockMesh.renderOrder = 23;
+  drainLockMesh.visible = false;
+  group.add(drainLockMesh);
+  disposables.push(drainLockGeo, drainLockMat);
+
+  // Storage I/O-blocked shelf badge (lazy texture, only when workload.storageBlocked is true)
+  const ioBlockedGeo = new THREE.PlaneGeometry(1.36, 0.232);
+  const ioBlockedMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+  });
+  const ioBlockedMesh = new THREE.Mesh(ioBlockedGeo, ioBlockedMat);
+  ioBlockedMesh.position.set(
+    0,
+    sp.shelfCenterY - sp.centerY - 0.105,
+    sp.shelfCenterZ + POD_SHELF_DEPTH * 0.5 + 0.032,
+  );
+  ioBlockedMesh.renderOrder = 20;
+  ioBlockedMesh.visible = false;
+  group.add(ioBlockedMesh);
+  disposables.push(ioBlockedGeo, ioBlockedMat);
+
   // Status micro-tag (POST / REBOOTING / STARTING / POWER OFF / BMC POWER-ON / JOINING)
   const statusGeo = new THREE.PlaneGeometry(0.48, 0.12);
   const statusTagMat = new THREE.MeshBasicMaterial({
@@ -5500,6 +6412,7 @@ function createServerVisual(
     placement: sp,
     group,
     chassisMat,
+    driveLedMesh: driveLed,
     driveLedMat,
     plateMat,
     plateMesh,
@@ -5543,6 +6456,14 @@ function createServerVisual(
     taintBadgeMat,
     taintBadgeTexture: null,
     lastTaintBadgeKey: "",
+    drainLockMesh,
+    drainLockMat,
+    drainLockTexture: null,
+    lastDrainLockKey: "",
+    ioBlockedMesh,
+    ioBlockedMat,
+    ioBlockedTexture: null,
+    lastIoBlockedKey: "",
     shelfGroup,
     shelfEdgeMat,
     hitMesh,

@@ -24,6 +24,13 @@ import {
   type TimerStripTone,
   type ZoneModeBannerInfo,
 } from "./network";
+import {
+  STORAGE_COLORS,
+  type DrainBlockLockInfo,
+  type RackStorageSummary,
+  type ResolvedDiskBay,
+  type StorageCopyHealth,
+} from "./storage";
 
 function makeCanvas(width: number, height: number): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
@@ -2848,6 +2855,579 @@ export function drawZoneModeBanner(
   ctx.fillStyle = "#ddd6fe";
   ctx.font = "700 34px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
   ctx.fillText(info.detail, 130, 108, w - 154);
+
+  texture.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------------------
+// Lesson 8: Storage (drive bays, frozen pods, copy count, noout, drain lock)
+// ---------------------------------------------------------------------------
+
+export function createDiskBayTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(256, 208);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawDiskBay(
+  target: DynamicCanvasTexture,
+  bay: ResolvedDiskBay,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  if (bay.health === "removed") {
+    // Deep empty bay recess with subtle backplane connector pins and EMPTY tag
+    ctx.fillStyle = "#06090f";
+    roundRect(ctx, 4, 4, w - 8, h - 8, 12);
+    ctx.fill();
+
+    ctx.strokeStyle = "#263245";
+    ctx.lineWidth = 6;
+    ctx.stroke();
+
+    // Inner recessed rail bevels
+    ctx.fillStyle = "#0c121e";
+    ctx.fillRect(14, 14, w - 28, 14);
+    ctx.fillRect(14, h - 28, w - 28, 14);
+
+    // Subtle backplane connector silhouette
+    ctx.fillStyle = "#182234";
+    roundRect(ctx, 44, h * 0.42, w - 88, 22, 4);
+    ctx.fill();
+    ctx.fillStyle = "#334155";
+    for (let px = 56; px < w - 58; px += 16) {
+      ctx.fillRect(px, h * 0.42 + 6, 8, 10);
+    }
+
+    ctx.fillStyle = "#64748b";
+    ctx.font = "900 38px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("EMPTY", w * 0.5, h * 0.27, w - 32);
+
+    ctx.fillStyle = "#475569";
+    ctx.font = "800 28px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillText(`bay ${bay.disk.bay}`, w * 0.5, h * 0.78, w - 32);
+
+    texture.needsUpdate = true;
+    return;
+  }
+
+  const isFailed = bay.health === "failed";
+  const isNew = bay.health === "new";
+  const isDegradedOk = bay.health === "ok" && (!bay.osdUp || !bay.osdIn);
+
+  // Carrier face background
+  const bg = isFailed
+    ? "#2a0c10"
+    : isNew
+      ? "#0b2236"
+      : isDegradedOk
+        ? "#221a0b"
+        : "#1d2738";
+  const border = isFailed
+    ? STORAGE_COLORS.diskFailedAlert
+    : isNew
+      ? STORAGE_COLORS.diskNew
+      : isDegradedOk
+        ? STORAGE_COLORS.diskOkDegraded
+        : bay.fillLevel === "full"
+          ? STORAGE_COLORS.fillFull
+          : bay.fillLevel === "backfillfull"
+            ? STORAGE_COLORS.fillBackfillfull
+            : bay.fillLevel === "nearfull"
+              ? STORAGE_COLORS.fillNearfull
+              : "#475569";
+
+  ctx.fillStyle = bg;
+  roundRect(ctx, 4, 4, w - 8, h - 8, 12);
+  ctx.fill();
+
+  ctx.strokeStyle = border;
+  ctx.lineWidth = isFailed || isNew ? 8 : 5;
+  ctx.stroke();
+
+  // Metallic hot-swap latch bar on right edge
+  ctx.fillStyle = isFailed
+    ? "#7f1d1d"
+    : isNew
+      ? "#0284c7"
+      : "#475569";
+  roundRect(ctx, w - 30, 18, 16, h - 76, 6);
+  ctx.fill();
+
+  // Subtle top vent perforation dots
+  ctx.fillStyle = "rgba(7, 11, 18, 0.55)";
+  for (let vx = 62; vx <= w - 48; vx += 22) {
+    ctx.fillRect(vx, 18, 12, 8);
+  }
+
+  // Reserve top-left socket (14..52, 16..52) for the 3D animated status LED bead
+  ctx.fillStyle = "#080d16";
+  roundRect(ctx, 14, 14, 38, 38, 8);
+  ctx.fill();
+  ctx.strokeStyle = "#334155";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  // Primary OSD / Bay label
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = isFailed ? "#fecaca" : isNew ? "#e0f2fe" : "#f8fafc";
+  ctx.font = "900 44px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillText(bay.label, 60, 56, w - 98);
+
+  // Secondary state / % line (never color alone!)
+  const pct = Math.round(bay.usedFraction * 100);
+  let statusLine = `${pct}%`;
+  let statusColor = "#cbd5e1";
+  if (isFailed) {
+    statusLine = "✕ FAIL";
+    statusColor = "#fde047";
+  } else if (isNew) {
+    statusLine = "+ NEW";
+    statusColor = "#7dd3fc";
+  } else if (!bay.osdUp && !bay.osdIn) {
+    statusLine = `OUT · ${pct}%`;
+    statusColor = "#fbbf24";
+  } else if (!bay.osdUp) {
+    statusLine = `DOWN · ${pct}%`;
+    statusColor = "#fbbf24";
+  } else if (!bay.osdIn) {
+    statusLine = `OUT · ${pct}%`;
+    statusColor = "#fbbf24";
+  } else if (bay.fillLevel === "full") {
+    statusLine = `FULL ${pct}%`;
+    statusColor = "#fecaca";
+  } else if (bay.fillLevel === "backfillfull") {
+    statusLine = `HI ${pct}%`;
+    statusColor = "#fed7aa";
+  } else if (bay.fillLevel === "nearfull") {
+    statusLine = `WARN ${pct}%`;
+    statusColor = "#fde68a";
+  }
+
+  ctx.fillStyle = statusColor;
+  ctx.font = "800 36px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillText(statusLine, 18, 108, w - 54);
+
+  // Fill bar at bottom with 75 / 80 / 85% threshold ticks
+  const barX = 16;
+  const barY = h - 54;
+  const barW = w - 32;
+  const barH = 36;
+
+  ctx.fillStyle = "#070b13";
+  roundRect(ctx, barX, barY, barW, barH, 8);
+  ctx.fill();
+
+  const clampedFill = Math.max(0, Math.min(1, bay.usedFraction));
+  if (clampedFill > 0.005 && !isNew) {
+    const fillW = Math.max(8, Math.round((barW - 6) * clampedFill));
+    ctx.fillStyle = bay.fillColorHex;
+    roundRect(ctx, barX + 3, barY + 3, fillW, barH - 6, 5);
+    ctx.fill();
+  }
+
+  // Threshold ticks (nearfull / backfillfull / full)
+  const ticks: { frac: number; color: string }[] = [
+    { frac: bay.ratios.nearfull, color: "#fde68a" },
+    { frac: bay.ratios.backfillfull, color: "#fdba74" },
+    { frac: bay.ratios.full, color: "#fca5a5" },
+  ];
+  for (const tick of ticks) {
+    const tx = barX + 3 + Math.round((barW - 6) * Math.max(0.05, Math.min(0.98, tick.frac)));
+    ctx.fillStyle = tick.color;
+    ctx.fillRect(tx - 1, barY + 1, 3, barH - 2);
+  }
+
+  ctx.strokeStyle = "#334155";
+  ctx.lineWidth = 3;
+  roundRect(ctx, barX, barY, barW, barH, 8);
+  ctx.stroke();
+
+  texture.needsUpdate = true;
+}
+
+export function createFrozenPodTexture(anisotropy: number): THREE.CanvasTexture {
+  const canvas = makeCanvas(128, 128);
+  const ctx = canvas.getContext("2d")!;
+
+  // Frosted pale icy base
+  ctx.fillStyle = "#dbeafe";
+  ctx.fillRect(0, 0, 128, 128);
+
+  // Subtle crystalline diagonal frost lines
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+  ctx.lineWidth = 6;
+  for (let i = -128; i < 256; i += 28) {
+    ctx.beginPath();
+    ctx.moveTo(i, 0);
+    ctx.lineTo(i + 128, 128);
+    ctx.stroke();
+  }
+
+  // Crisp icy outer border
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 10;
+  ctx.strokeRect(5, 5, 118, 118);
+
+  // Dark center circle with high-contrast pause glyph "||"
+  ctx.fillStyle = "rgba(8, 22, 42, 0.94)";
+  ctx.beginPath();
+  ctx.arc(64, 64, 36, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#7dd3fc";
+  ctx.lineWidth = 5;
+  ctx.stroke();
+
+  ctx.fillStyle = "#f0f9ff";
+  roundRect(ctx, 47, 44, 12, 40, 3);
+  ctx.fill();
+  roundRect(ctx, 69, 44, 12, 40, 3);
+  ctx.fill();
+
+  return finalizeTexture(canvas, anisotropy);
+}
+
+export function createIoBlockedBadgeTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(560, 96);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawIoBlockedBadge(
+  target: DynamicCanvasTexture,
+  workloadNames: readonly string[],
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.fillStyle = STORAGE_COLORS.frozenBadgeBg;
+  roundRect(ctx, 3, 3, w - 6, h - 6, 14);
+  ctx.fill();
+
+  ctx.strokeStyle = STORAGE_COLORS.frozenBorder;
+  ctx.lineWidth = 6;
+  ctx.stroke();
+
+  // Pause badge icon on left
+  ctx.fillStyle = STORAGE_COLORS.copyBlocked;
+  roundRect(ctx, 14, 14, 68, h - 28, 10);
+  ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(32, 28, 11, h - 56);
+  ctx.fillRect(52, 28, 11, h - 56);
+
+  const names = workloadNames.join(", ");
+  const text = names ? `I/O BLOCKED · ${names}` : "I/O BLOCKED";
+  ctx.fillStyle = "#e0f2fe";
+  ctx.font = "900 38px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, 96, h * 0.52, w - 114);
+
+  texture.needsUpdate = true;
+}
+
+export function createDrainLockBadgeTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(560, 128);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawDrainLockBadge(
+  target: DynamicCanvasTexture,
+  lock: DrainBlockLockInfo,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.fillStyle = STORAGE_COLORS.lockBg;
+  roundRect(ctx, 4, 4, w - 8, h - 8, 18);
+  ctx.fill();
+
+  ctx.strokeStyle = STORAGE_COLORS.lockBorder;
+  ctx.lineWidth = 7;
+  ctx.stroke();
+
+  // Crisp padlock icon on left
+  const lx = 58;
+  const ly = 68;
+  ctx.strokeStyle = "#fde047";
+  ctx.lineWidth = 9;
+  ctx.beginPath();
+  ctx.arc(lx, ly - 18, 18, Math.PI, 0, false);
+  ctx.stroke();
+  ctx.fillStyle = "#f59e0b";
+  roundRect(ctx, lx - 26, ly - 16, 52, 42, 8);
+  ctx.fill();
+  ctx.fillStyle = "#2e0d14";
+  ctx.beginPath();
+  ctx.arc(lx, ly + 1, 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillRect(lx - 3, ly + 4, 6, 14);
+
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = STORAGE_COLORS.lockText;
+  ctx.font = "900 42px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillText("DRAIN BLOCKED", 104, 44, w - 124);
+
+  ctx.fillStyle = "#fed7aa";
+  ctx.font = "800 32px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+  ctx.fillText(lock.pdbLabel, 104, 92, w - 124);
+
+  texture.needsUpdate = true;
+}
+
+export function createNooutBannerTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(560, 112);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawNooutBanner(
+  target: DynamicCanvasTexture,
+  flags: readonly string[],
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.fillStyle = STORAGE_COLORS.nooutBg;
+  roundRect(ctx, 4, 4, w - 8, h - 8, 16);
+  ctx.fill();
+
+  ctx.strokeStyle = STORAGE_COLORS.nooutBorder;
+  ctx.lineWidth = 7;
+  ctx.stroke();
+
+  // Tag / pin badge on left
+  ctx.fillStyle = STORAGE_COLORS.nooutBorder;
+  roundRect(ctx, 18, 22, 136, h - 44, 10);
+  ctx.fill();
+  ctx.fillStyle = "#1c1203";
+  ctx.font = "900 36px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("NOOUT", 86, h * 0.52);
+
+  const extra = flags.filter((f) => f.toLowerCase() !== "noout");
+  const subtitle =
+    extra.length > 0
+      ? `cluster · ${extra.join(", ")}`
+      : "auto-out paused (cluster)";
+
+  ctx.fillStyle = STORAGE_COLORS.nooutText;
+  ctx.font = "800 36px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText(subtitle, 172, h * 0.52, w - 190);
+
+  texture.needsUpdate = true;
+}
+
+export function createCopyCountBannerTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(960, 160);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawCopyCountBanner(
+  target: DynamicCanvasTexture,
+  info: StorageCopyHealth,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const bg =
+    info.severity === "blocked"
+      ? "#310a10"
+      : info.severity === "degraded"
+        ? "#241906"
+        : "#0a2018";
+
+  ctx.fillStyle = bg;
+  roundRect(ctx, 5, 5, w - 10, h - 10, 22);
+  ctx.fill();
+
+  ctx.strokeStyle = info.accentHex;
+  ctx.lineWidth = 8;
+  ctx.stroke();
+
+  // Replica copy rings/chips on the left (one per configured copy, e.g. 3 rings)
+  const slots = Math.max(1, Math.min(4, info.size));
+  const ringR = 28;
+  const ringSpacing = 68;
+  const startX = 56;
+  const cy = h * 0.5;
+
+  for (let i = 0; i < slots; i++) {
+    const cx = startX + i * ringSpacing;
+    const isPresent = i < info.healthyCopies;
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+    if (isPresent) {
+      ctx.fillStyle =
+        info.severity === "blocked"
+          ? "#991b1b"
+          : info.severity === "degraded"
+            ? "#92400e"
+            : "#14532d";
+      ctx.fill();
+      ctx.strokeStyle = info.accentHex;
+      ctx.lineWidth = 6;
+      ctx.stroke();
+
+      // Checkmark or warning inside present copy
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "900 34px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(info.severity === "blocked" ? "!" : "✓", cx, cy + 2);
+    } else {
+      ctx.fillStyle = "#0b111c";
+      ctx.fill();
+      ctx.strokeStyle = "#64748b";
+      ctx.lineWidth = 5;
+      ctx.stroke();
+
+      ctx.fillStyle = "#f87171";
+      ctx.font = "900 32px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("✕", cx, cy + 2);
+    }
+  }
+
+  const textX = startX + slots * ringSpacing + 8;
+  const maxTextW = w - textX - 24;
+
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle =
+    info.severity === "blocked"
+      ? "#fee2e2"
+      : info.severity === "degraded"
+        ? "#fef3c7"
+        : "#dcfce7";
+  ctx.font = "900 48px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillText(info.headline, textX, 58, maxTextW);
+
+  ctx.fillStyle = "#cbd5e1";
+  ctx.font = "700 32px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillText(info.detail, textX, 114, maxTextW);
+
+  texture.needsUpdate = true;
+}
+
+export function createRackStoragePillTexture(anisotropy: number): DynamicCanvasTexture {
+  const canvas = makeCanvas(560, 88);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+export function drawRackStoragePill(
+  target: DynamicCanvasTexture,
+  summary: RackStorageSummary,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const bg =
+    summary.status === "offline"
+      ? "#310a10"
+      : summary.hasNoout
+        ? "#261804"
+        : summary.status === "degraded"
+          ? "#211807"
+          : "#0c1f1a";
+
+  ctx.fillStyle = bg;
+  roundRect(ctx, 3, 3, w - 6, h - 6, 14);
+  ctx.fill();
+
+  ctx.strokeStyle = summary.accentHex;
+  ctx.lineWidth = 6;
+  ctx.stroke();
+
+  // Status glyph on left (● healthy / ◐ degraded / ✕ offline)
+  const glyph =
+    summary.status === "offline"
+      ? "✕"
+      : summary.status === "degraded"
+        ? "!"
+        : "✓";
+
+  ctx.fillStyle = summary.accentHex;
+  ctx.beginPath();
+  ctx.arc(38, h * 0.5, 22, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = "#080d16";
+  ctx.font = "900 32px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(glyph, 38, h * 0.52);
+
+  const osdText = `${summary.upOsds}/${summary.totalOsds} OSDs`;
+  ctx.fillStyle = "#f8fafc";
+  ctx.font = "900 38px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText(osdText, 76, h * 0.52, summary.hasNoout ? 245 : w - 96);
+
+  if (summary.hasNoout) {
+    // High-contrast NOOUT tag pill on right side of rack badge
+    const pillW = 196;
+    const pillX = w - pillW - 14;
+    ctx.fillStyle = STORAGE_COLORS.nooutBorder;
+    roundRect(ctx, pillX, 14, pillW, h - 28, 10);
+    ctx.fill();
+
+    ctx.fillStyle = "#1c1203";
+    ctx.font = "900 34px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("NOOUT", pillX + pillW * 0.5, h * 0.52, pillW - 12);
+  } else if (
+    summary.maxFillLevel === "nearfull" ||
+    summary.maxFillLevel === "backfillfull" ||
+    summary.maxFillLevel === "full"
+  ) {
+    const pct = Math.round(summary.maxUsedFraction * 100);
+    ctx.fillStyle =
+      summary.maxFillLevel === "full"
+        ? "#fca5a5"
+        : summary.maxFillLevel === "backfillfull"
+          ? "#fdba74"
+          : "#fde68a";
+    ctx.font = "800 34px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(`max ${pct}%`, w - 20, h * 0.52, 180);
+  }
 
   texture.needsUpdate = true;
 }

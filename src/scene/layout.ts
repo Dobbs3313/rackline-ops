@@ -1334,6 +1334,8 @@ export interface CameraFramingOptions {
   hasOperationLog?: boolean;
   hasCommandLog?: boolean;
   hasGuestVms?: boolean;
+  storageServerIds?: readonly Id[];
+  storageBannerTopY?: number;
   insets?: SafeViewportInsets;
 }
 
@@ -1547,9 +1549,16 @@ export function computePresetCameraFraming(
   const hasVms = Boolean(resolvedVmLayout && resolvedVmLayout.vms.length > 0);
   const hasGuestVms = Boolean(options?.hasGuestVms);
   const hasCommandLog = Boolean(options?.hasCommandLog);
+  const hasStorage = Boolean(
+    options?.storageServerIds && options.storageServerIds.length > 0,
+  );
+  // Storage lessons include a compact terminal + caption + controls bottom dock (~50% height)
+  // alongside left Storage & right Nodes/Workloads panels. Keep Lessons 1-7 insets unchanged.
   const insets =
     options?.insets ??
-    getDefaultSafeInsets(options?.hasOperationLog ?? hasVms, hasCommandLog);
+    (hasStorage
+      ? { left: 0.215, right: 0.225, top: 0.068, bottom: 0.515 }
+      : getDefaultSafeInsets(options?.hasOperationLog ?? hasVms, hasCommandLog));
 
   if (preset === "room" || layout.racks.length === 0) {
     const box = buildRoomBoundingBox(layout, resolvedVmLayout);
@@ -1621,6 +1630,93 @@ export function computePresetCameraFraming(
       }
     }
     return frameBoxInSafeViewport(box, aspect, insets, 2, 10, 1.06);
+  }
+
+  if (preset === "storage") {
+    const rackHalfW = RACK_WIDTH * 0.5;
+    const storageServers: ServerPlacement[] = [];
+    const seenIds = new Set<Id>();
+
+    if (options?.storageServerIds && options.storageServerIds.length > 0) {
+      for (const sid of options.storageServerIds) {
+        const sp = layout.serverById.get(sid);
+        if (sp && !seenIds.has(sp.server.id)) {
+          seenIds.add(sp.server.id);
+          storageServers.push(sp);
+        }
+      }
+    }
+
+    if (storageServers.length === 0) {
+      for (const node of nodes) {
+        if (node.role !== "worker" && node.role !== "infra") continue;
+        const sp = layout.serverById.get(node.hostServerId ?? node.id);
+        if (sp && !seenIds.has(sp.server.id)) {
+          seenIds.add(sp.server.id);
+          storageServers.push(sp);
+        }
+      }
+    }
+
+    if (storageServers.length === 0) {
+      for (const sp of layout.servers) {
+        const r = layout.rackById.get(sp.rackId);
+        if (r?.rack.kind !== "network") {
+          storageServers.push(sp);
+        }
+      }
+    }
+
+    if (storageServers.length === 0) {
+      return frameBoxInSafeViewport(buildRoomBoundingBox(layout, resolvedVmLayout), aspect, insets, 4, 7, 1.04);
+    }
+
+    const storageRackIds = new Set(storageServers.map((s) => s.rackId));
+    const box = new THREE.Box3();
+    let maxStorageTopY = -Infinity;
+    for (const sp of storageServers) {
+      maxStorageTopY = Math.max(maxStorageTopY, sp.topY);
+      const bottomY = sp.shelfCenterY - POD_SHELF_THICKNESS * 0.5 - 0.18;
+      box.expandByPoint(
+        new THREE.Vector3(sp.centerX - rackHalfW, bottomY, -RACK_DEPTH * 0.25),
+      );
+      box.expandByPoint(
+        new THREE.Vector3(
+          sp.centerX + rackHalfW,
+          sp.topY + 0.36,
+          POD_SHELF_Z + POD_SHELF_DEPTH * 0.45,
+        ),
+      );
+    }
+
+    // Include headroom for rack storage pills, copy-count banner, and cluster NOOUT banner
+    let minSwitchBottomY = Infinity;
+    for (const nd of layout.networkDevices) {
+      if (storageRackIds.has(nd.rackId)) {
+        minSwitchBottomY = Math.min(minSwitchBottomY, nd.bottomY);
+      }
+    }
+    const defaultTopY = Number.isFinite(minSwitchBottomY)
+      ? Math.min(minSwitchBottomY - 0.14, maxStorageTopY + 1.85)
+      : maxStorageTopY + 1.85;
+    const hudTopY = Math.max(
+      maxStorageTopY + 1.15,
+      options?.storageBannerTopY ?? defaultTopY,
+    );
+
+    for (const rackId of storageRackIds) {
+      const rp = layout.rackById.get(rackId);
+      if (!rp) continue;
+      const headroomTop = Math.min(rp.totalHeight, hudTopY);
+      box.expandByPoint(
+        new THREE.Vector3(rp.centerX - rackHalfW, headroomTop, SERVER_FRONT_Z + 0.25),
+      );
+      box.expandByPoint(
+        new THREE.Vector3(rp.centerX + rackHalfW, headroomTop, SERVER_FRONT_Z + 0.25),
+      );
+    }
+
+    return frameBoxInSafeViewport(box, aspect, insets, -2, 5, 1.06);
   }
 
   const targetRoles =
@@ -1804,6 +1900,11 @@ export function computeNodeFollowFraming(
     ),
   );
 
+  if (options?.storageServerIds && options.storageServerIds.length > 0) {
+    const insets = options.insets ?? { left: 0.215, right: 0.225, top: 0.068, bottom: 0.515 };
+    return frameBoxInSafeViewport(box, aspect, insets, 4, 5, 1.12);
+  }
+
   if (options?.hasCommandLog) {
     const insets = options.insets ?? getDefaultSafeInsets(true, true);
     return frameBoxInSafeViewport(box, aspect, insets, 6, 6, 1.12);
@@ -1832,11 +1933,17 @@ export function computeAutoFollowFraming(
   const resolvedHasOpLog = options?.hasOperationLog ?? Boolean(snapshot.operationLog);
   const resolvedHasGuestVms =
     options?.hasGuestVms ?? snapshot.workloads.some((w) => Boolean(w.vm));
+  const resolvedStorageServerIds =
+    options?.storageServerIds ??
+    (snapshot.datacenter.disks && snapshot.datacenter.disks.length > 0
+      ? [...new Set(snapshot.datacenter.disks.map((d) => d.serverId))]
+      : undefined);
   const resolvedOptions: CameraFramingOptions = {
     ...options,
     hasOperationLog: resolvedHasOpLog,
     hasCommandLog: resolvedHasCmdLog,
     hasGuestVms: resolvedHasGuestVms,
+    storageServerIds: resolvedStorageServerIds,
   };
   if (!vm || !groupCarriesInstances || activeMoves.length === 0) {
     return computeNodeFollowFraming(nodeId, layout, aspect, vmLayout, resolvedOptions);
