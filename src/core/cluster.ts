@@ -349,7 +349,17 @@ export function clonePods(pods: readonly InternalPod[]): PodState[] {
 }
 
 export function cloneNodes(nodes: readonly NodeState[]): NodeState[] {
-  return nodes.map((n) => ({ ...n }));
+  return nodes.map((n) => ({
+    ...n,
+    ...(n.trust
+      ? {
+          trust: {
+            trusts: [...n.trust.trusts],
+            ...(n.trust.leafSignedBy !== undefined ? { leafSignedBy: n.trust.leafSignedBy } : {}),
+          },
+        }
+      : {}),
+  }));
 }
 
 export function cloneWorkloads(workloads: readonly WorkloadState[]): WorkloadState[] {
