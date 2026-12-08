@@ -3,34 +3,15 @@ import { STATUS_COLORS } from "../../core/contracts";
 export type PlatformFamily = "openshift" | "cloudfoundry" | "kubernetes" | "generic";
 
 export interface PlatformPalette {
-  family: PlatformFamily;
-  label: string;
-  motifDescription: string;
-  bgTop: string;
-  bgBottom: string;
-  glow: string;
-  glowSecondary: string;
-  grid: string;
-  accent: string;
-  accentSoft: string;
-  rackTop: string;
-  rackLeft: string;
-  rackRight: string;
-  rackStroke: string;
-  bayFill: string;
+  family: PlatformFamily; label: string; motifDescription: string;
+  bgTop: string; bgBottom: string; glow: string; glowSecondary: string; grid: string;
+  accent: string; accentSoft: string; rackTop: string; rackLeft: string; rackRight: string; rackStroke: string; bayFill: string;
 }
 
 /** Shared semantic colors aligned with STATUS_COLORS (always paired with geometric cues). */
 export const ART_STATUS = {
-  old: STATUS_COLORS.oldVersion,
-  next: STATUS_COLORS.newVersion,
-  work: STATUS_COLORS.working,
-  fail: STATUS_COLORS.failed,
-  off: STATUS_COLORS.off,
-  cyan: "#67d4f1",
-  idle: "#475569",
-  inkLight: "#e2e8f0",
-  inkMuted: "#94a3b8",
+  old: STATUS_COLORS.oldVersion, next: STATUS_COLORS.newVersion, work: STATUS_COLORS.working, fail: STATUS_COLORS.failed, off: STATUS_COLORS.off,
+  cyan: "#67d4f1", idle: "#475569", inkLight: "#e2e8f0", inkMuted: "#94a3b8",
 } as const;
 
 /** Original platform color families — distinct from vendor brand colors, tuned for dark-mode contrast. */

@@ -267,4 +267,54 @@ describe("catalog model", () => {
     });
     expect(bySearch.map((l) => l.id)).toEqual(["cloudfoundry-cell-failure"]);
   });
+
+  it("exposes an Operations activity chip and filters lesson 10 cleanly", () => {
+    expect(ACTIVITY_CHIPS).toContainEqual({ id: "operations", label: "Operations" });
+    expect(ACTIVITY_LABELS.operations).toBe("Operations");
+
+    const capacityLesson = makeLesson({
+      id: "kubernetes-capacity",
+      title: "When the cluster is full",
+      platformId: "kubernetes",
+      summary: "Kubernetes capacity, scheduling by requests, QoS, eviction, and HPA.",
+      catalog: {
+        platform: "Kubernetes",
+        activity: "operations",
+        level: "Intermediate",
+        minutes: 12,
+        objectives: [],
+        skills: ["Requests & limits", "Scheduling", "HPA"],
+      },
+    });
+    const k8sUpgradeLesson = makeLesson({
+      id: "kubernetes-kubeadm-upgrade",
+      title: "Kubernetes (kubeadm) Upgrade",
+      platformId: "kubernetes",
+      catalog: {
+        platform: "Kubernetes",
+        activity: "upgrade",
+        level: "Intermediate",
+        minutes: 18,
+        objectives: [],
+        skills: [],
+      },
+    });
+
+    const resolved = resolveLessonCatalog(capacityLesson);
+    expect(resolved.activity).toBe("operations");
+    expect(resolved.activityLabel).toBe("Operations");
+    expect(resolved.platform).toBe("Kubernetes");
+
+    const filtered = filterLessons([k8sUpgradeLesson, capacityLesson], {
+      ...createEmptyFilters(),
+      activity: "operations",
+    });
+    expect(filtered.map((l) => l.id)).toEqual(["kubernetes-capacity"]);
+
+    const bySearch = filterLessons([k8sUpgradeLesson, capacityLesson], {
+      ...createEmptyFilters(),
+      query: "operations",
+    });
+    expect(bySearch.map((l) => l.id)).toEqual(["kubernetes-capacity"]);
+  });
 });
