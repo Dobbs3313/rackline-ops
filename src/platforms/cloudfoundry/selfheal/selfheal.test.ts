@@ -317,6 +317,8 @@ describe("Lesson 9: Cloud Foundry self-healing on vSphere", () => {
       1,
       { vsphereHa: true },
     );
+    haSim.advance(10);
+    expect(haSim.snapshot().caption.title).toContain("vSphere HA on");
     runToFinishOrDecision(haSim, 200);
     const haSnap = haSim.snapshot();
     expect(haSnap.finished).toBe(true);
@@ -391,6 +393,13 @@ describe("Lesson 9: Cloud Foundry self-healing on vSphere", () => {
     expect(
       snap.operationLog?.some((l) => l.text.includes("APP/PROC/WEB: Exited with status 1")),
     ).toBe(true);
+
+    // At t = 155 s (crash #5 -> 120 s backoff), caption stays synced with actual crash count & backoff!
+    wt.advance(85);
+    const snap5 = wt.snapshot();
+    expect(snap5.pods.find((p) => p.id === "payments-0")?.crashCount).toBe(5);
+    expect(snap5.caption.title).toContain("crash #5");
+    expect(snap5.caption.title).toContain("120 s");
 
     runToFinishOrDecision(wt, 300);
     expect(wt.snapshot().finished).toBe(true);

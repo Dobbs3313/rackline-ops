@@ -70,6 +70,7 @@ import {
 } from "./commands";
 import {
   cloneSelfHealPods,
+  computeCrashBackoffSeconds,
   DiegoSelfHealEngine,
   recomputeDiegoClusterState,
 } from "./diego";
@@ -1102,7 +1103,13 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
       this.killEsxiHost("esxi-b2", "not responding", "faulted", "red", at, events);
       this.setPhase("host-failed", at, events);
       this.grantGrace("admin-portal", 60);
-      this.setCaption(CF_SELFHEAL_CAPTIONS.s4HostDiedNoHa("esxi-b2"), at, events);
+      this.setCaption(
+        this.vsphereHaEnabled
+          ? CF_SELFHEAL_CAPTIONS.s4HostDiedWithHa("esxi-b2")
+          : CF_SELFHEAL_CAPTIONS.s4HostDiedNoHa("esxi-b2"),
+        at,
+        events,
+      );
     }
 
     // Variant B: vSphere HA ON -> restarts VMs on sibling hosts esxi-b1 / esxi-b3 before HM 60–120 s timeout!
@@ -1387,7 +1394,12 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
       this.appendOutput(at, formatCfAppOutput(payWl, this.diego.getPods(), at));
       this.appendCommand(at, SELFHEAL_COMMANDS.cfEvents("payments"));
       this.appendOutput(at, formatCfEventsOutput("payments", this.diego.getCrashEvents("payments")));
-      this.setCaption(CF_SELFHEAL_CAPTIONS.s6AppBackoffClimbing("payments", 4, 60), at, events);
+      const pay0 = this.diego.getPods().find((p) => p.workloadId === "payments" && p.instanceIndex === 0);
+      const count = pay0?.crashCount ?? 4;
+      const backoff = computeCrashBackoffSeconds(count, this.timings) ?? 60;
+      if (backoff > 0) {
+        this.setCaption(CF_SELFHEAL_CAPTIONS.s6AppBackoffClimbing("payments", count, backoff), at, events);
+      }
     }
 
     if (this.failureInjected && !this.s6DecisionAsked && at >= 160) {
@@ -2176,7 +2188,7 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
     crashCount: number,
     backoff: number | undefined,
     at: number,
-    _events: SimEvent[],
+    events: SimEvent[],
   ): void {
     if (record.instanceIndex === 0) {
       const waitNote =
@@ -2190,6 +2202,18 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
         `${record.appName} #${record.instanceIndex} crashed (#${crashCount}, ${record.exitDescription}) — ${waitNote}.`,
         "warning",
       );
+      if (
+        this.scenarioId === "crashing-app" &&
+        !this.s6RolledBack &&
+        backoff !== undefined &&
+        backoff > 0
+      ) {
+        this.setCaption(
+          CF_SELFHEAL_CAPTIONS.s6AppBackoffClimbing(record.appName, crashCount, backoff),
+          at,
+          events,
+        );
+      }
     }
   }
 

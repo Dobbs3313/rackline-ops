@@ -182,6 +182,15 @@ export const CF_SELFHEAL_CAPTIONS = {
     };
   },
 
+  s4HostDiedWithHa(hostName: string): Caption {
+    return {
+      title: `ESXi host ${hostName} failed (vSphere HA on)`,
+      body:
+        `${hostName} went dark taking 4 VMs with it: diego_cell/4, nats/1, mysql/1, and diego_brain/0. ` +
+        `With vSphere HA enabled (Host Monitoring + Shut down and restart VMs), vSphere detects the failed host and prepares to restart the VMs onto healthy sibling hosts esxi-b1 and esxi-b3.`,
+    };
+  },
+
   s4ResurrectorBlockedDeadHost(hostName: string): Caption {
     return {
       title: `Resurrector blocked — dead host ${hostName}`,
