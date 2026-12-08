@@ -354,6 +354,9 @@ const BASE_STORAGE_CLUSTER: ClusterSpec = {
       controller: "Deployment",
       replicas: 2,
       cpuPerReplica: 2,
+      // The ingress operator gives router-default a PDB with maxUnavailable "50%" (1 of 2 replicas)
+      // (openshift/cluster-ingress-operator release-4.22, desiredRouterPodDisruptionBudget).
+      disruption: { kind: "maxUnavailable", value: 1 },
       colorIndex: 6,
       sloTarget: 0.995,
     },

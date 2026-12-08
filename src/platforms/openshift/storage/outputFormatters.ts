@@ -491,7 +491,8 @@ export function buildHealthChecks(input: HealthCheckBuildInput): {
   }
 
   // Sort strictly by code (facts §4: "checks are sorted by code").
-  checks.sort((a, b) => a.code.localeCompare(b.code));
+  // Ceph keeps checks in a std::map, so they're in byte order: "OSDMAP_FLAGS" sorts before "OSD_DOWN".
+  checks.sort((a, b) => (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
 
   let health: "HEALTH_OK" | "HEALTH_WARN" | "HEALTH_ERR" = "HEALTH_OK";
   if (checks.some((c) => c.severity === "HEALTH_ERR")) {

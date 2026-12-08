@@ -98,7 +98,7 @@ describe("ODF output formatters & verbatim facts compliance", () => {
     expect(health).toBe("HEALTH_WARN");
     // Checks sorted strictly by code!
     const codes = checks.map((c) => c.code);
-    expect(codes).toEqual([...codes].sort((a, b) => a.localeCompare(b)));
+    expect(codes).toEqual([...codes].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
     expect(codes).toContain("OSD_DOWN");
     expect(codes).toContain("OSDMAP_FLAGS");
     expect(codes).toContain("PG_DEGRADED");

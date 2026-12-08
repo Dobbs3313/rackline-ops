@@ -141,6 +141,9 @@ down; Degraded data redundancy: …` (checks joined by `; `).
   C until recovery finishes → an OpenShift update's worker drain in another rack waits (lesson 1's drain retry
   lines; `MCCDrainError` after an hour if it never clears).
 - ODF doc drain command: `oc adm drain <node_name> --force --delete-emptydir-data=true --ignore-daemonsets`.
+- Not ODF, but it matters for drains here: the ingress operator gives `router-default` a PDB with
+  `maxUnavailable` `50%` (2 replicas → 1 at a time; `25%` from 3 replicas) [openshift/cluster-ingress-operator
+  `release-4.22` @ `b90068a5`, `pkg/operator/controller/ingress/poddisruptionbudget.go`].
 
 ## 6. Replacing a failed disk (bare metal, local storage) — [ODF-doc replacing_devices.md §6.1]
 

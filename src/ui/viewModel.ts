@@ -4112,7 +4112,7 @@ export function summarizeStorage(
   }
 
   const checks: StorageHealthCheckViewModel[] = [...storage.checks]
-    .sort((a, b) => a.code.localeCompare(b.code))
+    .sort((a, b) => (a.code < b.code ? -1 : a.code > b.code ? 1 : 0)) // byte order, as Ceph prints them
     .map((c) => {
       const isErr = c.severity === "HEALTH_ERR";
       return {
