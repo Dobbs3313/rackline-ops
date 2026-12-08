@@ -116,6 +116,10 @@ export function buildCoreCluster(spec: ClusterSpec): CoreCluster {
       capacityCpu: m.capacityCpu,
       allocatedCpu: 0,
     };
+    if (m.capacityMemoryGiB !== undefined) {
+      node.capacityMemoryGiB = m.capacityMemoryGiB;
+      node.allocatedMemoryGiB = 0;
+    }
     if (m.hostServerId !== undefined) {
       node.hostServerId = m.hostServerId;
     }
@@ -125,17 +129,26 @@ export function buildCoreCluster(spec: ClusterSpec): CoreCluster {
     return node;
   });
 
-  const workloads: WorkloadState[] = spec.workloads.map((w) => ({
-    id: w.id,
-    name: w.name,
-    kind: w.kind,
-    replicas: w.replicas,
-    cpuPerReplica: w.cpuPerReplica,
-    disruption: w.disruption ? { ...w.disruption } : undefined,
-    colorIndex: w.colorIndex,
-    availableReplicas: 0,
-    sloTarget: w.sloTarget,
-  }));
+  const workloads: WorkloadState[] = spec.workloads.map((w) => {
+    const workload: WorkloadState = {
+      id: w.id,
+      name: w.name,
+      kind: w.kind,
+      replicas: w.replicas,
+      cpuPerReplica: w.cpuPerReplica,
+      disruption: w.disruption ? { ...w.disruption } : undefined,
+      colorIndex: w.colorIndex,
+      availableReplicas: 0,
+      sloTarget: w.sloTarget,
+    };
+    if (w.memoryPerReplicaGiB !== undefined) {
+      workload.memoryPerReplicaGiB = w.memoryPerReplicaGiB;
+    }
+    if (w.vm !== undefined) {
+      workload.vm = { ...w.vm };
+    }
+    return workload;
+  });
 
   const groups: InternalGroup[] = spec.groups.map((g) => ({
     id: g.id,
@@ -164,23 +177,45 @@ export function buildCoreCluster(spec: ClusterSpec): CoreCluster {
   };
 }
 
-export function recomputeNodeAllocations(cluster: CoreCluster): void {
+export interface ExtraResourceReservations {
+  cpuByNode?: ReadonlyMap<Id, number>;
+  memoryGiBByNode?: ReadonlyMap<Id, number>;
+}
+
+export function recomputeNodeAllocations(
+  cluster: CoreCluster,
+  extraReserved?: ExtraResourceReservations,
+): void {
   const cpuByWorkload = new Map<Id, number>();
+  const memByWorkload = new Map<Id, number>();
   for (const w of cluster.workloads) {
     cpuByWorkload.set(w.id, w.cpuPerReplica);
+    if (w.memoryPerReplicaGiB !== undefined) {
+      memByWorkload.set(w.id, w.memoryPerReplicaGiB);
+    }
   }
 
-  const allocated = new Map<Id, number>();
+  const allocatedCpu = new Map<Id, number>();
+  const allocatedMem = new Map<Id, number>();
   for (const pod of cluster.pods) {
     if (pod.nodeId === null) continue;
     // Pending pods are unplaced; evacuating/terminating/starting/running pods still occupy capacity.
     if (pod.phase === "pending") continue;
     const cpu = cpuByWorkload.get(pod.workloadId) ?? 0;
-    allocated.set(pod.nodeId, (allocated.get(pod.nodeId) ?? 0) + cpu);
+    allocatedCpu.set(pod.nodeId, (allocatedCpu.get(pod.nodeId) ?? 0) + cpu);
+    const mem = memByWorkload.get(pod.workloadId) ?? 0;
+    if (mem > 0) {
+      allocatedMem.set(pod.nodeId, (allocatedMem.get(pod.nodeId) ?? 0) + mem);
+    }
   }
 
   for (const node of cluster.nodes) {
-    node.allocatedCpu = allocated.get(node.id) ?? 0;
+    node.allocatedCpu =
+      (allocatedCpu.get(node.id) ?? 0) + (extraReserved?.cpuByNode?.get(node.id) ?? 0);
+    if (node.capacityMemoryGiB !== undefined) {
+      node.allocatedMemoryGiB =
+        (allocatedMem.get(node.id) ?? 0) + (extraReserved?.memoryGiBByNode?.get(node.id) ?? 0);
+    }
   }
 }
 
@@ -344,6 +379,9 @@ export function clonePods(pods: readonly InternalPod[]): PodState[] {
     if (p.reason !== undefined) {
       cloned.reason = p.reason;
     }
+    if (p.migrationId !== undefined) {
+      cloned.migrationId = p.migrationId;
+    }
     return cloned;
   });
 }
@@ -363,10 +401,16 @@ export function cloneNodes(nodes: readonly NodeState[]): NodeState[] {
 }
 
 export function cloneWorkloads(workloads: readonly WorkloadState[]): WorkloadState[] {
-  return workloads.map((w) => ({
-    ...w,
-    disruption: w.disruption ? { ...w.disruption } : undefined,
-  }));
+  return workloads.map((w) => {
+    const cloned: WorkloadState = {
+      ...w,
+      disruption: w.disruption ? { ...w.disruption } : undefined,
+    };
+    if (w.vm !== undefined) {
+      cloned.vm = { ...w.vm };
+    }
+    return cloned;
+  });
 }
 
 export function cloneDatacenter(cluster: CoreCluster): {
