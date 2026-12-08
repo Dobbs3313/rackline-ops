@@ -2,6 +2,13 @@
   "name": "platform-admin-learning-game",
   "private": true,
   "version": "0.1.0",
+  "description": "A 3D browser game that teaches platform admins real operations (OpenShift, Cloud Foundry, Kubernetes) on simulated bare-metal racks.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Dobbs3313/rackline-ops.git"
+  },
+  "homepage": "https://rackline-ops-game.web.app",
   "type": "module",
   "scripts": {
     "dev": "vite",
