@@ -104,6 +104,37 @@ interface ActiveRepairJob {
   triggeredBy: "resurrector" | "cck";
 }
 
+const lessonDate = (simSeconds: number): Date => new Date(Date.UTC(2026, 11, 8, 12, 0, 0) + Math.round(simSeconds) * 1000);
+const pad2 = (n: number): string => String(n).padStart(2, "0");
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const hms = (d: Date): string => `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+
+/** Ruby `Time#utc.to_s`, as in BOSH HM's `Alert @ <created_at.utc>`: "2026-12-08 12:02:00 UTC". */
+export function formatRubyUtc(simSeconds: number): string {
+  const d = lessonDate(simSeconds);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${hms(d)} UTC`;
+}
+
+/** Go `time.UnixDate`, as bosh CLI tables print times: "Tue Dec  8 12:02:00 UTC 2026". */
+export function formatUnixDate(simSeconds: number): string {
+  const d = lessonDate(simSeconds);
+  return `${DAYS[d.getUTCDay()]} ${MONTHS[d.getUTCMonth()]} ${String(d.getUTCDate()).padStart(2, " ")} ${hms(d)} UTC ${d.getUTCFullYear()}`;
+}
+
+/** cf CLI `UserFriendlyDate` ("Mon 02 Jan 15:04:05 MST 2006"), e.g. `last uploaded:` (UTC shown). */
+export function formatCfFriendlyDate(simSeconds: number): string {
+  const d = lessonDate(simSeconds);
+  return `${DAYS[d.getUTCDay()]} ${pad2(d.getUTCDate())} ${MONTHS[d.getUTCMonth()]} ${hms(d)} UTC ${d.getUTCFullYear()}`;
+}
+
+/** cf CLI `cf events` time ("2006-01-02T15:04:05.00-0700"), shown in UTC. */
+export function formatCfEventTime(simSeconds: number): string {
+  const d = lessonDate(simSeconds);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${hms(d)}.00+0000`;
+}
+
+/** RFC 3339 UTC, as `cf app` prints an instance's `since`. */
 export function formatUtcTimestamp(simSeconds: number): string {
   // Base timestamp anchored to the lesson date (2026-12-08T12:00:00Z).
   const baseMs = Date.UTC(2026, 11, 8, 12, 0, 0);
@@ -440,9 +471,11 @@ export class BoshHealthMonitorEngine {
         this.cb.onAlert(
           {
             id: `hm-timeout-${a.vmId}`,
-            name: `${a.agentLabel} has timed out`,
+            // BOSH titles it with the agent's ID ("#{agent.id} has timed out"); the alert's nodeId
+            // ties it to the VM so the UI can still say which instance it is.
+            name: "<agent-id> has timed out",
             severity: "critical",
-            message: `[ALERT] Alert @ ${formatUtcTimestamp(at)}, severity 2: ${a.agentLabel} has timed out`,
+            message: `[ALERT] Alert @ ${formatRubyUtc(at)}, severity 2: <agent-id> has timed out  # ${a.agentLabel}`,
             firedAtSimSeconds: at,
             nodeId: a.vmId,
           },
@@ -456,7 +489,7 @@ export class BoshHealthMonitorEngine {
           id: "hm-deployment-timeout",
           name: `${this.deploymentName} has instances with timed out agents`,
           severity: "critical",
-          message: `[ALERT] Alert @ ${formatUtcTimestamp(at)}, severity 2: ${this.deploymentName} has instances with timed out agents`,
+          message: `[ALERT] Alert @ ${formatRubyUtc(at)}, severity 2: ${this.deploymentName} has instances with timed out agents`,
           firedAtSimSeconds: at,
         },
         events,
@@ -497,7 +530,7 @@ export class BoshHealthMonitorEngine {
             id: "hm-meltdown",
             name: "We are in meltdown",
             severity: "critical",
-            message: `[ALERT] Alert @ ${formatUtcTimestamp(at)}, severity 1: ${summary}`,
+            message: `[ALERT] Alert @ ${formatRubyUtc(at)}, severity 1: ${summary}`,
             firedAtSimSeconds: at,
           },
           events,
@@ -519,7 +552,7 @@ export class BoshHealthMonitorEngine {
         id: "hm-scan-unresponsive",
         name: "Scan unresponsive VMs",
         severity: "warning",
-        message: `[ALERT] Alert @ ${formatUtcTimestamp(at)}, severity 4: ${summary}`,
+        message: `[ALERT] Alert @ ${formatRubyUtc(at)}, severity 4: ${summary}`,
         firedAtSimSeconds: at,
       },
       events,
@@ -528,7 +561,7 @@ export class BoshHealthMonitorEngine {
     const task = this.recordExternalTask({
       state: "processing",
       startedAt: at,
-      user: "hm",
+      user: "<hm-user>", // the HM's Director account; its name in Ops Manager is unconfirmed
       deployment: this.deploymentName,
       description: "scan and fix",
       result: "-",

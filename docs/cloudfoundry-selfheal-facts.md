@@ -52,7 +52,7 @@ vSphere HA off unless a scenario says otherwise.
 
 - `cf app` banner `Showing health and status for app <app> in org <org> / space <space> as <user>...`; keys `name:`,
   `requested state:`, `routes:`, `last uploaded:`, `stack:`, `buildpacks:`, then per process `type:`, `instances:`
-  (`<running>/<total>`), `memory usage:`; instance table columns
+  (`<running>/<total>`), `memory usage:` (`%dM`, e.g. `2048M`); instance table columns
   `state  since  cpu  memory  disk  logging  cpu entitlement  details  ready`; rows `#0  running  <RFC3339 UTC>  …`;
   states `running`, `starting`, `crashed`, `down`.
 - During a cell loss: `running` (old, until detected) → `starting` (replacement claimed, `since` resets, `instances:`
@@ -117,6 +117,12 @@ vSphere HA off unless a scenario says otherwise.
 - **`bosh tasks`** shows running tasks only; `--recent` the last 30 — and scan-and-fix tasks are hidden unless you add
   `--all` (bosh.io suggests `bosh tasks --recent --all -d ''`). Columns
   `ID  State  Started At  Finished At  User  Deployment  Description  Result`.
+- Time formats [BCLI `ui/fmt/time.go`, `ui/table/values.go`; BOSH `events/alert.rb`; CFCLI `util/ui/ui.go`,
+  `app_summary_displayer.go`, `events_command.go`]: `bosh tasks` table times use Go `time.UnixDate`
+  (`Tue Dec  8 12:02:00 UTC 2026`); the HM's `[ALERT] Alert @ …` uses Ruby `Time#utc` (`2026-12-08 12:02:00 UTC`);
+  `cf app` `last uploaded:` uses `Mon 02 Jan 15:04:05 MST 2006` (`Tue 08 Dec 12:00:00 UTC 2026`), an instance's
+  `since` is RFC 3339 UTC; `cf events` uses `2006-01-02T15:04:05.00-0700`. The HM's Director user in Ops Manager is
+  **UNCONFIRMED** (`hm` only in BOSH's test sandbox) — show `<hm-user>`.
 - Task log lines: `Task N | HH:MM:SS | Scanning N VMs: Checking VM states (00:00:10)`, `<a> OK, <b> unresponsive, <c> missing, <d> unbound`,
   `Applying problem resolutions: VM for 'diego_cell/<uuid> (4)' with cloud ID 'vm-<uuid>' is not responding. (unresponsive_agent 57): Recreate VM and wait for processes to start`.
   Failure: `Error resolving problem '<id>': <msg>`.

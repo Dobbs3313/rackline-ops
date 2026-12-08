@@ -1,12 +1,6 @@
 import type { NodeState, WorkloadState } from "../../../core/contracts";
 import { CF_SELFHEAL_LESSON_CONFIG } from "../../../lessons/cloudfoundry-cell-failure/cluster";
-import {
-  formatClockHms,
-  formatUtcTimestamp,
-  type BoshAgentTracker,
-  type BoshProblemType,
-  type BoshTaskRecord,
-} from "./boshHm";
+import { formatClockHms, formatUtcTimestamp, type BoshAgentTracker, type BoshProblemType, type BoshTaskRecord, formatRubyUtc, formatUnixDate, formatCfFriendlyDate, formatCfEventTime } from "./boshHm";
 import type { AppCrashEventRecord, DiegoPod } from "./diego";
 
 /**
@@ -67,7 +61,7 @@ export function formatHmAlertLog(
   severity: 1 | 2 | 3 | 4,
   summary: string,
 ): string {
-  return `[ALERT] Alert @ ${formatUtcTimestamp(at)}, severity ${severity}: ${summary}`;
+  return `[ALERT] Alert @ ${formatRubyUtc(at)}, severity ${severity}: ${summary}`;
 }
 
 /** Verbatim HM locked deployment log line (facts §3). */
@@ -152,7 +146,7 @@ export function formatBoshInstancesOutput(
 /** Verbatim `bosh tasks --recent --all -d ''` table (facts §3). */
 export function formatBoshTasksOutput(tasks: readonly BoshTaskRecord[], includeAll = true): string[] {
   const header =
-    "ID   State       Started At             Finished At            User   Deployment  Description        Result";
+    "ID   State       Started At                     Finished At                    User         Deployment  Description        Result";
   const visible = tasks
     .filter((t) => includeAll || !t.hiddenWithoutAll)
     .slice(-10)
@@ -165,9 +159,9 @@ export function formatBoshTasksOutput(tasks: readonly BoshTaskRecord[], includeA
   const rows = visible.map((t) => {
     const id = String(t.id).padEnd(4);
     const state = t.state.padEnd(11);
-    const started = formatUtcTimestamp(t.startedAt).padEnd(22);
-    const finished = (t.finishedAt !== undefined ? formatUtcTimestamp(t.finishedAt) : "-").padEnd(22);
-    const user = t.user.padEnd(6);
+    const started = formatUnixDate(t.startedAt).padEnd(29);
+    const finished = (t.finishedAt !== undefined ? formatUnixDate(t.finishedAt) : "-").padEnd(29);
+    const user = t.user.padEnd(12);
     const dep = t.deployment.padEnd(11);
     const desc = t.description.padEnd(18);
     return `${id} ${state} ${started} ${finished} ${user} ${dep} ${desc} ${t.result}`;
@@ -194,11 +188,9 @@ export function formatBoshCckScanOutput(
   return lines;
 }
 
+/** cf CLI prints a process's memory as `%dM` (megabytes), e.g. 2 GB → "2048M". */
 function formatAppMemoryLabel(gb: number): string {
-  if (gb < 1) {
-    return `${Math.round(gb * 1024)}M`;
-  }
-  return Number.isInteger(gb) ? `${gb}G` : `${gb}G`;
+  return `${Math.round(gb * 1024)}M`;
 }
 
 /** Verbatim `cf app <app>` output (facts §1 & §2). */
@@ -228,9 +220,10 @@ export function formatCfAppOutput(
     `name:              ${workload.name}`,
     `requested state:   started`,
     `routes:            ${workload.name}.<apps-domain>`,
-    `last uploaded:     ${formatUtcTimestamp(0)}`,
+    `last uploaded:     ${formatCfFriendlyDate(0)}`,
     `stack:             cflinuxfs4`,
-    `buildpacks:        -`,
+    `buildpacks:`,
+    `# (buildpack table omitted)`,
     `type:           web`,
     `instances:      ${runningCount}/${workload.replicas}`,
     `memory usage:   ${memLabel}`,
@@ -277,7 +270,7 @@ export function formatCfEventsOutput(
 
   const lines = [header];
   for (const ev of matching) {
-    const ts = formatUtcTimestamp(ev.at);
+    const ts = formatCfEventTime(ev.at);
     const desc = `index: ${ev.instanceIndex}, reason: CRASHED, cell_id: <cell-guid>, instance: <instance-guid>, exit_description: ${ev.exitDescription}`;
     lines.push(`${ts}   audit.app.process.crash  web        ${desc}`);
     lines.push(`${ts}   app.crash                ${ev.appName.padEnd(10)} ${desc}`);

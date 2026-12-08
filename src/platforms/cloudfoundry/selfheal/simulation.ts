@@ -2224,7 +2224,7 @@ export class CloudFoundrySelfHealSimulation implements Simulation {
     events: SimEvent[],
   ): void {
     this.milestones.hmAlertAt = this.milestones.hmAlertAt ?? at;
-    this.appendLog(at, formatHmAlertLog(at, 2, `${agent.agentLabel} has timed out`), "error");
+    this.appendLog(at, `${formatHmAlertLog(at, 2, "<agent-id> has timed out")}  # ${agent.agentLabel}`, "error");
 
     if (this.scenarioId === "cell-dies-heals") {
       this.setPhase("bosh-layer", at, events);
