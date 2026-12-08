@@ -68,6 +68,7 @@ import {
   createFaultBadgeTexture,
   createFloorTexture,
   createFollowMarkerTexture,
+  createGuestVmTileTexture,
   createHazardStripeTexture,
   createNodePlateTexture,
   createPendingSignTexture,
@@ -84,6 +85,7 @@ import {
   drawDatastoreBadge,
   drawDissolveLabel,
   drawFollowMarkerTag,
+  drawGuestVmTile,
   drawHostPlate,
   drawNodePlate,
   drawPendingSign,
@@ -103,11 +105,27 @@ import {
   type ResolvedTrustLink,
   type TrustReasonLabelPlacement,
 } from "./trust";
+import {
+  GUEST_VM_SHELF_THICKNESS,
+  GUEST_VM_Z,
+  GuestVmAnimationTracker,
+  MIGRATION_BEAM_CORE_RADIUS,
+  MIGRATION_BEAM_GLOW_RADIUS,
+  MIGRATION_BEAM_SEGMENTS,
+  VIRT_COLORS,
+  evaluateMigrationBeam,
+  hasGuestVmWorkloads,
+  type GuestVmShelfPlacement,
+  type GuestVmTileVisualState,
+  type MigrationBeamVisual,
+} from "./virt";
 
 const FLIGHT_ARC_POOL_SIZE = 32;
 const FLIGHT_ARC_POINTS = 18;
 const FLIGHT_ARC_SEGMENTS = FLIGHT_ARC_POINTS - 1;
 const FLIGHT_ARC_RADIUS = 0.032;
+const MAX_MIGRATION_BEAMS = 12;
+const MIGRATION_BEADS_PER_BEAM = 4;
 const INITIAL_TRUST_LINK_CAPACITY = 96;
 const TRUST_LINK_SEGMENTS = 12;
 const EVAC_OUTLINE_POOL_SIZE = 32;
@@ -210,6 +228,26 @@ interface TrustReasonLabelSlot {
   mat: THREE.SpriteMaterial;
   texture: DynamicCanvasTexture | null;
   lastKey: string;
+}
+
+interface GuestVmTileMesh {
+  tileKey: string;
+  group: THREE.Group;
+  frameMesh: THREE.Mesh;
+  frameMat: THREE.MeshBasicMaterial;
+  bodyMesh: THREE.Mesh;
+  bodyMat: THREE.MeshStandardMaterial;
+  plateMesh: THREE.Mesh;
+  plateMat: THREE.MeshBasicMaterial;
+  plateTexture: DynamicCanvasTexture;
+  bootSpinnerMesh: THREE.Mesh;
+  bootSpinnerMat: THREE.MeshBasicMaterial;
+  outlineGroup: THREE.Group;
+  outlineMats: THREE.MeshBasicMaterial[];
+  hitMesh: THREE.Mesh;
+  lastPlateKey: string;
+  lastNodeId: Id | null;
+  hasPositioned: boolean;
 }
 
 interface RackVisual {
@@ -576,6 +614,71 @@ export function createScene(
   const vmLayerGroup = new THREE.Group();
   scene.add(vmLayerGroup);
 
+  // Guest VM tile & live-migration layer (hidden and zero-cost unless workloads have `vm`)
+  const guestVmGroup = new THREE.Group();
+  guestVmGroup.visible = false;
+  scene.add(guestVmGroup);
+
+  const guestVmShelfGroup = new THREE.Group();
+  guestVmGroup.add(guestVmShelfGroup);
+
+  const guestVmTileLayer = new THREE.Group();
+  guestVmGroup.add(guestVmTileLayer);
+
+  const guestVmUnitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const guestVmUnitPlaneGeo = new THREE.PlaneGeometry(1, 1);
+  const guestVmSpinnerGeo = new THREE.RingGeometry(
+    0.014,
+    0.025,
+    18,
+    1,
+    0,
+    Math.PI * 1.45,
+  );
+
+  const migrationBeamCoreMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.94,
+    depthWrite: false,
+  });
+  const migrationBeamGlowMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.28,
+    depthWrite: false,
+  });
+  const migrationBeamBeadMat = new THREE.MeshBasicMaterial({
+    color: "#ffffff",
+    transparent: true,
+    opacity: 0.96,
+    depthWrite: false,
+  });
+
+  const migrationBeamCoreMesh = createDynamicInstancedMesh(
+    arcSegmentGeo,
+    migrationBeamCoreMat,
+    MAX_MIGRATION_BEAMS * MIGRATION_BEAM_SEGMENTS,
+    16,
+  );
+  const migrationBeamGlowMesh = createDynamicInstancedMesh(
+    arcSegmentGeo,
+    migrationBeamGlowMat,
+    MAX_MIGRATION_BEAMS * MIGRATION_BEAM_SEGMENTS,
+    15,
+  );
+  const migrationBeamBeadMesh = createDynamicInstancedMesh(
+    flightHeadGeo,
+    migrationBeamBeadMat,
+    MAX_MIGRATION_BEAMS * MIGRATION_BEADS_PER_BEAM,
+    18,
+  );
+  guestVmGroup.add(
+    migrationBeamGlowMesh,
+    migrationBeamCoreMesh,
+    migrationBeamBeadMesh,
+  );
+
   // Trust link visualization layer (hidden and zero-cost when snapshot.trustLinks is absent)
   const trustLinkGroup = new THREE.Group();
   trustLinkGroup.visible = false;
@@ -733,11 +836,13 @@ export function createScene(
 
   // Dynamic state
   const anim = new SceneAnimationState();
+  const guestVmTracker = new GuestVmAnimationTracker();
   let currentSnapshot: ClusterSnapshot | null = null;
   let currentLayout: DatacenterLayout | null = null;
   let currentVmLayout: VmLayoutData | null = null;
   let currentTopologyKey = "";
   let currentVmTopologyKey = "";
+  let currentGuestShelfKey = "";
   let targetPodPositions = new Map<Id, THREE.Vector3>();
   let targetPodScales = new Map<Id, number>();
   let lastPendingKey = "";
@@ -745,8 +850,11 @@ export function createScene(
   const rackVisuals = new Map<Id, RackVisual>();
   const serverVisuals = new Map<Id, ServerVisual>();
   const vmVisuals = new Map<Id, VmVisual>();
+  const guestVmTileMeshes = new Map<string, GuestVmTileMesh>();
+  const guestVmStateByKey = new Map<string, GuestVmTileVisualState>();
   const disposableTopologyObjects: { dispose: () => void }[] = [];
   const disposableVmObjects: { dispose: () => void }[] = [];
+  const disposableGuestShelfObjects: { dispose: () => void }[] = [];
 
   let activePreset: CameraPreset = "room";
   let hasFramedInitial = false;
@@ -812,6 +920,37 @@ export function createScene(
     }
 
     raycaster.setFromCamera(pointerNdc, camera);
+
+    // Check Guest VM tiles first if present (they sit on front ledges in front of pods)
+    if (guestVmTileMeshes.size > 0 && guestVmGroup.visible) {
+      const guestHitMeshes: THREE.Object3D[] = [];
+      for (const gm of guestVmTileMeshes.values()) {
+        if (gm.group.visible) {
+          guestHitMeshes.push(gm.hitMesh);
+        }
+      }
+      if (guestHitMeshes.length > 0) {
+        const guestHits = raycaster.intersectObjects(guestHitMeshes, false);
+        if (guestHits.length > 0) {
+          const tileKey = guestHits[0]!.object.userData["guestVmTileKey"] as
+            | string
+            | undefined;
+          const tileState = tileKey ? guestVmStateByKey.get(tileKey) : undefined;
+          if (tileState) {
+            const accent =
+              tileState.blockingDrain || tileState.failedFlash > 0.05
+                ? STATUS_COLORS.failed
+                : tileState.kind === "migration-target" || tileState.migratingOut
+                  ? VIRT_COLORS.migrationBeam
+                  : !tileState.liveMigratable
+                    ? VIRT_COLORS.padlockIdle
+                    : tileState.colorHex;
+            showTooltip(tileState.tooltipText, accent, localX, localY);
+            return;
+          }
+        }
+      }
+    }
 
     // Check pod instances first using ray-sphere distance for snappy hit testing
     let hitPod: RenderedPodInstance | null = null;
@@ -1021,8 +1160,34 @@ export function createScene(
     }
   }
 
+  function clearGuestVmShelves(): void {
+    for (const d of disposableGuestShelfObjects) {
+      d.dispose();
+    }
+    disposableGuestShelfObjects.length = 0;
+    currentGuestShelfKey = "";
+    while (guestVmShelfGroup.children.length > 0) {
+      guestVmShelfGroup.remove(guestVmShelfGroup.children[0]!);
+    }
+  }
+
+  function clearGuestVmLayer(): void {
+    clearGuestVmShelves();
+    for (const gm of guestVmTileMeshes.values()) {
+      disposeGuestVmTileMesh(gm);
+      guestVmTileLayer.remove(gm.group);
+    }
+    guestVmTileMeshes.clear();
+    guestVmStateByKey.clear();
+    guestVmGroup.visible = false;
+    migrationBeamCoreMesh.count = 0;
+    migrationBeamGlowMesh.count = 0;
+    migrationBeamBeadMesh.count = 0;
+  }
+
   function clearTopology(): void {
     clearVmLayer();
+    clearGuestVmLayer();
     resolvedTrustLinksCache = [];
     trustReasonLabelsCache = [];
     lastTrustLinksKey = "";
@@ -1715,7 +1880,7 @@ export function createScene(
           sv.followMarkerMesh.position.set(
             0,
             sv.placement.chassisHeight * 0.5 + 0.30 + bob,
-            sv.placement.frontZ + 0.14,
+            hasGuestVmWorkloads(snapshot) ? GUEST_VM_Z + 0.16 : sv.placement.frontZ + 0.14,
           );
         }
       }
@@ -2645,6 +2810,487 @@ export function createScene(
     }
   }
 
+  function rebuildGuestVmShelves(shelves: readonly GuestVmShelfPlacement[]): void {
+    const key = shelves
+      .map((s) => `${s.serverId}:${s.centerX.toFixed(3)}:${s.trayCenterY.toFixed(3)}`)
+      .join(";");
+    if (key === currentGuestShelfKey) return;
+    clearGuestVmShelves();
+    currentGuestShelfKey = key;
+    if (shelves.length === 0) return;
+
+    const trayMat = new THREE.MeshStandardMaterial({
+      color: "#111b2a",
+      roughness: 0.56,
+      metalness: 0.34,
+    });
+    const edgeMat = new THREE.MeshBasicMaterial({ color: "#334e6e" });
+    const bracketMat = new THREE.MeshStandardMaterial({
+      color: "#1e293b",
+      roughness: 0.55,
+      metalness: 0.42,
+    });
+    disposableGuestShelfObjects.push(trayMat, edgeMat, bracketMat);
+
+    for (const shelf of shelves) {
+      const trayGeo = new THREE.BoxGeometry(
+        shelf.width,
+        GUEST_VM_SHELF_THICKNESS,
+        shelf.depth,
+      );
+      const tray = new THREE.Mesh(trayGeo, trayMat);
+      tray.position.set(shelf.centerX, shelf.trayCenterY, shelf.trayCenterZ);
+      tray.receiveShadow = true;
+      guestVmShelfGroup.add(tray);
+      disposableGuestShelfObjects.push(trayGeo);
+
+      const edgeGeo = new THREE.BoxGeometry(shelf.width, 0.01, 0.014);
+      const edge = new THREE.Mesh(edgeGeo, edgeMat);
+      edge.position.set(
+        shelf.centerX,
+        shelf.trayCenterY + 0.002,
+        shelf.trayCenterZ + shelf.depth * 0.5 + 0.004,
+      );
+      guestVmShelfGroup.add(edge);
+      disposableGuestShelfObjects.push(edgeGeo);
+
+      const armDepth = Math.max(0.24, shelf.trayCenterZ - SERVER_FRONT_Z);
+      const armGeo = new THREE.BoxGeometry(0.026, 0.022, armDepth);
+      disposableGuestShelfObjects.push(armGeo);
+      for (const side of [-1, 1]) {
+        const arm = new THREE.Mesh(armGeo, bracketMat);
+        arm.position.set(
+          shelf.centerX + side * (shelf.width * 0.45),
+          shelf.trayCenterY - 0.008,
+          SERVER_FRONT_Z + armDepth * 0.5,
+        );
+        guestVmShelfGroup.add(arm);
+      }
+    }
+  }
+
+  function getOrCreateGuestVmTileMesh(tileKey: string): GuestVmTileMesh {
+    const existing = guestVmTileMeshes.get(tileKey);
+    if (existing) return existing;
+
+    const group = new THREE.Group();
+
+    const frameMat = new THREE.MeshBasicMaterial({
+      color: VIRT_COLORS.launcherBorder,
+      transparent: true,
+      opacity: 0.35,
+      wireframe: true,
+    });
+    const frameMesh = new THREE.Mesh(guestVmUnitBoxGeo, frameMat);
+    group.add(frameMesh);
+
+    const bodyMat = new THREE.MeshStandardMaterial({
+      color: "#152033",
+      roughness: 0.46,
+      metalness: 0.25,
+      transparent: true,
+      opacity: 1,
+    });
+    const bodyMesh = new THREE.Mesh(guestVmUnitBoxGeo, bodyMat);
+    bodyMesh.castShadow = true;
+    bodyMesh.receiveShadow = true;
+    group.add(bodyMesh);
+
+    const plateTexture = createGuestVmTileTexture(anisotropy);
+    const plateMat = new THREE.MeshBasicMaterial({
+      map: plateTexture.texture,
+      transparent: true,
+      opacity: 1,
+    });
+    const plateMesh = new THREE.Mesh(guestVmUnitPlaneGeo, plateMat);
+    plateMesh.renderOrder = 10;
+    group.add(plateMesh);
+
+    const bootSpinnerMat = new THREE.MeshBasicMaterial({
+      color: "#93c5fd",
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.95,
+    });
+    const bootSpinnerMesh = new THREE.Mesh(guestVmSpinnerGeo, bootSpinnerMat);
+    bootSpinnerMesh.renderOrder = 14;
+    bootSpinnerMesh.visible = false;
+    group.add(bootSpinnerMesh);
+
+    const outlineGroup = new THREE.Group();
+    outlineGroup.visible = false;
+    const outlineMats: THREE.MeshBasicMaterial[] = [];
+    for (let i = 0; i < 4; i++) {
+      const m = new THREE.MeshBasicMaterial({
+        color: VIRT_COLORS.migrationBeam,
+        transparent: true,
+        opacity: 0.95,
+      });
+      const bar = new THREE.Mesh(guestVmUnitPlaneGeo, m);
+      bar.renderOrder = 12;
+      outlineGroup.add(bar);
+      outlineMats.push(m);
+    }
+    group.add(outlineGroup);
+
+    const hitMat = new THREE.MeshBasicMaterial({ visible: false });
+    const hitMesh = new THREE.Mesh(guestVmUnitPlaneGeo, hitMat);
+    hitMesh.userData["guestVmTileKey"] = tileKey;
+    group.add(hitMesh);
+
+    guestVmTileLayer.add(group);
+    const mesh: GuestVmTileMesh = {
+      tileKey,
+      group,
+      frameMesh,
+      frameMat,
+      bodyMesh,
+      bodyMat,
+      plateMesh,
+      plateMat,
+      plateTexture,
+      bootSpinnerMesh,
+      bootSpinnerMat,
+      outlineGroup,
+      outlineMats,
+      hitMesh,
+      lastPlateKey: "",
+      lastNodeId: null,
+      hasPositioned: false,
+    };
+    guestVmTileMeshes.set(tileKey, mesh);
+    return mesh;
+  }
+
+  function disposeGuestVmTileMesh(gm: GuestVmTileMesh): void {
+    gm.frameMat.dispose();
+    gm.bodyMat.dispose();
+    gm.plateMat.dispose();
+    gm.plateTexture.texture.dispose();
+    gm.bootSpinnerMat.dispose();
+    for (const m of gm.outlineMats) {
+      m.dispose();
+    }
+    (gm.hitMesh.material as THREE.Material).dispose();
+  }
+
+  function renderMigrationBeams(beams: readonly MigrationBeamVisual[]): void {
+    const beamCount = Math.min(MAX_MIGRATION_BEAMS, beams.length);
+    const realTime = guestVmTracker.getRealTime();
+    const beadSpeed = clamp(
+      0.55 + 0.16 * Math.log10(Math.max(1, playbackSpeed)),
+      0.55,
+      1.05,
+    );
+    const pulse = 0.5 + 0.5 * Math.sin(realTime * 6.5);
+
+    let coreIdx = 0;
+    let glowIdx = 0;
+    let beadIdx = 0;
+
+    for (let i = 0; i < beamCount; i++) {
+      const beam = beams[i]!;
+      const isFailed = beam.phaseCategory === "failed";
+      const isRunning = beam.phaseCategory === "running";
+
+      const strength = isFailed
+        ? clamp(beam.failedFade, 0, 1)
+        : isRunning
+          ? 1.0
+          : 0.58 + 0.24 * pulse;
+      const coreR =
+        MIGRATION_BEAM_CORE_RADIUS * (isFailed ? 1.15 * strength : isRunning ? 1.05 : 0.72);
+      const glowR =
+        MIGRATION_BEAM_GLOW_RADIUS * (isFailed ? 1.3 * strength : isRunning ? 1.12 + 0.14 * pulse : 0.82);
+
+      if (isFailed) {
+        tempColor.set(VIRT_COLORS.migrationFailed).lerp(new THREE.Color("#fecaca"), 0.25 * pulse);
+      } else if (isRunning) {
+        tempColor.set(VIRT_COLORS.migrationBeam).lerp(new THREE.Color(beam.colorHex), 0.25);
+      } else {
+        tempColor.set(VIRT_COLORS.migrationPrepBeam).lerp(new THREE.Color("#e0f2fe"), 0.2 * pulse);
+      }
+
+      for (let sIdx = 0; sIdx < MIGRATION_BEAM_SEGMENTS; sIdx++) {
+        const t0 = sIdx / MIGRATION_BEAM_SEGMENTS;
+        const t1 = (sIdx + 1) / MIGRATION_BEAM_SEGMENTS;
+        evaluateMigrationBeam(beam, t0, tempArcVec);
+        evaluateMigrationBeam(beam, t1, tempArcNextVec);
+        tempArcDir.subVectors(tempArcNextVec, tempArcVec);
+        const segLen = tempArcDir.length();
+        if (segLen < 1e-4) continue;
+
+        tempArcMid.addVectors(tempArcVec, tempArcNextVec).multiplyScalar(0.5);
+        tempArcDir.divideScalar(segLen);
+        tempArcQuat.setFromUnitVectors(UP_AXIS, tempArcDir);
+
+        tempScaleVec.set(coreR, segLen + coreR * 0.5, coreR);
+        tempMatrix.compose(tempArcMid, tempArcQuat, tempScaleVec);
+        migrationBeamCoreMesh.setMatrixAt(coreIdx, tempMatrix);
+        migrationBeamCoreMesh.setColorAt(coreIdx, tempColor);
+        coreIdx++;
+
+        tempScaleVec.set(glowR, segLen + glowR * 0.4, glowR);
+        tempMatrix.compose(tempArcMid, tempArcQuat, tempScaleVec);
+        migrationBeamGlowMesh.setMatrixAt(glowIdx, tempMatrix);
+        migrationBeamGlowMesh.setColorAt(glowIdx, tempColor);
+        glowIdx++;
+      }
+
+      // Streaming memory-copy beads traveling from source -> target
+      if (!isFailed) {
+        const beadsForBeam = isRunning ? MIGRATION_BEADS_PER_BEAM : 2;
+        const speedMult = isRunning ? 1.0 : 0.45;
+        for (let b = 0; b < beadsForBeam && beadIdx < MAX_MIGRATION_BEAMS * MIGRATION_BEADS_PER_BEAM; b++) {
+          const tBead = (realTime * beadSpeed * speedMult + b / beadsForBeam + i * 0.11) % 1;
+          evaluateMigrationBeam(beam, tBead, tempArcVec);
+          dummyObj.position.copy(tempArcVec);
+          dummyObj.rotation.set(0, 0, 0);
+          dummyObj.scale.setScalar(coreR * (isRunning ? 2.15 : 1.65));
+          dummyObj.updateMatrix();
+          migrationBeamBeadMesh.setMatrixAt(beadIdx, dummyObj.matrix);
+          tempHighlightColor.set(isRunning ? "#ecfeff" : "#bae6fd");
+          migrationBeamBeadMesh.setColorAt(beadIdx, tempHighlightColor);
+          beadIdx++;
+        }
+      }
+    }
+
+    migrationBeamCoreMesh.count = coreIdx;
+    if (coreIdx > 0) {
+      migrationBeamCoreMesh.instanceMatrix.needsUpdate = true;
+      if (migrationBeamCoreMesh.instanceColor) {
+        migrationBeamCoreMesh.instanceColor.needsUpdate = true;
+      }
+    }
+    migrationBeamGlowMesh.count = glowIdx;
+    if (glowIdx > 0) {
+      migrationBeamGlowMesh.instanceMatrix.needsUpdate = true;
+      if (migrationBeamGlowMesh.instanceColor) {
+        migrationBeamGlowMesh.instanceColor.needsUpdate = true;
+      }
+    }
+    migrationBeamBeadMesh.count = beadIdx;
+    if (beadIdx > 0) {
+      migrationBeamBeadMesh.instanceMatrix.needsUpdate = true;
+      if (migrationBeamBeadMesh.instanceColor) {
+        migrationBeamBeadMesh.instanceColor.needsUpdate = true;
+      }
+    }
+  }
+
+  function renderGuestVms(snapshot: ClusterSnapshot | null, dtReal: number): void {
+    if (!snapshot || !currentLayout || !hasGuestVmWorkloads(snapshot)) {
+      if (guestVmGroup.visible) {
+        clearGuestVmLayer();
+      }
+      return;
+    }
+
+    const frame = guestVmTracker.buildFrame(snapshot, currentLayout);
+    if (!frame.hasGuestVms) {
+      if (guestVmGroup.visible) {
+        clearGuestVmLayer();
+      }
+      return;
+    }
+
+    guestVmGroup.visible = true;
+    rebuildGuestVmShelves(frame.shelves);
+
+    const realTime = guestVmTracker.getRealTime();
+    const lerpAlpha = clamp(dtReal * 14, 0, 1);
+    const activeKeys = new Set<string>();
+    guestVmStateByKey.clear();
+
+    for (const tp of frame.tiles) {
+      const tile = tp.tile;
+      activeKeys.add(tile.tileKey);
+      guestVmStateByKey.set(tile.tileKey, tile);
+
+      const gm = getOrCreateGuestVmTileMesh(tile.tileKey);
+      gm.group.visible = true;
+
+      // Snap immediately on first appearance or cross-node switchover; smoothly glide within the same server shelf
+      const sameServer = gm.hasPositioned && gm.lastNodeId === tile.nodeId;
+      if (sameServer) {
+        gm.group.position.lerp(tp.center, lerpAlpha);
+      } else {
+        gm.group.position.copy(tp.center);
+        gm.hasPositioned = true;
+      }
+      gm.lastNodeId = tile.nodeId;
+
+      // Subtle arrival pop or blocked-drain pulse scale
+      const pulse = 0.5 + 0.5 * Math.sin(realTime * 8.5);
+      const scalePop =
+        1 +
+        tile.arrivalFlash * 0.11 +
+        (tile.blockingDrain ? 0.045 * pulse : 0) +
+        (tile.failedFlash > 0.05 ? 0.05 * Math.sin(realTime * 16) : 0);
+      gm.group.scale.setScalar(scalePop);
+
+      // Update tile dimensions
+      gm.frameMesh.scale.set(tp.width + 0.024, tp.height + 0.024, tp.depth * 0.86);
+      gm.bodyMesh.scale.set(tp.width, tp.height, tp.depth);
+      gm.plateMesh.scale.set(tp.width * 0.99, tp.height * 0.99, 1);
+      gm.plateMesh.position.set(0, 0, tp.depth * 0.5 + 0.004);
+      gm.hitMesh.scale.set(tp.width + 0.02, tp.height + 0.02, 1);
+      gm.hitMesh.position.set(0, 0, tp.depth * 0.5 + 0.02);
+
+      // Update outer virt-launcher frame & inner body materials
+      const isAlert = tile.blockingDrain || tile.failedFlash > 0.05;
+      const isTarget = tile.kind === "migration-target";
+      const isStopped =
+        tile.kind === "hosted" &&
+        (tile.shutdownState === "stopped" || tile.shutdownState === "stopping");
+
+      gm.frameMat.color.set(
+        isAlert
+          ? STATUS_COLORS.failed
+          : isTarget || tile.migratingOut
+            ? VIRT_COLORS.migrationBeam
+            : tile.launcherOutdated
+              ? VIRT_COLORS.launcherOutdatedBorder
+              : VIRT_COLORS.launcherBorder,
+      );
+      gm.frameMat.opacity = clamp(
+        (isTarget || tile.launcherOutdated || isAlert ? 0.65 : 0.34) * tile.opacity,
+        0.05,
+        0.95,
+      );
+
+      gm.bodyMat.opacity = tile.opacity;
+      gm.plateMat.opacity = tile.opacity;
+      if (isAlert) {
+        gm.bodyMat.color.set("#3a1016");
+        gm.bodyMat.emissive.set(STATUS_COLORS.failed);
+        gm.bodyMat.emissiveIntensity = tile.blockingDrain
+          ? 0.26 + 0.36 * pulse
+          : 0.45 * tile.failedFlash;
+      } else if (isTarget) {
+        gm.bodyMat.color.set("#0d2840");
+        gm.bodyMat.emissive.set(VIRT_COLORS.migrationBeam);
+        gm.bodyMat.emissiveIntensity = 0.22 + 0.24 * tile.migrationProgress;
+      } else if (tile.arrivalFlash > 0.05) {
+        gm.bodyMat.color.set("#152033");
+        gm.bodyMat.emissive.set(VIRT_COLORS.migrationSuccess);
+        gm.bodyMat.emissiveIntensity = 0.42 * tile.arrivalFlash;
+      } else if (isStopped) {
+        gm.bodyMat.color.set("#0b0f17");
+        gm.bodyMat.emissive.setHex(0x000000);
+        gm.bodyMat.emissiveIntensity = 0;
+      } else if (tile.migratingOut) {
+        gm.bodyMat.color.set("#142438");
+        gm.bodyMat.emissive.set(VIRT_COLORS.migrationBeam);
+        gm.bodyMat.emissiveIntensity = 0.14 + 0.10 * pulse;
+      } else {
+        gm.bodyMat.color.set("#152033");
+        gm.bodyMat.emissive.setHex(0x000000);
+        gm.bodyMat.emissiveIntensity = 0;
+      }
+
+      // Redraw procedural canvas plate only when visual state changes
+      const pctInt = Math.round(tile.migrationProgress * 100);
+      const downSecInt = Math.floor(tile.downtimeSeconds);
+      const failFlag = tile.failedFlash > 0.05 ? "1" : "0";
+      const plateKey = [
+        tile.kind,
+        tile.name,
+        tile.colorHex,
+        tile.osBadge.label,
+        tile.memoryLabel,
+        tile.liveMigratable ? "M" : "L",
+        tile.launcherOutdated ? "O" : "N",
+        tile.queued ? "Q" : "0",
+        tile.migratingOut ? "X" : "0",
+        tile.migrationPhase ?? "",
+        pctInt,
+        tile.blockingDrain ? "B" : "0",
+        tile.shutdownState,
+        downSecInt,
+        failFlag,
+      ].join("|");
+
+      if (gm.lastPlateKey !== plateKey) {
+        gm.lastPlateKey = plateKey;
+        drawGuestVmTile(gm.plateTexture, tile);
+      }
+
+      // Rotating 3D boot spinner when VM is booting after shutdown/eviction
+      const showSpinner = tile.kind === "hosted" && tile.shutdownState === "booting";
+      gm.bootSpinnerMesh.visible = showSpinner;
+      if (showSpinner) {
+        gm.bootSpinnerMesh.position.set(
+          -tp.width * 0.31,
+          -tp.height * 0.29,
+          tp.depth * 0.5 + 0.012,
+        );
+        gm.bootSpinnerMesh.rotation.z = -realTime * 6.5;
+      }
+
+      // Front perimeter highlight outline for blocked/failed/migrating/arrival states
+      const showOutline =
+        isAlert ||
+        isTarget ||
+        tile.migratingOut ||
+        tile.arrivalFlash > 0.05;
+      gm.outlineGroup.visible = showOutline;
+      if (showOutline) {
+        const outW = tp.width + 0.028;
+        const outH = tp.height + 0.028;
+        const barT = isAlert ? 0.018 : 0.013;
+        const z = tp.depth * 0.5 + 0.009;
+        const bars = gm.outlineGroup.children;
+        bars[0]!.position.set(0, outH * 0.5, z);
+        bars[0]!.scale.set(outW, barT, 1);
+        bars[1]!.position.set(0, -outH * 0.5, z);
+        bars[1]!.scale.set(outW, barT, 1);
+        bars[2]!.position.set(-outW * 0.5, 0, z);
+        bars[2]!.scale.set(barT, outH, 1);
+        bars[3]!.position.set(outW * 0.5, 0, z);
+        bars[3]!.scale.set(barT, outH, 1);
+
+        const outlineColor = isAlert
+          ? new THREE.Color(STATUS_COLORS.failed).lerp(
+              new THREE.Color("#fecaca"),
+              0.38 * pulse,
+            )
+          : tile.arrivalFlash > 0.05
+            ? new THREE.Color(VIRT_COLORS.migrationSuccess)
+            : new THREE.Color(VIRT_COLORS.migrationBeam).lerp(
+                new THREE.Color("#e0f2fe"),
+                0.28 * pulse,
+              );
+        const outlineOpacity = isAlert
+          ? tile.blockingDrain
+            ? 0.72 + 0.28 * pulse
+            : clamp(tile.failedFlash, 0, 1)
+          : isTarget
+            ? clamp(tile.opacity + 0.22, 0.4, 0.96)
+            : tile.arrivalFlash > 0.05
+              ? clamp(tile.arrivalFlash, 0, 1)
+              : 0.72 + 0.25 * pulse;
+
+        for (const m of gm.outlineMats) {
+          m.color.copy(outlineColor);
+          m.opacity = outlineOpacity;
+        }
+      }
+    }
+
+    // Dispose and remove stale tile meshes that are no longer in this frame
+    for (const [key, gm] of [...guestVmTileMeshes]) {
+      if (!activeKeys.has(key)) {
+        disposeGuestVmTileMesh(gm);
+        guestVmTileLayer.remove(gm.group);
+        guestVmTileMeshes.delete(key);
+      }
+    }
+
+    renderMigrationBeams(frame.beams);
+  }
+
   function checkAutoFollow(): void {
     if (!autoFollow || !currentSnapshot || !currentLayout) return;
 
@@ -2694,6 +3340,7 @@ export function createScene(
           {
             hasOperationLog: Boolean(currentSnapshot.operationLog),
             hasCommandLog: hasCommandOperationLog(currentSnapshot),
+            hasGuestVms: hasGuestVmWorkloads(currentSnapshot),
           },
         );
         startCameraTween(framing, 0.85, true);
@@ -2735,6 +3382,7 @@ export function createScene(
       targetPodPositions,
       targetPodScales,
     );
+    guestVmTracker.step(dt);
     renderedPodsCache = pods;
 
     if (currentSnapshot) {
@@ -2742,6 +3390,7 @@ export function createScene(
       applyVmStates(currentSnapshot);
     }
     renderPodsAndArcs(pods, flightArcs);
+    renderGuestVms(currentSnapshot, dt);
     renderTrustLinks();
     renderDissolveEffects(dissolvingPods, dissolvingLabels);
 
@@ -2762,6 +3411,7 @@ export function createScene(
         currentVmTopologyKey = "";
         if (hadPrevious) {
           anim.reset();
+          guestVmTracker.reset();
           hasFramedInitial = false;
         }
         buildTopology(snapshot);
@@ -2788,8 +3438,10 @@ export function createScene(
           currentVmLayout,
           targetPodScales,
         );
+        guestVmTracker.syncSnapshot(snapshot);
 
         const hasCmdLog = hasCommandOperationLog(snapshot);
+        const hasGuestVms = hasGuestVmWorkloads(snapshot);
         if (!hasFramedInitial) {
           hasFramedInitial = true;
           framedWithCommandLog = hasCmdLog;
@@ -2802,6 +3454,7 @@ export function createScene(
             {
               hasOperationLog: Boolean(snapshot.operationLog),
               hasCommandLog: hasCmdLog,
+              hasGuestVms,
             },
           );
           camera.position.copy(framing.position);
@@ -2823,6 +3476,7 @@ export function createScene(
             {
               hasOperationLog: Boolean(snapshot.operationLog),
               hasCommandLog: true,
+              hasGuestVms,
             },
           );
           camera.position.copy(framing.position);
@@ -2835,6 +3489,7 @@ export function createScene(
       refreshTrustLinksCache(snapshot);
       applyServerStates(snapshot);
       applyVmStates(snapshot);
+      renderGuestVms(snapshot, 0);
       renderTrustLinks();
       checkAutoFollow();
     },
@@ -2842,6 +3497,11 @@ export function createScene(
     handleEvents(events): void {
       if (disposed) return;
       anim.handleEvents(events, currentSnapshot, currentLayout, currentVmLayout);
+      for (const ev of events) {
+        if (ev.type === "drain-blocked") {
+          guestVmTracker.recordDrainBlocked(ev.nodeId, ev.workloadId);
+        }
+      }
       checkAutoFollow();
     },
 
@@ -2861,6 +3521,7 @@ export function createScene(
         {
           hasOperationLog: Boolean(currentSnapshot.operationLog),
           hasCommandLog: hasCommandOperationLog(currentSnapshot),
+          hasGuestVms: hasGuestVmWorkloads(currentSnapshot),
         },
       );
       const durations = computeVisualDurations(playbackSpeed);
@@ -2921,6 +3582,7 @@ export function createScene(
       if (disposed) return;
       playbackSpeed = Number.isFinite(speed) ? Math.max(1, speed) : 1;
       anim.setPlaybackSpeed(playbackSpeed);
+      guestVmTracker.setPlaybackSpeed(playbackSpeed);
     },
 
     dispose(): void {
@@ -2998,6 +3660,16 @@ export function createScene(
       arcSegmentMat.dispose();
       flightArcSegmentMesh.dispose();
       flightHeadMesh.dispose();
+
+      guestVmUnitBoxGeo.dispose();
+      guestVmUnitPlaneGeo.dispose();
+      guestVmSpinnerGeo.dispose();
+      migrationBeamCoreMat.dispose();
+      migrationBeamGlowMat.dispose();
+      migrationBeamBeadMat.dispose();
+      migrationBeamCoreMesh.dispose();
+      migrationBeamGlowMesh.dispose();
+      migrationBeamBeadMesh.dispose();
 
       trustQuietHubMat.dispose();
       trustActiveMat.dispose();

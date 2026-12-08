@@ -13,8 +13,8 @@ const SIM_SOURCES = import.meta.glob(
 ) as Record<string, string>;
 
 describe("lessons registry and module isolation", () => {
-  it("lists Lessons 1, 2, 3, 4, and 5 as available with verified topologies and versions", () => {
-    expect(LESSONS.length).toBeGreaterThanOrEqual(5);
+  it("lists Lessons 1, 2, 3, 4, 5, and 6 as available with verified topologies and versions", () => {
+    expect(LESSONS.length).toBeGreaterThanOrEqual(6);
 
     const openshift = LESSONS.find((l) => l.id === "openshift-upgrade");
     expect(openshift?.available).toBe(true);
@@ -60,6 +60,21 @@ describe("lessons registry and module isolation", () => {
     expect(certs?.cluster.toVersion).toBe("11.0.5");
     expect(certs?.cluster.hosts).toHaveLength(9);
     expect(certs?.cluster.machines).toHaveLength(45);
+
+    const virt = LESSONS.find((l) => l.id === "openshift-virt");
+    expect(virt).toBeDefined();
+    expect(virt?.available).toBe(true);
+    expect(virt?.platformId).toBe("openshift-virt");
+    expect(virt?.scenarios.map((s) => s.hotkey)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    expect(virt?.cluster.fromVersion).toBe("4.21.0");
+    expect(virt?.cluster.toVersion).toBe("4.22.24");
+    expect(virt?.cluster.machines).toHaveLength(9);
+    const virtVms = virt?.cluster.workloads.filter((w) => w.vm !== undefined) ?? [];
+    expect(virtVms).toHaveLength(14);
+    for (const vm of virtVms) {
+      expect(vm.replicas).toBe(1);
+      expect(vm.name.length).toBeLessThanOrEqual(47);
+    }
   });
 
   it("throws clean errors for unknown lessons and scenarios", () => {
@@ -75,6 +90,9 @@ describe("lessons registry and module isolation", () => {
     ).toThrow();
     expect(() =>
       createSimulation("cloudfoundry-cert-rotation", "missing-scenario", "walkthrough", 1),
+    ).toThrow();
+    expect(() =>
+      createSimulation("openshift-virt", "missing-scenario", "walkthrough", 1),
     ).toThrow();
   });
 

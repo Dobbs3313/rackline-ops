@@ -186,6 +186,7 @@ export class SceneAnimationState {
   private lastNodePower = new Map<Id, PowerState>();
   private lastNodeActivity = new Map<Id, string>();
   private lastWorkloadMeta = new Map<Id, { name: string; colorHex: string }>();
+  private guestVmWorkloadIds = new Set<Id>();
   private evacuationOrigins: EvacuationOrigin[] = [];
 
   private arrivalBounceUntil = new Map<Id, number>();
@@ -254,6 +255,7 @@ export class SceneAnimationState {
     this.lastNodePower.clear();
     this.lastNodeActivity.clear();
     this.lastWorkloadMeta.clear();
+    this.guestVmWorkloadIds.clear();
     this.evacuationOrigins = [];
     this.arrivalBounceUntil.clear();
     this.versionFlashUntil.clear();
@@ -293,6 +295,13 @@ export class SceneAnimationState {
 
     const durations = computeVisualDurations(this.playbackSpeed);
     const workloadColorById = buildWorkloadColorMap(snapshot);
+    const isGuestVmPod = (podId: Id): boolean => {
+      const podInSnap = snapshot?.pods.find((p) => p.id === podId);
+      const wlId = podInSnap?.workloadId ?? this.lastPodWorkload.get(podId);
+      if (!wlId) return false;
+      if (this.guestVmWorkloadIds.has(wlId)) return true;
+      return Boolean(snapshot?.workloads.some((w) => w.id === wlId && Boolean(w.vm)));
+    };
     const unmatchedEvictions: PodFlight[] = [];
 
     for (const ev of events) {
@@ -389,6 +398,7 @@ export class SceneAnimationState {
         }
 
         case "pod-evacuating": {
+          if (isGuestVmPod(ev.podId)) break;
           const podInSnap = snapshot?.pods.find((p) => p.id === ev.podId);
           const workloadId =
             podInSnap?.workloadId ?? this.lastPodWorkload.get(ev.podId) ?? "";
@@ -414,6 +424,7 @@ export class SceneAnimationState {
         }
 
         case "pod-evicted": {
+          if (isGuestVmPod(ev.podId)) break;
           const fromPos = this.resolveEvictionOrigin(
             ev.podId,
             ev.fromNodeId,
@@ -447,6 +458,7 @@ export class SceneAnimationState {
         }
 
         case "pod-scheduled": {
+          if (isGuestVmPod(ev.podId)) break;
           const toScale = this.resolveNodePodScale(ev.toNodeId, vmLayout);
           const existing = this.flights.get(ev.podId);
           if (existing && !existing.fadeOut) {
@@ -549,6 +561,7 @@ export class SceneAnimationState {
         }
 
         case "pod-pending": {
+          if (isGuestVmPod(ev.podId)) break;
           const existing = this.flights.get(ev.podId);
           if (existing && !existing.fadeOut) {
             existing.toNodeId = null;
@@ -702,7 +715,11 @@ export class SceneAnimationState {
     const durations = computeVisualDurations(this.playbackSpeed);
     const workloadColorById = buildWorkloadColorMap(snapshot);
 
+    this.guestVmWorkloadIds.clear();
     for (const wl of snapshot.workloads) {
+      if (wl.vm) {
+        this.guestVmWorkloadIds.add(wl.id);
+      }
       this.lastWorkloadMeta.set(wl.id, {
         name: wl.name,
         colorHex: workloadColorById.get(wl.id) ?? WORKLOAD_PALETTE[0],
@@ -914,6 +931,10 @@ export class SceneAnimationState {
 
     // Detect pod location changes (or newly created replacements for evacuating pods) directly in snapshot
     for (const pod of snapshot.pods) {
+      if (this.guestVmWorkloadIds.has(pod.workloadId)) {
+        this.lastPodWorkload.set(pod.id, pod.workloadId);
+        continue;
+      }
       const locKey =
         !pod.nodeId || pod.phase === "pending" ? "__pending__" : pod.nodeId;
       const prevLocKey = this.lastPodLocationKey.get(pod.id);
@@ -1154,6 +1175,7 @@ export class SceneAnimationState {
 
       for (const pod of snapshot.pods) {
         if (this.dissolvingPods.has(pod.id)) continue;
+        if (this.guestVmWorkloadIds.has(pod.workloadId)) continue;
         const colorHex =
           workloadColorById.get(pod.workloadId) ?? WORKLOAD_PALETTE[0];
         const activeFlight = this.flights.get(pod.id);

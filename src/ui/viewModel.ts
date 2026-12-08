@@ -9,6 +9,7 @@ import {
   type DatastoreState,
   type Id,
   type LogLine,
+  type MigrationState,
   type Mode,
   type NodeLifecycle,
   type NodeState,
@@ -18,6 +19,7 @@ import {
   type Severity,
   type TrustLink,
   type UpdateGroupState,
+  type VirtualMachineInfo,
   type WorkloadState,
 } from "../core/contracts";
 
@@ -32,7 +34,10 @@ export type StatusIconKind =
   | "pause"
   | "cordon"
   | "power"
-  | "evacuate";
+  | "evacuate"
+  | "lock"
+  | "clock"
+  | "migrate";
 
 export interface ComponentViewModel {
   component: ComponentState;
@@ -94,6 +99,32 @@ export interface PartitionedComponents {
   componentsByNodeId: Map<Id, ComponentState[]>;
 }
 
+export interface NodeMemoryViewModel {
+  allocatedGiB: number;
+  capacityGiB: number;
+  freeGiB: number;
+  pct: number;
+  text: string;
+  freeText: string;
+  barColor: string;
+}
+
+export interface GroupMemoryHeadroomViewModel {
+  totalCapacityGiB: number;
+  totalAllocatedGiB: number;
+  totalFreeGiB: number;
+  schedulableFreeGiB: number;
+  schedulableNodeCount: number;
+  highestNodeAllocatedGiB: number;
+  requiredSpareGiB: number;
+  landingFreeGiB: number;
+  hasEnoughSpare: boolean;
+  summaryText: string;
+  formulaText: string;
+  statusIcon: StatusIconKind;
+  statusColor: string;
+}
+
 export interface NodeRowViewModel {
   node: NodeState;
   assessmentKey: "completed" | "progressing" | "degraded" | "outdated";
@@ -113,6 +144,8 @@ export interface NodeRowViewModel {
   ledColor: string;
   podCount: number;
   cpuText: string;
+  cpuPct: number;
+  memory?: NodeMemoryViewModel;
   components: NodeComponentViewModel[];
   trust?: NodeTrustViewModel;
 }
@@ -140,6 +173,7 @@ export interface GroupViewModel {
   rolloutDetailIcon?: StatusIconKind;
   rolloutDetailColor?: string;
   hasVms: boolean;
+  memoryHeadroom?: GroupMemoryHeadroomViewModel;
   trustSummary?: GroupTrustSummaryViewModel;
   nodes: NodeRowViewModel[];
 }
@@ -175,6 +209,97 @@ export interface WorkloadViewModel {
   readyColor: string;
   disruptionText?: string;
   sloTargetText?: string;
+  isVm: boolean;
+  memoryPerReplicaGiB?: number;
+}
+
+export interface VirtualMachineRowViewModel {
+  workloadId: Id;
+  name: string;
+  color: string;
+  podId?: Id;
+  nodeId: Id | null;
+  nodeName: string;
+  targetNodeName?: string;
+  status: string;
+  statusTone: "running" | "migrating" | "stopped" | "starting" | "error";
+  statusIcon: StatusIconKind;
+  statusColor: string;
+  liveMigratable: boolean;
+  liveMigratableText: "True" | "False";
+  liveMigratableIcon: StatusIconKind;
+  liveMigratableColor: string;
+  notMigratableReason?: string;
+  notMigratableMessage?: string;
+  notMigratableTooltip?: string;
+  evictionStrategy: VirtualMachineInfo["evictionStrategy"];
+  evictionBlocksDrain: boolean;
+  isBlockingDrain: boolean;
+  runStrategy?: VirtualMachineInfo["runStrategy"];
+  launcherOutdated: boolean;
+  outdatedText: "Yes" | "No";
+  guestOs?: string;
+  memoryGiB?: number;
+  memoryText?: string;
+  storageAccessMode?: VirtualMachineInfo["storageAccessMode"];
+  storageShortLabel?: "RWX" | "RWO";
+  migrationsLast24h?: number;
+  excessiveMigrations: boolean;
+  activeMigrationId?: Id;
+  activeMigrationPhase?: string;
+  activeMigrationProgressPct?: number;
+}
+
+export interface VirtualMachinesSummaryViewModel {
+  totalCount: number;
+  runningCount: number;
+  migratingCount: number;
+  stoppedCount: number;
+  startingCount: number;
+  notMigratableCount: number;
+  blockingCount: number;
+  outdatedCount: number;
+  totalMemoryGiB: number;
+  rows: VirtualMachineRowViewModel[];
+}
+
+export interface MigrationRowViewModel {
+  id: Id;
+  name: string;
+  workloadId: Id;
+  vmiName: string;
+  vmiColor: string;
+  podId: Id;
+  sourceNodeId: Id;
+  sourceNodeName: string;
+  targetNodeId?: Id;
+  targetNodeName?: string;
+  routeText: string;
+  phase: string;
+  phaseTone: "running" | "preparing" | "queued" | "succeeded" | "failed";
+  phaseIcon: StatusIconKind;
+  phaseColor: string;
+  isActive: boolean;
+  isRunning: boolean;
+  isTerminal: boolean;
+  progressPct: number;
+  trigger: MigrationState["trigger"];
+  triggerLabel: string;
+  startedAtSimSeconds: number;
+  finishedAtSimSeconds?: number;
+  durationSeconds: number;
+  durationText: string;
+  failureReason?: string;
+}
+
+export interface MigrationsSummaryViewModel {
+  totalCount: number;
+  activeCount: number;
+  runningCount: number;
+  queuedCount: number;
+  succeededCount: number;
+  failedCount: number;
+  rows: MigrationRowViewModel[];
 }
 
 export interface OperationLogRowViewModel {
@@ -428,6 +553,10 @@ export interface DebriefAvailabilityRow {
   sloTarget?: number;
   sloTargetText: string;
   sloMet: boolean;
+  isVm?: boolean;
+  vmStatus?: string;
+  launcherOutdated?: boolean;
+  migrationsLast24h?: number;
 }
 
 export interface DebriefMistakeRow {
@@ -941,6 +1070,32 @@ function summarizeNodeRow(
 
   const trust = node.trust ? summarizeNodeTrust(node.trust, caBadgeById) : undefined;
 
+  const cpuPct =
+    node.capacityCpu > 0 ? Math.round(clamp01(node.allocatedCpu / node.capacityCpu) * 100) : 0;
+
+  let memory: NodeMemoryViewModel | undefined;
+  if (node.capacityMemoryGiB !== undefined && node.capacityMemoryGiB > 0) {
+    const cap = Math.round(node.capacityMemoryGiB);
+    const alloc = Math.max(0, Math.round(node.allocatedMemoryGiB ?? 0));
+    const free = Math.max(0, cap - alloc);
+    const pct = Math.round(clamp01(alloc / cap) * 100);
+    const barColor =
+      pct >= 90
+        ? STATUS_COLORS.failed
+        : pct >= 75
+          ? STATUS_COLORS.working
+          : "#38bdf8";
+    memory = {
+      allocatedGiB: alloc,
+      capacityGiB: cap,
+      freeGiB: free,
+      pct,
+      text: `${alloc}/${cap} GiB`,
+      freeText: `${free} GiB free`,
+      barColor,
+    };
+  }
+
   return {
     node,
     assessmentKey,
@@ -965,8 +1120,97 @@ function summarizeNodeRow(
     ledColor: getHealthLedColor(node.healthLed),
     podCount,
     cpuText: `${node.allocatedCpu}/${node.capacityCpu}`,
+    cpuPct,
+    memory,
     components,
     trust,
+  };
+}
+
+function summarizeGroupMemoryHeadroom(
+  group: UpdateGroupState,
+  nodeRows: readonly NodeRowViewModel[],
+  vmMemoryByNode?: ReadonlyMap<Id, number>,
+): GroupMemoryHeadroomViewModel | undefined {
+  const withMem = nodeRows.filter((r) => r.memory !== undefined);
+  if (withMem.length === 0) return undefined;
+  if (withMem.every((r) => r.node.role === "control-plane")) return undefined;
+
+  let totalCapacityGiB = 0;
+  let totalAllocatedGiB = 0;
+  let totalFreeGiB = 0;
+  let schedulableFreeGiB = 0;
+  let schedulableNodeCount = 0;
+  let highestNodeAllocatedGiB = 0;
+  let unavailableCount = 0;
+  const schedulableFreeList: number[] = [];
+
+  for (const row of withMem) {
+    const mem = row.memory!;
+    totalCapacityGiB += mem.capacityGiB;
+    totalAllocatedGiB += mem.allocatedGiB;
+    totalFreeGiB += mem.freeGiB;
+    const nodePeakCandidate = vmMemoryByNode
+      ? Math.round(vmMemoryByNode.get(row.node.id) ?? 0)
+      : mem.allocatedGiB;
+    if (nodePeakCandidate > highestNodeAllocatedGiB) {
+      highestNodeAllocatedGiB = nodePeakCandidate;
+    }
+    const isLandingTarget = row.node.schedulable && row.node.lifecycle === "ready";
+    if (isLandingTarget) {
+      schedulableNodeCount++;
+      schedulableFreeGiB += mem.freeGiB;
+      schedulableFreeList.push(mem.freeGiB);
+    } else {
+      unavailableCount++;
+    }
+  }
+
+  const maxParallelDrains = Math.max(1, group.maxUnavailable);
+  const requiredSpareGiB = maxParallelDrains * highestNodeAllocatedGiB;
+
+  // Conservative landing room when maxParallelDrains nodes drain at once:
+  // drop the largest remaining schedulable nodes for any not-yet-draining drain slots.
+  const additionalDrainSlots = Math.max(0, maxParallelDrains - unavailableCount);
+  const sortedAsc = [...schedulableFreeList].sort((a, b) => a - b);
+  const keptCount = Math.max(0, sortedAsc.length - additionalDrainSlots);
+  let landingFreeGiB = 0;
+  for (let i = 0; i < keptCount; i++) {
+    landingFreeGiB += sortedAsc[i] ?? 0;
+  }
+
+  const hasEnoughSpare = requiredSpareGiB === 0 || landingFreeGiB >= requiredSpareGiB;
+  const tightHeadroom =
+    hasEnoughSpare && requiredSpareGiB > 0 && landingFreeGiB < requiredSpareGiB * 1.25;
+
+  let statusIcon: StatusIconKind = "check";
+  let statusColor: string = STATUS_COLORS.newVersion;
+  if (!hasEnoughSpare) {
+    statusIcon = "warning";
+    statusColor = STATUS_COLORS.failed;
+  } else if (tightHeadroom) {
+    statusIcon = "warning";
+    statusColor = STATUS_COLORS.working;
+  }
+
+  const summaryText = `RAM: ${schedulableFreeGiB} GiB free (${schedulableNodeCount}/${withMem.length} schedulable)`;
+  const peakKind = vmMemoryByNode ? "VM peak" : "peak";
+  const formulaText = `Drain headroom: ${landingFreeGiB} GiB vs ${requiredSpareGiB} GiB needed (${maxParallelDrains} × ${highestNodeAllocatedGiB} GiB ${peakKind})`;
+
+  return {
+    totalCapacityGiB,
+    totalAllocatedGiB,
+    totalFreeGiB,
+    schedulableFreeGiB,
+    schedulableNodeCount,
+    highestNodeAllocatedGiB,
+    requiredSpareGiB,
+    landingFreeGiB,
+    hasEnoughSpare,
+    summaryText,
+    formulaText,
+    statusIcon,
+    statusColor,
   };
 }
 
@@ -984,9 +1228,27 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
   }
 
   const podCountByNode = new Map<Id, number>();
+  const workloadById = new Map<Id, WorkloadState>();
+  let hasGuestVms = false;
+  for (const w of snapshot.workloads) {
+    workloadById.set(w.id, w);
+    if (w.vm !== undefined) {
+      hasGuestVms = true;
+    }
+  }
+  const vmMemoryByNode = hasGuestVms ? new Map<Id, number>() : undefined;
   for (const pod of snapshot.pods) {
     if (pod.nodeId && pod.phase !== "pending") {
       podCountByNode.set(pod.nodeId, (podCountByNode.get(pod.nodeId) ?? 0) + 1);
+      if (vmMemoryByNode) {
+        const w = workloadById.get(pod.workloadId);
+        if (w?.vm !== undefined && w.memoryPerReplicaGiB !== undefined) {
+          vmMemoryByNode.set(
+            pod.nodeId,
+            (vmMemoryByNode.get(pod.nodeId) ?? 0) + w.memoryPerReplicaGiB,
+          );
+        }
+      }
     }
   }
 
@@ -1110,6 +1372,7 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
     }
 
     const trustSummary = summarizeGroupTrust(nodeRows);
+    const memoryHeadroom = summarizeGroupMemoryHeadroom(group, nodeRows, vmMemoryByNode);
 
     return {
       id: group.id,
@@ -1134,6 +1397,7 @@ export function summarizeGroups(snapshot: ClusterSnapshot): GroupViewModel[] {
       rolloutDetailIcon,
       rolloutDetailColor,
       hasVms: groupNodes.some((n) => Boolean(n.hostServerId)),
+      memoryHeadroom,
       trustSummary,
       nodes: nodeRows,
     };
@@ -1273,8 +1537,358 @@ export function summarizeWorkloads(snapshot: ClusterSnapshot): WorkloadViewModel
       readyColor,
       disruptionText,
       sloTargetText: w.sloTarget !== undefined ? `${(w.sloTarget * 100).toFixed(1)}%` : undefined,
+      isVm: Boolean(w.vm),
+      memoryPerReplicaGiB: w.memoryPerReplicaGiB,
     };
   });
+}
+
+// ---------------------------------------------------------------------------
+// Virtual Machines & Live Migrations (snapshot workloads with .vm / .migrations)
+// ---------------------------------------------------------------------------
+
+function isTerminalMigrationPhase(phase: string): boolean {
+  return phase === "Succeeded" || phase === "Failed";
+}
+
+function migrationPhaseRank(phase: string): number {
+  switch (phase) {
+    case "Running":
+      return 0;
+    case "TargetReady":
+      return 1;
+    case "PreparingTarget":
+      return 2;
+    case "Scheduled":
+      return 3;
+    case "Scheduling":
+      return 4;
+    case "Pending":
+      return 5;
+    case "Failed":
+      return 6;
+    case "Succeeded":
+      return 7;
+    default:
+      return 5;
+  }
+}
+
+function classifyVmStatus(status: string): {
+  tone: VirtualMachineRowViewModel["statusTone"];
+  icon: StatusIconKind;
+  color: string;
+} {
+  const s = status.trim().toLowerCase();
+  if (s === "migrating") {
+    return { tone: "migrating", icon: "migrate", color: "#38bdf8" };
+  }
+  if (s === "running") {
+    return { tone: "running", icon: "check", color: STATUS_COLORS.newVersion };
+  }
+  if (s === "starting" || s === "provisioning" || s === "waitingforvolumebinding") {
+    return { tone: "starting", icon: "working", color: STATUS_COLORS.working };
+  }
+  if (s === "stopped" || s === "stopping" || s === "terminating" || s === "paused") {
+    return { tone: "stopped", icon: "power", color: "#94a3b8" };
+  }
+  if (s.includes("error") || s.includes("fail") || s.includes("crash") || s.includes("unschedulable")) {
+    return { tone: "error", icon: "error", color: STATUS_COLORS.failed };
+  }
+  return { tone: "running", icon: "info", color: STATUS_COLORS.oldVersion };
+}
+
+export function summarizeVirtualMachines(
+  snapshot: ClusterSnapshot,
+): VirtualMachinesSummaryViewModel | null {
+  const vmWorkloads = snapshot.workloads.filter((w) => w.vm !== undefined);
+  if (vmWorkloads.length === 0) return null;
+
+  const nodeById = new Map<Id, NodeState>();
+  for (const node of snapshot.nodes) {
+    nodeById.set(node.id, node);
+  }
+
+  const podByWorkloadId = new Map<Id, ClusterSnapshot["pods"][number]>();
+  for (const pod of snapshot.pods) {
+    const existing = podByWorkloadId.get(pod.workloadId);
+    if (!existing || (existing.phase === "terminating" && pod.phase !== "terminating")) {
+      podByWorkloadId.set(pod.workloadId, pod);
+    }
+  }
+
+  const migrationById = new Map<Id, MigrationState>();
+  const activeMigrationByWorkload = new Map<Id, MigrationState>();
+  for (const m of snapshot.migrations ?? []) {
+    migrationById.set(m.id, m);
+    if (!isTerminalMigrationPhase(m.phase)) {
+      activeMigrationByWorkload.set(m.workloadId, m);
+    }
+  }
+
+  let runningCount = 0;
+  let migratingCount = 0;
+  let stoppedCount = 0;
+  let startingCount = 0;
+  let notMigratableCount = 0;
+  let blockingCount = 0;
+  let outdatedCount = 0;
+  let totalMemoryGiB = 0;
+
+  const rows: VirtualMachineRowViewModel[] = vmWorkloads.map((w) => {
+    const vm = w.vm!;
+    const pod = podByWorkloadId.get(w.id);
+    const nodeId = pod?.nodeId ?? null;
+    const node = nodeId ? nodeById.get(nodeId) : undefined;
+    const nodeName = node?.name ?? nodeId ?? "—";
+
+    const activeMigration =
+      (pod?.migrationId ? migrationById.get(pod.migrationId) : undefined) ??
+      activeMigrationByWorkload.get(w.id);
+    const activeNonTerminal =
+      activeMigration && !isTerminalMigrationPhase(activeMigration.phase)
+        ? activeMigration
+        : undefined;
+    const targetNodeName = activeNonTerminal?.targetNodeId
+      ? nodeById.get(activeNonTerminal.targetNodeId)?.name ?? activeNonTerminal.targetNodeId
+      : undefined;
+
+    const statusInfo = classifyVmStatus(vm.status);
+    if (statusInfo.tone === "running") runningCount++;
+    else if (statusInfo.tone === "migrating") migratingCount++;
+    else if (statusInfo.tone === "stopped") stoppedCount++;
+    else if (statusInfo.tone === "starting") startingCount++;
+
+    const liveMigratable = vm.liveMigratable;
+    if (!liveMigratable) notMigratableCount++;
+
+    const notMigratableReason = vm.notMigratableReason?.trim() || undefined;
+    const notMigratableMessage = vm.notMigratableMessage?.trim() || undefined;
+    const tooltipParts: string[] = [];
+    if (notMigratableReason) tooltipParts.push(notMigratableReason);
+    if (notMigratableMessage) tooltipParts.push(notMigratableMessage);
+    const notMigratableTooltip = tooltipParts.length > 0 ? tooltipParts.join(": ") : undefined;
+
+    const evictionBlocksDrain =
+      !liveMigratable && statusInfo.tone !== "stopped" && vm.evictionStrategy === "LiveMigrate";
+    if (evictionBlocksDrain) blockingCount++;
+    const isBlockingDrain = evictionBlocksDrain && node?.lifecycle === "draining";
+
+    const launcherOutdated = Boolean(vm.launcherOutdated);
+    if (launcherOutdated) outdatedCount++;
+
+    const memoryGiB = w.memoryPerReplicaGiB;
+    if (memoryGiB !== undefined && Number.isFinite(memoryGiB)) {
+      totalMemoryGiB += memoryGiB;
+    }
+
+    const storageShortLabel: VirtualMachineRowViewModel["storageShortLabel"] =
+      vm.storageAccessMode === "ReadWriteMany"
+        ? "RWX"
+        : vm.storageAccessMode === "ReadWriteOnce"
+          ? "RWO"
+          : undefined;
+
+    const migrationsLast24h = vm.migrationsLast24h;
+
+    return {
+      workloadId: w.id,
+      name: w.name,
+      color: getWorkloadColor(w.colorIndex),
+      podId: pod?.id,
+      nodeId,
+      nodeName,
+      targetNodeName,
+      status: vm.status,
+      statusTone: statusInfo.tone,
+      statusIcon: statusInfo.icon,
+      statusColor: statusInfo.color,
+      liveMigratable,
+      liveMigratableText: liveMigratable ? "True" : "False",
+      liveMigratableIcon: liveMigratable ? "check" : "lock",
+      liveMigratableColor: liveMigratable ? STATUS_COLORS.newVersion : STATUS_COLORS.failed,
+      notMigratableReason,
+      notMigratableMessage,
+      notMigratableTooltip,
+      evictionStrategy: vm.evictionStrategy,
+      evictionBlocksDrain,
+      isBlockingDrain,
+      runStrategy: vm.runStrategy,
+      launcherOutdated,
+      outdatedText: launcherOutdated ? "Yes" : "No",
+      guestOs: vm.guestOs?.trim() || undefined,
+      memoryGiB,
+      memoryText: memoryGiB !== undefined ? `${memoryGiB} GiB` : undefined,
+      storageAccessMode: vm.storageAccessMode,
+      storageShortLabel,
+      migrationsLast24h,
+      excessiveMigrations: (migrationsLast24h ?? 0) >= 12,
+      activeMigrationId: activeNonTerminal?.id,
+      activeMigrationPhase: activeNonTerminal?.phase,
+      activeMigrationProgressPct:
+        activeNonTerminal && activeNonTerminal.phase === "Running"
+          ? Math.round(clamp01(activeNonTerminal.progress) * 100)
+          : undefined,
+    };
+  });
+
+  return {
+    totalCount: rows.length,
+    runningCount,
+    migratingCount,
+    stoppedCount,
+    startingCount,
+    notMigratableCount,
+    blockingCount,
+    outdatedCount,
+    totalMemoryGiB: Math.round(totalMemoryGiB),
+    rows,
+  };
+}
+
+function formatMigrationTriggerLabel(trigger: MigrationState["trigger"]): string {
+  switch (trigger) {
+    case "evacuation":
+      return "Evacuation";
+    case "workload-update":
+      return "Workload update";
+    case "manual":
+      return "Manual";
+  }
+}
+
+function classifyMigrationPhase(phase: string): {
+  tone: MigrationRowViewModel["phaseTone"];
+  icon: StatusIconKind;
+  color: string;
+} {
+  switch (phase) {
+    case "Running":
+      return { tone: "running", icon: "migrate", color: "#38bdf8" };
+    case "TargetReady":
+    case "PreparingTarget":
+    case "Scheduled":
+      return { tone: "preparing", icon: "working", color: STATUS_COLORS.working };
+    case "Scheduling":
+    case "Pending":
+      return { tone: "queued", icon: "clock", color: STATUS_COLORS.cordoned };
+    case "Succeeded":
+      return { tone: "succeeded", icon: "check", color: STATUS_COLORS.newVersion };
+    case "Failed":
+      return { tone: "failed", icon: "error", color: STATUS_COLORS.failed };
+    default:
+      return { tone: "preparing", icon: "working", color: STATUS_COLORS.oldVersion };
+  }
+}
+
+export function summarizeMigrations(
+  snapshot: ClusterSnapshot,
+): MigrationsSummaryViewModel | null {
+  if (snapshot.migrations === undefined) return null;
+
+  const nodeNameById = new Map<Id, string>();
+  for (const node of snapshot.nodes) {
+    nodeNameById.set(node.id, node.name);
+  }
+
+  const workloadById = new Map<Id, WorkloadState>();
+  for (const w of snapshot.workloads) {
+    workloadById.set(w.id, w);
+  }
+
+  let activeCount = 0;
+  let runningCount = 0;
+  let queuedCount = 0;
+  let succeededCount = 0;
+  let failedCount = 0;
+
+  const rows: MigrationRowViewModel[] = snapshot.migrations.map((m, idx) => {
+    const workload = workloadById.get(m.workloadId);
+    const vmiName = workload?.name ?? m.workloadId;
+    const vmiColor = getWorkloadColor(workload?.colorIndex ?? idx);
+    const sourceNodeName = nodeNameById.get(m.sourceNodeId) ?? m.sourceNodeId;
+    const targetNodeName = m.targetNodeId
+      ? nodeNameById.get(m.targetNodeId) ?? m.targetNodeId
+      : undefined;
+
+    const isTerminal = isTerminalMigrationPhase(m.phase);
+    const isActive = !isTerminal;
+    const isRunning = m.phase === "Running";
+
+    if (isActive) {
+      activeCount++;
+      if (isRunning) runningCount++;
+      if (m.phase === "Pending" || m.phase === "Scheduling") queuedCount++;
+    } else if (m.phase === "Succeeded") {
+      succeededCount++;
+    } else if (m.phase === "Failed") {
+      failedCount++;
+    }
+
+    const phaseInfo = classifyMigrationPhase(m.phase);
+    const routeText = targetNodeName
+      ? `${sourceNodeName} → ${targetNodeName}`
+      : m.phase === "Failed"
+        ? `${sourceNodeName} → unscheduled`
+        : `${sourceNodeName} → scheduling…`;
+
+    const endSim = m.finishedAtSimSeconds ?? snapshot.simSeconds;
+    const durationSeconds = Math.max(0, endSim - m.startedAtSimSeconds);
+
+    return {
+      id: m.id,
+      name: m.name,
+      workloadId: m.workloadId,
+      vmiName,
+      vmiColor,
+      podId: m.podId,
+      sourceNodeId: m.sourceNodeId,
+      sourceNodeName,
+      targetNodeId: m.targetNodeId,
+      targetNodeName,
+      routeText,
+      phase: m.phase,
+      phaseTone: phaseInfo.tone,
+      phaseIcon: phaseInfo.icon,
+      phaseColor: phaseInfo.color,
+      isActive,
+      isRunning,
+      isTerminal,
+      progressPct: Math.round(clamp01(m.progress) * 100),
+      trigger: m.trigger,
+      triggerLabel: formatMigrationTriggerLabel(m.trigger),
+      startedAtSimSeconds: m.startedAtSimSeconds,
+      finishedAtSimSeconds: m.finishedAtSimSeconds,
+      durationSeconds,
+      durationText: formatDurationSince(durationSeconds),
+      failureReason: m.failureReason?.trim() || undefined,
+    };
+  });
+
+  rows.sort((a, b) => {
+    if (a.isActive !== b.isActive) {
+      return a.isActive ? -1 : 1;
+    }
+    if (a.isActive) {
+      const rankDiff = migrationPhaseRank(a.phase) - migrationPhaseRank(b.phase);
+      if (rankDiff !== 0) return rankDiff;
+      return a.startedAtSimSeconds - b.startedAtSimSeconds;
+    }
+    const endA = a.finishedAtSimSeconds ?? a.startedAtSimSeconds;
+    const endB = b.finishedAtSimSeconds ?? b.startedAtSimSeconds;
+    if (endB !== endA) return endB - endA;
+    return b.startedAtSimSeconds - a.startedAtSimSeconds;
+  });
+
+  return {
+    totalCount: rows.length,
+    activeCount,
+    runningCount,
+    queuedCount,
+    succeededCount,
+    failedCount,
+    rows,
+  };
 }
 
 export function hasCommandLogLines(logLines: readonly LogLine[] | undefined): boolean {
@@ -2429,7 +3043,14 @@ export function summarizeTrustLinks(
 
 export function buildDebriefViewModel(
   report: ScoreReport,
-  workloads: readonly { id: Id; name: string; kind: "app" | "platform"; colorIndex: number; sloTarget?: number }[],
+  workloads: readonly {
+    id: Id;
+    name: string;
+    kind: "app" | "platform";
+    colorIndex: number;
+    sloTarget?: number;
+    vm?: VirtualMachineInfo;
+  }[],
   decisionPrompts?: ReadonlyMap<Id, string>,
 ): DebriefViewModel {
   const workloadById = new Map(workloads.map((w) => [w.id, w]));
@@ -2460,7 +3081,8 @@ export function buildDebriefViewModel(
     const availability = report.availabilityByWorkload[id] ?? 1;
     const sloMet = report.sloMet[id] ?? true;
     const sloTarget = w?.sloTarget;
-    return {
+    const vm = w?.vm;
+    const row: DebriefAvailabilityRow = {
       workloadId: id,
       name: w?.name ?? id,
       kind: w?.kind ?? "unknown",
@@ -2471,6 +3093,15 @@ export function buildDebriefViewModel(
       sloTargetText: sloTarget !== undefined ? `${(clamp01(sloTarget) * 100).toFixed(2)}%` : "—",
       sloMet,
     };
+    if (vm) {
+      row.isVm = true;
+      row.vmStatus = vm.status;
+      row.launcherOutdated = Boolean(vm.launcherOutdated);
+      if (vm.migrationsLast24h !== undefined) {
+        row.migrationsLast24h = vm.migrationsLast24h;
+      }
+    }
+    return row;
   });
 
   const totalScore = Math.max(0, Math.min(100, Math.round(report.total)));
@@ -2556,7 +3187,7 @@ export function resolveKeyAction(ctx: KeyContext): KeyAction | null {
     }
     if (ctx.key >= "1" && ctx.key <= "9") {
       const idx = Number(ctx.key) - 1;
-      if (idx >= 0 && idx < Math.min(5, commandOptions)) {
+      if (idx >= 0 && idx < Math.min(9, commandOptions)) {
         return { type: "decision-pick", index: idx };
       }
       // Suppress global scenario hotkeys while a command picker is open.

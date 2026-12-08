@@ -1767,4 +1767,360 @@ describe("createUI", () => {
 
     ui.dispose();
   });
+
+  it("hides Virtual Machines, Migrations, and memory bars for lessons 1-5 and renders them cleanly for Lesson 6", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: false, speed: 60, captionsOn: true, autoFollow: false };
+
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "happy");
+
+    // 1. Lessons 1-5 snapshot (no workload.vm, no snapshot.migrations, no capacityMemoryGiB)
+    ui.update(makeSnapshot(), playback);
+    const hudLayer = root.findAll((n) => n.classList.contains("hud-layer"))[0]!;
+    const vmsSection = root.findAll((n) => n.classList.contains("vms-section"))[0]!;
+    const migrationsSection = root.findAll((n) => n.classList.contains("migrations-section"))[0]!;
+
+    expect(hudLayer.classList.contains("hud-has-virt")).toBe(false);
+    expect(vmsSection.classList.contains("ui-hidden")).toBe(true);
+    expect(migrationsSection.classList.contains("ui-hidden")).toBe(true);
+    expect(root.findAll((n) => n.classList.contains("node-resources-row"))).toHaveLength(0);
+    expect(root.findAll((n) => n.classList.contains("node-mem-compact-summary"))).toHaveLength(0);
+
+    // 2. Lesson 6 snapshot with VMs, container workloads, active + failed + finished migrations, and worker RAM headroom
+    const base = makeSnapshot();
+    const virtSnap = makeSnapshot({
+      simSeconds: 1200,
+      nodes: [
+        { ...base.nodes[0]!, id: "cp-0", name: "cp-0", role: "control-plane", groupId: "master" },
+        {
+          ...base.nodes[1]!,
+          id: "w-0",
+          name: "worker-0",
+          role: "worker",
+          groupId: "worker",
+          lifecycle: "ready",
+          schedulable: true,
+          capacityCpu: 16,
+          allocatedCpu: 10,
+          capacityMemoryGiB: 512,
+          allocatedMemoryGiB: 192,
+        },
+        {
+          ...base.nodes[1]!,
+          id: "w-1",
+          name: "worker-1",
+          role: "worker",
+          groupId: "worker",
+          lifecycle: "draining",
+          schedulable: false,
+          capacityCpu: 16,
+          allocatedCpu: 8,
+          capacityMemoryGiB: 512,
+          allocatedMemoryGiB: 160,
+        },
+      ],
+      groups: [
+        { ...base.groups[0]!, id: "master", nodeIds: ["cp-0"] },
+        { ...base.groups[1]!, id: "worker", nodeIds: ["w-0", "w-1"], maxUnavailable: 1 },
+      ],
+      workloads: [
+        ...base.workloads,
+        {
+          id: "vm-erp-1",
+          name: "erp-app-01",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 2,
+          colorIndex: 1,
+          availableReplicas: 1,
+          memoryPerReplicaGiB: 16,
+          vm: {
+            evictionStrategy: "LiveMigrate",
+            liveMigratable: true,
+            status: "Migrating",
+            runStrategy: "Always",
+            launcherOutdated: true,
+            guestOs: "RHEL 9",
+            storageAccessMode: "ReadWriteMany",
+            migrationsLast24h: 2,
+          },
+        },
+        {
+          id: "vm-legacy",
+          name: "legacy-erp-db",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 4,
+          colorIndex: 5,
+          availableReplicas: 1,
+          memoryPerReplicaGiB: 32,
+          vm: {
+            evictionStrategy: "LiveMigrate",
+            liveMigratable: false,
+            notMigratableReason: "DisksNotLiveMigratable",
+            notMigratableMessage:
+              "cannot migrate VMI: PVC legacy-erp-db-disk is not shared, live migration requires that all PVCs must be shared (using ReadWriteMany access mode)",
+            status: "Running",
+            runStrategy: "Always",
+            launcherOutdated: false,
+            guestOs: "RHEL 9",
+            storageAccessMode: "ReadWriteOnce",
+          },
+        },
+        {
+          id: "vm-sql",
+          name: "sql-01",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 4,
+          colorIndex: 2,
+          availableReplicas: 1,
+          memoryPerReplicaGiB: 64,
+          vm: {
+            evictionStrategy: "LiveMigrateIfPossible",
+            liveMigratable: true,
+            status: "Running",
+            runStrategy: "Always",
+            launcherOutdated: false,
+            guestOs: "Windows Server 2022",
+            storageAccessMode: "ReadWriteMany",
+            migrationsLast24h: 1,
+          },
+        },
+      ],
+      pods: [
+        ...base.pods,
+        { id: "p-erp-1", workloadId: "vm-erp-1", nodeId: "w-1", phase: "running", migrationId: "mig-run" },
+        { id: "p-legacy", workloadId: "vm-legacy", nodeId: "w-1", phase: "running" },
+        { id: "p-sql", workloadId: "vm-sql", nodeId: "w-0", phase: "running" },
+      ],
+      migrations: [
+        {
+          id: "mig-run",
+          name: "kubevirt-evacuation-7x2kq",
+          workloadId: "vm-erp-1",
+          podId: "p-erp-1",
+          sourceNodeId: "w-1",
+          targetNodeId: "w-0",
+          phase: "Running",
+          progress: 0.55,
+          trigger: "evacuation",
+          startedAtSimSeconds: 1160,
+        },
+        {
+          id: "mig-fail",
+          name: "kubevirt-migrate-vm-a9b2c",
+          workloadId: "vm-sql",
+          podId: "p-sql",
+          sourceNodeId: "w-1",
+          targetNodeId: "w-0",
+          phase: "Failed",
+          progress: 0.3,
+          trigger: "manual",
+          startedAtSimSeconds: 900,
+          finishedAtSimSeconds: 1050,
+          failureReason: "Live migration stuck for 150 seconds and has been aborted",
+        },
+        {
+          id: "mig-ok",
+          name: "kubevirt-workload-update-m1n2o",
+          workloadId: "vm-sql",
+          podId: "p-sql",
+          sourceNodeId: "w-1",
+          targetNodeId: "w-0",
+          phase: "Succeeded",
+          progress: 1,
+          trigger: "workload-update",
+          startedAtSimSeconds: 800,
+          finishedAtSimSeconds: 870,
+        },
+      ],
+    });
+
+    ui.update(virtSnap, playback);
+
+    // Virtual Machines panel visible with exact required headers and metadata
+    expect(hudLayer.classList.contains("hud-has-virt")).toBe(true);
+    expect(vmsSection.classList.contains("ui-hidden")).toBe(false);
+    const vmHeaders = vmsSection.findAll((n) => n.tagName === "TH").map((th) => th.textContent);
+    expect(vmHeaders).toEqual(["NAME", "NODE", "STATUS", "LIVE-MIGRATABLE", "EVICTION", "OUTDATED"]);
+    expect(vmsSection.textContent).toContain("erp-app-01");
+    expect(vmsSection.textContent).toContain("Windows Server 2022");
+    expect(vmsSection.textContent).toContain("ReadWriteMany");
+    expect(vmsSection.textContent).toContain("ReadWriteOnce");
+    expect(vmsSection.textContent).toContain("DisksNotLiveMigratable");
+    expect(vmsSection.textContent).toContain("LiveMigrateIfPossible");
+    expect(vmsSection.textContent).toContain("Migrating 55%");
+
+    // Blocking non-migratable VM row on draining node gets blocking highlight
+    const legacyRow = vmsSection.findAll((n) => n.getAttribute("data-vm-id") === "vm-legacy")[0]!;
+    expect(legacyRow.classList.contains("vm-row-blocking")).toBe(true);
+
+    // Filter chips narrow visible VM rows cleanly
+    const notMigBtn = vmsSection.findAll((n) => n.getAttribute("data-vm-filter") === "not-migratable")[0]!;
+    notMigBtn.click();
+    expect(vmsSection.findAll((n) => n.classList.contains("vm-row"))).toHaveLength(1);
+    expect(vmsSection.textContent).toContain("legacy-erp-db");
+
+    // Migrations panel visible with oc get vmim -A headers, route, progressbar, trigger badges, failure reason
+    expect(migrationsSection.classList.contains("ui-hidden")).toBe(false);
+    const migHeaders = migrationsSection.findAll((n) => n.tagName === "TH").map((th) => th.textContent);
+    expect(migHeaders).toEqual(["NAME", "PHASE", "VMI"]);
+    expect(migrationsSection.textContent).toContain("kubevirt-evacuation-7x2kq");
+    expect(migrationsSection.textContent).toContain("worker-1 → worker-0");
+    expect(migrationsSection.textContent).toContain("Running 55%");
+    expect(migrationsSection.textContent).toContain("Evacuation");
+    expect(migrationsSection.textContent).toContain("Workload update");
+    expect(migrationsSection.textContent).toContain("Manual");
+    expect(migrationsSection.textContent).toContain("Live migration stuck for 150 seconds and has been aborted");
+    const progBar = migrationsSection.findAll((n) => n.getAttribute("role") === "progressbar")[0]!;
+    expect(progBar.getAttribute("aria-valuenow")).toBe("55");
+
+    // Worker memory headroom rendered alongside CPU without clobbering container workloads
+    const resRows = root.findAll((n) => n.classList.contains("node-resources-row"));
+    expect(resRows).toHaveLength(2);
+    expect(resRows[0]!.textContent).toContain("CPU");
+    expect(resRows[0]!.textContent).toContain("10/16");
+    expect(resRows[0]!.textContent).toContain("RAM");
+    expect(resRows[0]!.textContent).toContain("192/512 GiB");
+    expect(resRows[0]!.textContent).toContain("320 GiB free");
+
+    const workloadsGrid = root.findAll((n) => n.classList.contains("workloads-grid"))[0]!;
+    expect(workloadsGrid.textContent).toContain("postgres");
+    expect(workloadsGrid.textContent).not.toContain("legacy-erp-db");
+
+    // Switching back to a non-VM snapshot cleanly hides VM & Migrations panels
+    ui.update(makeSnapshot(), playback);
+    expect(hudLayer.classList.contains("hud-has-virt")).toBe(false);
+    expect(vmsSection.classList.contains("ui-hidden")).toBe(true);
+    expect(migrationsSection.classList.contains("ui-hidden")).toBe(true);
+
+    ui.dispose();
+  });
+
+  it("renders HCO condition lines, 429 drain output, command picker, and VM debrief cards cleanly", () => {
+    const root = new FakeNode("div");
+    const cb = makeCallbacks();
+    const ui = createUI(root as unknown as HTMLElement, cb);
+    const playback: PlaybackState = { playing: false, speed: 60, captionsOn: true, autoFollow: false };
+
+    ui.startRun(SAMPLE_LESSONS[0]!, "challenge", "happy");
+
+    const hcoLines = [
+      "ReconcileComplete\tTrue\tReconcile completed successfully",
+      "Available\tTrue\tReconcile completed successfully",
+      "Progressing\tFalse\tReconcile completed successfully",
+      "Degraded\tFalse\tReconcile completed successfully",
+      "Upgradeable\tTrue\tReconcile completed successfully",
+    ].join("\n");
+
+    const snap = makeSnapshot({
+      simSeconds: 300,
+      components: [
+        {
+          id: "hco",
+          name: "kubevirt-hyperconverged",
+          group: "OpenShift Virtualization",
+          version: "4.21.z",
+          available: true,
+          progressing: false,
+          degraded: false,
+          message: hcoLines,
+        },
+      ],
+      workloads: [
+        {
+          id: "vm-sql",
+          name: "sql-01",
+          kind: "app",
+          replicas: 1,
+          cpuPerReplica: 4,
+          colorIndex: 1,
+          availableReplicas: 1,
+          sloTarget: 0.999,
+          memoryPerReplicaGiB: 64,
+          vm: {
+            evictionStrategy: "LiveMigrate",
+            liveMigratable: true,
+            status: "Running",
+            launcherOutdated: true,
+            migrationsLast24h: 2,
+          },
+        },
+      ],
+      migrations: [],
+      operationLog: [
+        {
+          at: 10,
+          kind: "command",
+          shellPrompt: "admin@bastion:~$",
+          text: "oc adm drain worker-2 --ignore-daemonsets --delete-emptydir-data",
+        },
+        {
+          at: 15,
+          kind: "output",
+          level: "warning",
+          text: 'error when evicting pods/"virt-launcher-sql-01-x8k2p" -n "prod" (will retry after 5s): admission webhook "virt-launcher-eviction-interceptor.kubevirt.io" denied the request: Eviction triggered evacuation of VMI "prod/sql-01"',
+        },
+      ],
+      pendingDecision: {
+        id: "maint-step-1",
+        style: "command",
+        shellPrompt: "admin@bastion:~$",
+        prompt: "Migrate sql-01 off worker-2 before draining:",
+        options: [
+          { id: "migrate-sql", label: "virtctl migrate sql-01" },
+          { id: "cancel", label: "virtctl migrate-cancel sql-01" },
+        ],
+      },
+    });
+
+    ui.update(snap, playback);
+
+    // Multi-line HCO condition message renders with multiline monospace class
+    const multiMsg = root.findAll((n) => n.classList.contains("comp-message-multiline"))[0]!;
+    expect(multiMsg.textContent).toContain("ReconcileComplete");
+    expect(multiMsg.textContent).toContain("Upgradeable");
+
+    // Terminal renders 429 drain output line verbatim
+    const opLog = root.findAll((n) => n.classList.contains("op-log-panel"))[0]!;
+    expect(opLog.classList.contains("op-log-terminal")).toBe(true);
+    expect(opLog.textContent).toContain("virt-launcher-eviction-interceptor.kubevirt.io");
+    expect(opLog.textContent).toContain('Eviction triggered evacuation of VMI "prod/sql-01"');
+
+    // Command picker chooses virtctl command via keyboard digit
+    fakeDoc.dispatchKey({ key: "1" });
+    expect(cb.onAction).toHaveBeenCalledWith({
+      type: "choose",
+      decisionId: "maint-step-1",
+      optionId: "migrate-sql",
+    });
+
+    // Debrief renders VM tags and multi-line per-VM migration summary cleanly
+    const report: ScoreReport = {
+      availabilityByWorkload: { "vm-sql": 1 },
+      sloMet: { "vm-sql": true },
+      durationSimSeconds: 3600,
+      mistakes: [],
+      total: 96,
+      debrief: [
+        {
+          title: "VM Migrations & Outdated Launchers",
+          body: "sql-01: 2 migrations (65s, 58s), 0 failures\nlegacy-erp-db: 0 migrations (outdated launcher)",
+        },
+      ],
+    };
+    ui.showDebrief(report);
+    const debrief = root.findAll((n) => n.classList.contains("debrief-screen"))[0]!;
+    expect(debrief.textContent).toContain("sql-01");
+    expect(debrief.textContent).toContain("VM");
+    expect(debrief.textContent).toContain("2×");
+    expect(debrief.textContent).toContain("Outdated");
+    expect(debrief.findAll((n) => n.classList.contains("debrief-note-card-multiline"))).toHaveLength(1);
+    expect(debrief.textContent).toContain("sql-01: 2 migrations");
+
+    ui.dispose();
+  });
 });

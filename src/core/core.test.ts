@@ -411,4 +411,68 @@ describe("core primitives", () => {
     expect(res3.complete).toBe(true);
     expect(cluster.pods.find((p) => p.workloadId === "ds-agent")?.nodeId).toBe("w-0");
   });
+
+  it("tracks memory capacity/allocation, VM metadata, migrationId cloning, and node placement constraints", () => {
+    const spec = makeTestSpec();
+    spec.machines[1]!.capacityMemoryGiB = 128;
+    spec.machines[2]!.capacityMemoryGiB = 128;
+    spec.workloads = [
+      {
+        id: "vm-big",
+        name: "vm-big",
+        kind: "app",
+        replicas: 1,
+        cpuPerReplica: 2,
+        memoryPerReplicaGiB: 96,
+        colorIndex: 0,
+        vm: {
+          evictionStrategy: "LiveMigrate",
+          liveMigratable: true,
+          status: "Running",
+          runStrategy: "Always",
+          guestOs: "RHEL 9",
+          storageAccessMode: "ReadWriteMany",
+        },
+      },
+      {
+        id: "vm-second",
+        name: "vm-second",
+        kind: "app",
+        replicas: 1,
+        cpuPerReplica: 2,
+        memoryPerReplicaGiB: 64,
+        colorIndex: 1,
+        vm: {
+          evictionStrategy: "LiveMigrate",
+          liveMigratable: true,
+          status: "Running",
+          runStrategy: "Always",
+        },
+      },
+    ];
+
+    const cluster = buildCoreCluster(spec);
+    placeInitialPods(cluster, { "vm-big": "w-0" });
+
+    const w0 = cluster.nodes.find((n) => n.id === "w-0")!;
+    const w1 = cluster.nodes.find((n) => n.id === "w-1")!;
+    const cp0 = cluster.nodes.find((n) => n.id === "cp-0")!;
+    expect(cp0.capacityMemoryGiB).toBeUndefined();
+    expect(cp0.allocatedMemoryGiB).toBeUndefined();
+    expect(w0.allocatedMemoryGiB).toBe(96);
+    expect(w1.allocatedMemoryGiB).toBe(64);
+
+    // Extra reservation (e.g. target migration pod) consumes headroom and blocks overcommitting memory.
+    const extra = { memoryGiBByNode: new Map([["w-1", 40]]) };
+    recomputeNodeAllocations(cluster, extra);
+    expect(w1.allocatedMemoryGiB).toBe(104);
+    const targetForBig = selectBestNode(cluster.workloads[0]!, cluster, undefined, {
+      excludeNodeIds: new Set(["w-0"]),
+    });
+    expect(targetForBig).toBeUndefined();
+
+    // clonePods preserves migrationId.
+    cluster.pods[0]!.migrationId = "vmim-1";
+    expect(clonePods(cluster.pods)[0]?.migrationId).toBe("vmim-1");
+  });
 });

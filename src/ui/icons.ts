@@ -28,7 +28,9 @@ export type UiIconName =
   | "key"
   | "link"
   | "unlink"
-  | "clock";
+  | "clock"
+  | "vm"
+  | "migrate";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -188,6 +190,17 @@ const ICON_SHAPES: Record<UiIconName, SvgShapeSpec[]> = {
   clock: [
     { tag: "circle", cx: "12", cy: "12", r: "9" },
     { tag: "polyline", points: "12 7 12 12 15.5 14" },
+  ],
+  vm: [
+    { tag: "rect", x: "3", y: "4", width: "18", height: "13", rx: "2" },
+    { tag: "line", x1: "8", y1: "21", x2: "16", y2: "21" },
+    { tag: "line", x1: "12", y1: "17", x2: "12", y2: "21" },
+  ],
+  migrate: [
+    { tag: "polyline", points: "16 3 21 8 16 13" },
+    { tag: "line", x1: "21", y1: "8", x2: "7", y2: "8" },
+    { tag: "polyline", points: "8 21 3 16 8 11" },
+    { tag: "line", x1: "3", y1: "16", x2: "17", y2: "16" },
   ],
 };
 

@@ -30,9 +30,11 @@ import {
   summarizeControlPlane,
   summarizeDatastore,
   summarizeGroups,
+  summarizeMigrations,
   summarizeOperationLog,
   summarizeTerminalSessions,
   summarizeTrustLinks,
+  summarizeVirtualMachines,
   summarizeWorkloads,
   type CaBadgeViewModel,
   type NodeComponentViewModel,
@@ -154,6 +156,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   let opLogIsTerminal = false;
   let selectedOpLogHost = "all";
   let workloadsCollapsed = false;
+  let vmsCollapsed = false;
+  let vmFilter: "all" | "migrating" | "not-migratable" | "outdated" = "all";
+  let migrationsCollapsed = false;
   let eventLogCollapsed = true;
   let decisionMinimized = false;
   let commandDecisionId: Id = "";
@@ -170,6 +175,8 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   // Render memo keys to keep 60fps updates light and preserve DOM interactions
   let lastComponentsKey = "";
   let lastCertsKey = "";
+  let lastVmsKey = "";
+  let lastMigrationsKey = "";
   let lastTrustLinksKey = "";
   let lastDatastoreKey = "";
   let lastGroupsKey = "";
@@ -277,10 +284,12 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   const cpSummaryBox = el("div", "cp-summary-card");
   const datastoreCard = el("section", "datastore-card ui-hidden");
   datastoreCard.setAttribute("aria-label", "Consensus Datastore Quorum");
+  const vmsSection = el("section", "section-block vms-section ui-hidden");
+  vmsSection.setAttribute("aria-label", "Virtual Machines");
   const compGroupsContainer = el("div", "section-block hud-left-details");
   const certsPanelWrap = el("div", "certs-panel ui-hidden");
   certsPanelWrap.setAttribute("aria-label", "Certificates");
-  leftBody.append(leftSubHeader, cpSummaryBox, datastoreCard, compGroupsContainer, certsPanelWrap);
+  leftBody.append(leftSubHeader, cpSummaryBox, datastoreCard, vmsSection, compGroupsContainer, certsPanelWrap);
   leftPanel.append(leftHeader, leftBody);
 
   function syncLeftPanelMode(): void {
@@ -367,6 +376,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   const alertsList = el("div", "alerts-list");
   healthSection.append(healthHeading, alertsList);
 
+  const migrationsSection = el("section", "section-block migrations-section ui-hidden");
+  migrationsSection.setAttribute("aria-label", "Migrations");
+
   const workloadsSection = el("section", "section-block");
   const workloadsHeaderBtn = el("button", "comp-group-header hud-right-details");
   workloadsHeaderBtn.type = "button";
@@ -398,7 +410,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     eventLogList.classList.toggle("ui-hidden", eventLogCollapsed);
   });
 
-  rightBody.append(trustLinksSection, groupsSection, healthSection, workloadsSection, eventLogSection);
+  rightBody.append(trustLinksSection, groupsSection, healthSection, migrationsSection, workloadsSection, eventLogSection);
   rightPanel.append(rightHeader, rightBody);
 
   function syncRightPanelMode(): void {
@@ -831,14 +843,18 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       if (lesson.available) {
         const meta = el("div", "lesson-card-meta");
         const hostCount = lesson.cluster.hosts?.length ?? 0;
-        const hasVms = hostCount > 0 || lesson.cluster.machines.some((m) => Boolean(m.hostServerId));
-        const machineWord = hasVms ? "VMs" : "servers";
+        const hasHostVms = hostCount > 0 || lesson.cluster.machines.some((m) => Boolean(m.hostServerId));
+        const machineWord = hasHostVms ? "VMs" : "servers";
         const hostText = hostCount > 0 ? `${hostCount} hosts · ` : "";
+        const guestVmCount = lesson.cluster.workloads.filter((w) => Boolean(w.vm)).length;
         meta.append(
           el("span", "ui-mono", `${lesson.cluster.fromVersion} → ${lesson.cluster.toVersion}`),
           el("span", undefined, `· ${hostText}${lesson.cluster.machines.length} ${machineWord}`),
-          el("span", undefined, `· ${lesson.scenarios.length} scenarios`),
         );
+        if (guestVmCount > 0) {
+          meta.appendChild(el("span", undefined, `· ${guestVmCount} VMs`));
+        }
+        meta.appendChild(el("span", undefined, `· ${lesson.scenarios.length} scenarios`));
         card.appendChild(meta);
       }
       if (lesson.available) {
@@ -1159,6 +1175,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
         const topRow = el("div", "comp-row-top");
         const nameEl = el("span", "comp-name", comp.name);
+        nameEl.title = comp.name;
         const verEl = el("span", "comp-version ui-mono", comp.version);
         verEl.style.color = item.isVersionTarget ? STATUS_COLORS.newVersion : STATUS_COLORS.oldVersion;
         topRow.append(nameEl, verEl);
@@ -1188,7 +1205,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         row.append(topRow, conds);
 
         if (comp.message) {
-          row.appendChild(el("div", "comp-message", comp.message));
+          const isMultiline = comp.message.includes("\n") || comp.message.includes("\t");
+          const msgEl = el(
+            "div",
+            isMultiline ? "comp-message comp-message-multiline ui-mono" : "comp-message",
+            comp.message,
+          );
+          row.appendChild(msgEl);
         }
         list.appendChild(row);
       }
@@ -1290,6 +1313,511 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
     fragments.appendChild(membersList);
     datastoreCard.replaceChildren(fragments);
+  }
+
+  function renderVirtualMachines(snapshot: ClusterSnapshot): void {
+    const vm = summarizeVirtualMachines(snapshot);
+    const hasCerts = Boolean(snapshot.certificates && snapshot.certificates.length > 0);
+    if (!vm || hasCerts) {
+      hudLayer.classList.remove("hud-has-virt");
+      leftPanel.classList.remove("hud-panel-virt");
+      vmsSection.classList.add("ui-hidden");
+      lastVmsKey = "";
+      return;
+    }
+
+    hudLayer.classList.add("hud-has-virt");
+    leftPanel.classList.add("hud-panel-virt");
+    vmsSection.classList.remove("ui-hidden");
+
+    // Reset filter to "all" if the currently chosen filtered bucket becomes empty
+    if (
+      (vmFilter === "migrating" && vm.migratingCount === 0) ||
+      (vmFilter === "not-migratable" && vm.notMigratableCount === 0) ||
+      (vmFilter === "outdated" && vm.outdatedCount === 0)
+    ) {
+      vmFilter = "all";
+    }
+
+    const key = JSON.stringify([
+      vmsCollapsed,
+      vmFilter,
+      vm.totalCount,
+      vm.runningCount,
+      vm.migratingCount,
+      vm.stoppedCount,
+      vm.startingCount,
+      vm.notMigratableCount,
+      vm.blockingCount,
+      vm.outdatedCount,
+      vm.totalMemoryGiB,
+      ...vm.rows.map((r) => [
+        r.workloadId,
+        r.name,
+        r.nodeName,
+        r.targetNodeName ?? "",
+        r.status,
+        r.liveMigratable,
+        r.notMigratableReason ?? "",
+        r.notMigratableMessage ?? "",
+        r.evictionStrategy,
+        r.isBlockingDrain,
+        r.runStrategy ?? "",
+        r.launcherOutdated,
+        r.guestOs ?? "",
+        r.memoryGiB ?? -1,
+        r.storageAccessMode ?? "",
+        r.migrationsLast24h ?? -1,
+        r.activeMigrationPhase ?? "",
+        r.activeMigrationProgressPct ?? -1,
+      ]),
+    ]);
+    if (key === lastVmsKey) return;
+    lastVmsKey = key;
+
+    const fragments = document.createDocumentFragment();
+
+    // Collapsible header button
+    const headerBtn = el("button", "comp-group-header vm-section-header");
+    headerBtn.type = "button";
+    headerBtn.setAttribute("aria-expanded", String(!vmsCollapsed));
+    const headerLeft = el("span", "hud-panel-title-group");
+    headerLeft.append(
+      createIcon(vmsCollapsed ? "chevron-right" : "chevron-down"),
+      createIcon("vm"),
+      el("span", undefined, `Virtual Machines (${vm.totalCount})`),
+    );
+    const headerRight = el("span", "vm-header-pills");
+    if (vm.totalMemoryGiB > 0) {
+      headerRight.appendChild(el("span", "ui-badge ui-mono vm-header-mem", `${vm.totalMemoryGiB} GiB`));
+    }
+    if (vm.migratingCount > 0) {
+      headerRight.appendChild(makeBadge("migrate", `${vm.migratingCount}`, "#38bdf8", "vm-header-stat"));
+    }
+    if (vm.notMigratableCount > 0) {
+      headerRight.appendChild(
+        makeBadge("lock", `${vm.notMigratableCount}`, STATUS_COLORS.failed, "vm-header-stat"),
+      );
+    }
+    if (vm.outdatedCount > 0) {
+      headerRight.appendChild(
+        makeBadge("warning", `${vm.outdatedCount}`, STATUS_COLORS.working, "vm-header-stat"),
+      );
+    }
+    headerBtn.append(headerLeft, headerRight);
+    headerBtn.addEventListener("click", (ev) => {
+      blurOnMouseClick(headerBtn, ev);
+      vmsCollapsed = !vmsCollapsed;
+      lastVmsKey = "";
+      if (lastSnapshot) renderVirtualMachines(lastSnapshot);
+    });
+    fragments.appendChild(headerBtn);
+
+    if (!vmsCollapsed) {
+      const bodyWrap = el("div", "vm-section-body");
+
+      // Summary / filter strip
+      const filtersBar = el("div", "vm-filter-bar");
+      const filterDefs: { id: typeof vmFilter; label: string; count: number; color?: string }[] = [
+        { id: "all", label: "All", count: vm.totalCount },
+      ];
+      if (vm.migratingCount > 0) {
+        filterDefs.push({ id: "migrating", label: "Migrating", count: vm.migratingCount, color: "#38bdf8" });
+      }
+      if (vm.notMigratableCount > 0) {
+        filterDefs.push({
+          id: "not-migratable",
+          label: "Not Migratable",
+          count: vm.notMigratableCount,
+          color: STATUS_COLORS.failed,
+        });
+      }
+      if (vm.outdatedCount > 0) {
+        filterDefs.push({
+          id: "outdated",
+          label: "Outdated",
+          count: vm.outdatedCount,
+          color: STATUS_COLORS.working,
+        });
+      }
+      if (filterDefs.length > 1) {
+        for (const f of filterDefs) {
+          const isActive = vmFilter === f.id;
+          const btn = el(
+            "button",
+            `vm-filter-chip ui-mono${isActive ? " vm-filter-chip-active" : ""}`,
+            `${f.label} (${f.count})`,
+          );
+          btn.type = "button";
+          btn.setAttribute("aria-pressed", String(isActive));
+          btn.setAttribute("data-vm-filter", f.id);
+          if (f.color && !isActive) {
+            btn.style.borderColor = f.color;
+            btn.style.color = f.color;
+          }
+          btn.addEventListener("click", (ev) => {
+            blurOnMouseClick(btn, ev);
+            vmFilter = f.id;
+            lastVmsKey = "";
+            if (lastSnapshot) renderVirtualMachines(lastSnapshot);
+          });
+          filtersBar.appendChild(btn);
+        }
+        bodyWrap.appendChild(filtersBar);
+      }
+
+      const visibleRows = vm.rows.filter((r) => {
+        if (vmFilter === "migrating") return r.statusTone === "migrating";
+        if (vmFilter === "not-migratable") return !r.liveMigratable;
+        if (vmFilter === "outdated") return r.launcherOutdated;
+        return true;
+      });
+
+      const tableWrap = el("div", "vm-table-wrap");
+      const table = el("table", "vm-table");
+      const thead = el("thead");
+      const headRow = el("tr");
+      for (const col of ["NAME", "NODE", "STATUS", "LIVE-MIGRATABLE", "EVICTION", "OUTDATED"]) {
+        headRow.appendChild(el("th", undefined, col));
+      }
+      thead.appendChild(headRow);
+
+      const tbody = el("tbody");
+      for (const row of visibleRows) {
+        const rowClasses = ["vm-row"];
+        if (row.isBlockingDrain) rowClasses.push("vm-row-blocking");
+        else if (row.statusTone === "migrating") rowClasses.push("vm-row-migrating");
+        else if (!row.liveMigratable) rowClasses.push("vm-row-nonmigratable");
+        if (row.launcherOutdated) rowClasses.push("vm-row-outdated");
+
+        const tr = el("tr", rowClasses.join(" "));
+        tr.setAttribute("data-vm-id", row.workloadId);
+        if (row.notMigratableTooltip) {
+          tr.title = row.notMigratableTooltip;
+        }
+
+        // NAME + OS / memory / storage access mode / 24h migrations sub-line
+        const nameTd = el("td", "vm-cell-name");
+        const nameHead = el("div", "vm-name-head");
+        const swatch = el("span", "workload-swatch");
+        swatch.style.backgroundColor = row.color;
+        const nameText = el("span", "vm-name-text ui-mono", row.name);
+        nameText.title = row.name;
+        nameHead.append(swatch, nameText);
+        nameTd.appendChild(nameHead);
+
+        const metaParts: HTMLElement[] = [];
+        if (row.guestOs) {
+          metaParts.push(el("span", "vm-meta-item", row.guestOs));
+        }
+        if (row.memoryText) {
+          metaParts.push(el("span", "vm-meta-item ui-mono", row.memoryText));
+        }
+        if (row.storageAccessMode) {
+          const isRwo = row.storageAccessMode === "ReadWriteOnce";
+          const storageEl = el(
+            "span",
+            `vm-storage-tag ui-mono${isRwo ? " vm-storage-rwo" : " vm-storage-rwx"}`,
+            row.storageAccessMode,
+          );
+          storageEl.title = isRwo
+            ? "ReadWriteOnce (RWO) disk — cannot live-migrate"
+            : "ReadWriteMany (RWX) shared disk — live-migratable";
+          metaParts.push(storageEl);
+        }
+        if (row.migrationsLast24h !== undefined && row.migrationsLast24h > 0) {
+          const migEl = el(
+            "span",
+            `vm-meta-item ui-mono${row.excessiveMigrations ? " vm-mig-excessive" : ""}`,
+            `${row.migrationsLast24h}×/24h`,
+          );
+          migEl.title = `${row.migrationsLast24h} completed live migration${row.migrationsLast24h === 1 ? "" : "s"} in the last 24h`;
+          metaParts.push(migEl);
+        }
+        if (metaParts.length > 0) {
+          const metaRow = el("div", "vm-meta-line");
+          for (const part of metaParts) {
+            metaRow.appendChild(part);
+          }
+          nameTd.appendChild(metaRow);
+        }
+
+        // NODE (+ active target node when migrating)
+        const nodeTd = el("td", "vm-cell-node ui-mono");
+        const nodeMain = el("div", "vm-node-current", row.nodeName);
+        nodeTd.appendChild(nodeMain);
+        if (row.targetNodeName) {
+          const targetEl = el("div", "vm-node-target", `→ ${row.targetNodeName}`);
+          targetEl.title = `Migrating from ${row.nodeName} to ${row.targetNodeName}`;
+          nodeTd.appendChild(targetEl);
+        }
+
+        // STATUS
+        const statusTd = el("td", "vm-cell-status");
+        const statusLabel =
+          row.activeMigrationProgressPct !== undefined && row.statusTone === "migrating"
+            ? `${row.status} ${row.activeMigrationProgressPct}%`
+            : row.status;
+        const statusBadge = el("span", "vm-status-pill");
+        statusBadge.style.color = row.statusColor;
+        statusBadge.style.borderColor = row.statusColor;
+        statusBadge.append(createIcon(row.statusIcon), el("span", undefined, statusLabel));
+        statusTd.appendChild(statusBadge);
+
+        // LIVE-MIGRATABLE
+        const migTd = el("td", "vm-cell-migratable");
+        const migBadge = el(
+          "span",
+          `vm-migratable-pill ui-mono${row.liveMigratable ? " vm-migratable-true" : " vm-migratable-false"}`,
+        );
+        migBadge.style.color = row.liveMigratableColor;
+        migBadge.style.borderColor = row.liveMigratableColor;
+        migBadge.title = row.notMigratableTooltip ?? "LiveMigratable=True";
+        migBadge.append(createIcon(row.liveMigratableIcon), el("span", undefined, row.liveMigratableText));
+        migTd.appendChild(migBadge);
+
+        // EVICTION
+        const evictTd = el("td", "vm-cell-eviction ui-mono");
+        const evictSpan = el(
+          "span",
+          `vm-eviction-tag${row.evictionBlocksDrain ? " vm-eviction-blocks" : ""}`,
+        );
+        if (row.evictionStrategy === "LiveMigrateIfPossible") {
+          evictSpan.append("LiveMigrate", el("wbr"), "IfPossible");
+        } else {
+          evictSpan.textContent = row.evictionStrategy;
+        }
+        const evictTitleParts = [`evictionStrategy: ${row.evictionStrategy}`];
+        if (row.runStrategy) evictTitleParts.push(`runStrategy: ${row.runStrategy}`);
+        if (row.evictionBlocksDrain) {
+          evictTitleParts.push("Blocks node drain because VM is not live-migratable");
+        }
+        evictSpan.title = evictTitleParts.join(" · ");
+        evictTd.appendChild(evictSpan);
+        if (row.evictionStrategy === "None" && row.runStrategy) {
+          evictTd.appendChild(el("div", "vm-run-strategy", row.runStrategy));
+        }
+
+        // OUTDATED
+        const outTd = el("td", "vm-cell-outdated ui-mono");
+        if (row.launcherOutdated) {
+          const outBadge = el("span", "vm-outdated-yes");
+          outBadge.title = "Running outdated virt-launcher image (kubevirt.io/outdatedLauncherImage)";
+          outBadge.append(createIcon("warning"), el("span", undefined, row.outdatedText));
+          outTd.appendChild(outBadge);
+        } else {
+          const outSpan = el("span", "vm-outdated-no", row.outdatedText);
+          outSpan.title = "virt-launcher image up to date";
+          outTd.appendChild(outSpan);
+        }
+
+        tr.append(nameTd, nodeTd, statusTd, migTd, evictTd, outTd);
+        tbody.appendChild(tr);
+
+        // Surface verbatim non-migratable reason/message inline for projector readability
+        if (!row.liveMigratable && (row.notMigratableReason || row.notMigratableMessage)) {
+          const detailTr = el(
+            "tr",
+            `vm-detail-row${row.isBlockingDrain ? " vm-detail-row-blocking" : ""}`,
+          );
+          const detailTd = el("td", "vm-detail-cell");
+          detailTd.setAttribute("colspan", "6");
+          const detailWrap = el("div", "vm-detail-wrap");
+          detailWrap.appendChild(createIcon("lock"));
+          if (row.notMigratableReason) {
+            detailWrap.appendChild(el("span", "vm-detail-reason ui-mono", row.notMigratableReason));
+          }
+          if (row.notMigratableMessage) {
+            detailWrap.appendChild(el("span", "vm-detail-msg", row.notMigratableMessage));
+          }
+          detailTd.appendChild(detailWrap);
+          detailTr.appendChild(detailTd);
+          tbody.appendChild(detailTr);
+        }
+      }
+
+      table.append(thead, tbody);
+      tableWrap.appendChild(table);
+      bodyWrap.appendChild(tableWrap);
+      fragments.appendChild(bodyWrap);
+    }
+
+    vmsSection.replaceChildren(fragments);
+  }
+
+  function renderMigrations(snapshot: ClusterSnapshot): void {
+    const vm = summarizeMigrations(snapshot);
+    if (!vm) {
+      migrationsSection.classList.add("ui-hidden");
+      lastMigrationsKey = "";
+      return;
+    }
+
+    migrationsSection.classList.remove("ui-hidden");
+
+    const key = JSON.stringify([
+      migrationsCollapsed,
+      vm.totalCount,
+      vm.activeCount,
+      vm.runningCount,
+      vm.queuedCount,
+      vm.succeededCount,
+      vm.failedCount,
+      ...vm.rows.map((r) => [
+        r.id,
+        r.name,
+        r.vmiName,
+        r.sourceNodeName,
+        r.targetNodeName ?? "",
+        r.phase,
+        r.progressPct,
+        r.trigger,
+        r.durationText,
+        r.failureReason ?? "",
+      ]),
+    ]);
+    if (key === lastMigrationsKey) return;
+    lastMigrationsKey = key;
+
+    const fragments = document.createDocumentFragment();
+
+    const headerBtn = el("button", "comp-group-header migrations-header");
+    headerBtn.type = "button";
+    headerBtn.setAttribute("aria-expanded", String(!migrationsCollapsed));
+    const headerLeft = el("span", "hud-panel-title-group");
+    headerLeft.append(
+      createIcon(migrationsCollapsed ? "chevron-right" : "chevron-down"),
+      createIcon("migrate"),
+      el("span", undefined, "Migrations"),
+      el("span", "migrations-cmd-tag ui-mono", "oc get vmim -A"),
+    );
+
+    const headerRight = el("span", "migrations-header-pills");
+    if (vm.activeCount > 0) {
+      headerRight.appendChild(
+        makeBadge("working", `${vm.activeCount} active`, "#38bdf8", "migrations-stat-pill"),
+      );
+    }
+    if (vm.failedCount > 0) {
+      headerRight.appendChild(
+        makeBadge("error", `${vm.failedCount} failed`, STATUS_COLORS.failed, "migrations-stat-pill"),
+      );
+    }
+    if (vm.succeededCount > 0) {
+      headerRight.appendChild(
+        makeBadge("check", `${vm.succeededCount} done`, STATUS_COLORS.newVersion, "migrations-stat-pill"),
+      );
+    }
+    if (vm.totalCount === 0) {
+      headerRight.appendChild(el("span", "ui-badge ui-mono migrations-stat-pill", "0"));
+    }
+
+    headerBtn.append(headerLeft, headerRight);
+    headerBtn.addEventListener("click", (ev) => {
+      blurOnMouseClick(headerBtn, ev);
+      migrationsCollapsed = !migrationsCollapsed;
+      lastMigrationsKey = "";
+      if (lastSnapshot) renderMigrations(lastSnapshot);
+    });
+    fragments.appendChild(headerBtn);
+
+    if (!migrationsCollapsed) {
+      if (vm.rows.length === 0) {
+        const emptyBox = el("div", "migrations-empty ui-mono");
+        emptyBox.append(createIcon("info"), el("span", undefined, "No active or recent migrations (oc get vmim -A)."));
+        fragments.appendChild(emptyBox);
+      } else {
+        const tableWrap = el("div", "migrations-table-wrap");
+        const table = el("table", "migrations-table");
+        const thead = el("thead");
+        const headRow = el("tr");
+        for (const col of ["NAME", "PHASE", "VMI"]) {
+          headRow.appendChild(el("th", undefined, col));
+        }
+        thead.appendChild(headRow);
+
+        const tbody = el("tbody");
+        for (const row of vm.rows) {
+          const rowClasses = ["migration-row", `migration-phase-${row.phaseTone}`];
+          if (row.isTerminal) rowClasses.push("migration-row-finished");
+          const tr = el("tr", rowClasses.join(" "));
+          tr.setAttribute("data-migration-id", row.id);
+          tr.setAttribute("data-migration-phase", row.phase);
+
+          // NAME + trigger badge + duration
+          const nameTd = el("td", "migration-cell-name");
+          const nameEl = el("div", "migration-name ui-mono", row.name);
+          nameEl.title = row.name;
+          const nameSub = el("div", "migration-name-sub");
+          const trigBadge = el(
+            "span",
+            `migration-trigger-badge migration-trigger-${row.trigger}`,
+            row.triggerLabel,
+          );
+          const durEl = el("span", "migration-duration ui-mono", row.durationText);
+          nameSub.append(trigBadge, durEl);
+          nameTd.append(nameEl, nameSub);
+
+          // PHASE + memory-copy progress bar while Running
+          const phaseTd = el("td", "migration-cell-phase");
+          const phaseWrap = el("div", "migration-phase-wrap");
+          const phaseBadge = el("span", "migration-phase-pill ui-mono");
+          phaseBadge.style.color = row.phaseColor;
+          phaseBadge.style.borderColor = row.phaseColor;
+          phaseBadge.append(
+            createIcon(row.phaseIcon),
+            el("span", undefined, row.isRunning ? `${row.phase} ${row.progressPct}%` : row.phase),
+          );
+          phaseWrap.appendChild(phaseBadge);
+
+          if (row.isRunning) {
+            const barTrack = el("div", "migration-progress-track");
+            barTrack.setAttribute("role", "progressbar");
+            barTrack.setAttribute("aria-label", `${row.vmiName} memory copy`);
+            barTrack.setAttribute("aria-valuemin", "0");
+            barTrack.setAttribute("aria-valuemax", "100");
+            barTrack.setAttribute("aria-valuenow", String(row.progressPct));
+            const barFill = el("div", "migration-progress-fill");
+            barFill.style.width = `${row.progressPct}%`;
+            barTrack.appendChild(barFill);
+            phaseWrap.appendChild(barTrack);
+          }
+          phaseTd.appendChild(phaseWrap);
+
+          // VMI + source -> target node names
+          const vmiTd = el("td", "migration-cell-vmi");
+          const vmiHead = el("div", "migration-vmi-head");
+          const swatch = el("span", "workload-swatch");
+          swatch.style.backgroundColor = row.vmiColor;
+          const vmiNameEl = el("span", "migration-vmi-name ui-mono", row.vmiName);
+          vmiNameEl.title = row.vmiName;
+          vmiHead.append(swatch, vmiNameEl);
+          const routeEl = el("div", "migration-route ui-mono", row.routeText);
+          routeEl.title = row.routeText;
+          vmiTd.append(vmiHead, routeEl);
+
+          tr.append(nameTd, phaseTd, vmiTd);
+          tbody.appendChild(tr);
+
+          if (row.phase === "Failed" && row.failureReason) {
+            const failTr = el("tr", "migration-failure-row");
+            const failTd = el("td", "migration-failure-cell");
+            failTd.setAttribute("colspan", "3");
+            const failWrap = el("div", "migration-failure-wrap");
+            failWrap.append(createIcon("error"), el("span", "migration-failure-text", row.failureReason));
+            failTd.appendChild(failWrap);
+            failTr.appendChild(failTd);
+            tbody.appendChild(failTr);
+          }
+        }
+
+        table.append(thead, tbody);
+        tableWrap.appendChild(table);
+        fragments.appendChild(tableWrap);
+      }
+    }
+
+    migrationsSection.replaceChildren(fragments);
   }
 
   function renderCertificates(snapshot: ClusterSnapshot): void {
@@ -1888,6 +2416,8 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         g.completionText,
         g.assessmentLabel,
         g.trustSummary?.summaryText ?? "",
+        g.memoryHeadroom?.summaryText ?? "",
+        g.memoryHeadroom?.formulaText ?? "",
         ...g.nodes.map((n) => [
           n.node.id,
           n.node.name,
@@ -1905,6 +2435,9 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
           n.progressPct ?? -1,
           n.podCount,
           n.cpuText,
+          n.cpuPct,
+          n.memory?.text ?? "",
+          n.memory?.pct ?? -1,
           n.trust?.summaryText ?? "",
           ...n.components.map((c) => [
             c.id,
@@ -2016,6 +2549,26 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         header.appendChild(trustSub);
       }
 
+      if (group.memoryHeadroom) {
+        const memSub = el(
+          "div",
+          `pool-memory-headroom ui-mono${group.memoryHeadroom.hasEnoughSpare ? "" : " pool-memory-headroom-low"}`,
+        );
+        memSub.style.color = group.memoryHeadroom.statusColor;
+        memSub.title = group.memoryHeadroom.formulaText;
+        memSub.append(
+          createIcon(group.memoryHeadroom.statusIcon),
+          el(
+            "span",
+            undefined,
+            group.memoryHeadroom.hasEnoughSpare
+              ? group.memoryHeadroom.summaryText
+              : `${group.memoryHeadroom.summaryText} · ${group.memoryHeadroom.formulaText}`,
+          ),
+        );
+        header.appendChild(memSub);
+      }
+
       const isActiveGroup =
         group.updatingCount > 0 ||
         group.degradedCount > 0 ||
@@ -2068,6 +2621,53 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
           compactSummary.appendChild(item);
         }
         card.appendChild(compactSummary);
+      }
+
+      const nodesWithMemory = group.nodes.filter((n) => n.memory !== undefined);
+      if (nodesWithMemory.length > 0) {
+        const memCompactSummary = el("div", "node-mem-compact-summary");
+        for (const rowVm of nodesWithMemory) {
+          const mem = rowVm.memory!;
+          const item = el("div", "node-mem-compact-row");
+          item.setAttribute("data-node-memory-id", rowVm.node.id);
+          item.title = `${rowVm.node.name}: CPU ${rowVm.cpuText} (${rowVm.cpuPct}%) · RAM ${mem.text} (${mem.freeText})`;
+
+          const nameCol = el("span", "node-mem-compact-name ui-mono");
+          const dot = el("span", "node-led-dot");
+          dot.style.backgroundColor = rowVm.ledColor;
+          nameCol.append(dot, el("span", undefined, rowVm.node.name));
+
+          const barsCol = el("div", "node-res-grid node-res-grid-compact");
+
+          const cpuCell = el("div", "node-res-item");
+          const cpuTop = el("div", "node-res-label-row ui-mono");
+          cpuTop.append(el("span", "node-res-key", "CPU"), el("span", "node-res-val", rowVm.cpuText));
+          const cpuTrack = el("div", "node-res-track");
+          const cpuFill = el("div", "node-res-fill node-res-fill-cpu");
+          cpuFill.style.width = `${rowVm.cpuPct}%`;
+          cpuTrack.appendChild(cpuFill);
+          cpuCell.append(cpuTop, cpuTrack);
+
+          const memCell = el("div", "node-res-item");
+          const memTop = el("div", "node-res-label-row ui-mono");
+          memTop.append(el("span", "node-res-key", "RAM"), el("span", "node-res-val", mem.text));
+          const memTrack = el("div", "node-res-track");
+          memTrack.setAttribute("role", "meter");
+          memTrack.setAttribute("aria-label", `${rowVm.node.name} memory`);
+          memTrack.setAttribute("aria-valuemin", "0");
+          memTrack.setAttribute("aria-valuemax", String(mem.capacityGiB));
+          memTrack.setAttribute("aria-valuenow", String(mem.allocatedGiB));
+          const memFill = el("div", "node-res-fill");
+          memFill.style.width = `${mem.pct}%`;
+          memFill.style.backgroundColor = mem.barColor;
+          memTrack.appendChild(memFill);
+          memCell.append(memTop, memTrack);
+
+          barsCol.append(cpuCell, memCell);
+          item.append(nameCol, barsCol);
+          memCompactSummary.appendChild(item);
+        }
+        card.appendChild(memCompactSummary);
       }
 
       if (!isTableExpanded) {
@@ -2147,6 +2747,48 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
         tr.append(nameTd, assessTd, phaseTd, verTd);
         tbody.appendChild(tr);
+
+        if (rowVm.memory) {
+          const mem = rowVm.memory;
+          const resTr = el("tr", "node-resources-row");
+          resTr.setAttribute("data-node-resources-id", rowVm.node.id);
+          const resTd = el("td", "node-resources-cell");
+          resTd.setAttribute("colspan", "4");
+
+          const resGrid = el("div", "node-res-grid");
+
+          const cpuItem = el("div", "node-res-item");
+          const cpuHead = el("div", "node-res-label-row ui-mono");
+          cpuHead.append(el("span", "node-res-key", "CPU"), el("span", "node-res-val", rowVm.cpuText));
+          const cpuTrack = el("div", "node-res-track");
+          const cpuFill = el("div", "node-res-fill node-res-fill-cpu");
+          cpuFill.style.width = `${rowVm.cpuPct}%`;
+          cpuTrack.appendChild(cpuFill);
+          cpuItem.append(cpuHead, cpuTrack);
+
+          const memItem = el("div", "node-res-item");
+          const memHead = el("div", "node-res-label-row ui-mono");
+          memHead.append(
+            el("span", "node-res-key", "RAM"),
+            el("span", "node-res-val", `${mem.text} (${mem.freeText})`),
+          );
+          const memTrack = el("div", "node-res-track");
+          memTrack.setAttribute("role", "meter");
+          memTrack.setAttribute("aria-label", `${rowVm.node.name} memory`);
+          memTrack.setAttribute("aria-valuemin", "0");
+          memTrack.setAttribute("aria-valuemax", String(mem.capacityGiB));
+          memTrack.setAttribute("aria-valuenow", String(mem.allocatedGiB));
+          const memFill = el("div", "node-res-fill");
+          memFill.style.width = `${mem.pct}%`;
+          memFill.style.backgroundColor = mem.barColor;
+          memTrack.appendChild(memFill);
+          memItem.append(memHead, memTrack);
+
+          resGrid.append(cpuItem, memItem);
+          resTd.appendChild(resGrid);
+          resTr.appendChild(resTd);
+          tbody.appendChild(resTr);
+        }
 
         if (rowVm.components.length > 0) {
           const compTr = el("tr", "node-comp-row");
@@ -2340,8 +2982,18 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
   }
 
   function renderWorkloads(snapshot: ClusterSnapshot): void {
-    const workloads = summarizeWorkloads(snapshot);
+    const allWorkloads = summarizeWorkloads(snapshot);
+    const hasGuestVms = allWorkloads.some((w) => w.isVm);
+    const workloads = hasGuestVms ? allWorkloads.filter((w) => !w.isVm) : allWorkloads;
+    if (hasGuestVms && workloads.length === 0) {
+      workloadsSection.classList.add("ui-hidden");
+      lastWorkloadsKey = "";
+      return;
+    }
+    workloadsSection.classList.remove("ui-hidden");
+
     const key = JSON.stringify([
+      hasGuestVms,
       snapshot.vocabulary.workloadInstance ?? "",
       ...workloads.map((w) => [
         w.id,
@@ -2359,9 +3011,11 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     lastWorkloadsKey = key;
 
     const totalPending = workloads.reduce((sum, w) => sum + w.pendingCount, 0);
-    const baseTitle = snapshot.vocabulary.workloadInstance
-      ? `${pluralize(snapshot.vocabulary.workloadInstance)} & Capacity`
-      : "Workloads & Capacity";
+    const baseTitle = hasGuestVms
+      ? "Container Workloads"
+      : snapshot.vocabulary.workloadInstance
+        ? `${pluralize(snapshot.vocabulary.workloadInstance)} & Capacity`
+        : "Workloads & Capacity";
     workloadsHeaderText.textContent =
       totalPending > 0 ? `${baseTitle} (${totalPending} Pending)` : baseTitle;
 
@@ -2526,7 +3180,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
 
       shellBar.append(
         shellLeft,
-        el("span", "decision-shell-hint", `↑/↓ select · Enter run · 1–${Math.min(5, decision.options.length)} pick`),
+        el("span", "decision-shell-hint", `↑/↓ select · Enter run · 1–${Math.min(9, decision.options.length)} pick`),
       );
 
       const optionsWrap = el("div", "decision-options decision-command-options");
@@ -2710,7 +3364,7 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     }
 
     opLogPanel.classList.remove("ui-hidden");
-    const isTerminal = hasCommandLogLines(rawLog);
+    const isTerminal = hasCommandLogLines(rawLog) || rawLog.some((l) => l.kind === "output");
     opLogPanel.classList.toggle("op-log-terminal", isTerminal);
     if (isTerminal !== opLogIsTerminal) {
       opLogIsTerminal = isTerminal;
@@ -3022,6 +3676,19 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       const swatch = el("span", "workload-swatch");
       swatch.style.backgroundColor = row.color;
       nameWrap.append(swatch, el("span", undefined, row.name));
+      if (row.isVm) {
+        nameWrap.appendChild(el("span", "debrief-vm-tag ui-mono", "VM"));
+        if (row.migrationsLast24h !== undefined && row.migrationsLast24h > 0) {
+          const migPill = el("span", "debrief-vm-mig ui-mono", `${row.migrationsLast24h}×`);
+          migPill.title = `${row.migrationsLast24h} live migration${row.migrationsLast24h === 1 ? "" : "s"} in last 24h`;
+          nameWrap.appendChild(migPill);
+        }
+        if (row.launcherOutdated) {
+          const outPill = el("span", "debrief-vm-outdated ui-mono", "Outdated");
+          outPill.title = "Still running outdated virt-launcher image";
+          nameWrap.appendChild(outPill);
+        }
+      }
       nameTd.appendChild(nameWrap);
 
       const availTd = el("td", "ui-mono", row.availabilityText);
@@ -3071,8 +3738,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
     if (vm.sections.length > 0) {
       const sectionsWrap = el("div", "debrief-sections-grid");
       for (const sec of vm.sections) {
-        const noteCard = el("article", "debrief-note-card");
-        noteCard.append(el("h3", undefined, sec.title), el("p", undefined, sec.body));
+        const isMultiline = sec.body.includes("\n");
+        const noteCard = el(
+          "article",
+          `debrief-note-card${isMultiline ? " debrief-note-card-multiline" : ""}`,
+        );
+        const bodyEl = el("p", isMultiline ? "debrief-note-body-pre ui-mono" : undefined, sec.body);
+        noteCard.append(el("h3", undefined, sec.title), bodyEl);
         sectionsWrap.appendChild(noteCard);
       }
       container.appendChild(sectionsWrap);
@@ -3282,8 +3954,13 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       toggledLargeGroups.clear();
       expandedTrustLinkGroups.clear();
       certTimelineCollapsed = false;
+      vmsCollapsed = false;
+      vmFilter = "all";
+      migrationsCollapsed = false;
       lastComponentsKey = "";
       lastCertsKey = "";
+      lastVmsKey = "";
+      lastMigrationsKey = "";
       lastTrustLinksKey = "";
       lastDatastoreKey = "";
       lastGroupsKey = "";
@@ -3295,11 +3972,14 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
       lastBackupsKey = "";
       lastDecisionKey = "";
       lastScenarioSelectKey = "";
-      hudLayer.classList.remove("hud-has-certs");
-      leftPanel.classList.remove("hud-panel-certs");
+      hudLayer.classList.remove("hud-has-certs", "hud-has-virt");
+      leftPanel.classList.remove("hud-panel-certs", "hud-panel-virt");
       certsPanelWrap.classList.add("ui-hidden");
       leftCertsBadge.classList.add("ui-hidden");
+      vmsSection.classList.add("ui-hidden");
+      migrationsSection.classList.add("ui-hidden");
       trustLinksSection.classList.add("ui-hidden");
+      workloadsSection.classList.remove("ui-hidden");
       leftSubHeader.classList.remove("ui-hidden");
       cpSummaryBox.classList.remove("ui-hidden");
       compGroupsContainer.classList.remove("ui-hidden");
@@ -3339,9 +4019,11 @@ export function createUI(root: HTMLElement, cb: UICallbacks): ExtendedUIControll
         renderComponents(snapshot);
       }
       renderDatastore(snapshot);
+      renderVirtualMachines(snapshot);
       renderTrustLinks(snapshot);
       renderGroups(snapshot);
       renderAlerts(snapshot);
+      renderMigrations(snapshot);
       renderWorkloads(snapshot);
       renderDecision(snapshot);
       renderOperationLog(snapshot);

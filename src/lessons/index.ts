@@ -3,6 +3,7 @@ import { cloudfoundryPlatform } from "../platforms/cloudfoundry";
 import { cloudfoundryCertsPlatform } from "../platforms/cloudfoundry/certs";
 import { kubernetesPlatform } from "../platforms/kubernetes";
 import { openshiftPlatform } from "../platforms/openshift";
+import { openshiftVirtPlatform } from "../platforms/openshift/virt";
 import { openshiftDrPlatform } from "../platforms/openshift-dr";
 import { OpenShiftSimulation } from "../platforms/openshift/simulation";
 import { CERT_ROTATION_LESSON } from "./cert-rotation";
@@ -10,6 +11,7 @@ import { CLOUDFOUNDRY_UPGRADE_LESSON } from "./cloudfoundry-upgrade";
 import { KUBERNETES_UPGRADE_LESSON } from "./kubernetes-upgrade";
 import { OPENSHIFT_DR_LESSON } from "./openshift-dr";
 import { OPENSHIFT_LESSON_TIMING_SETTINGS, OPENSHIFT_UPGRADE_LESSON } from "./openshift-upgrade";
+import { OPENSHIFT_VIRT_LESSON } from "./openshift-virt";
 
 export const LESSONS: LessonDefinition[] = [
   OPENSHIFT_UPGRADE_LESSON,
@@ -17,10 +19,12 @@ export const LESSONS: LessonDefinition[] = [
   KUBERNETES_UPGRADE_LESSON,
   OPENSHIFT_DR_LESSON,
   CERT_ROTATION_LESSON,
+  OPENSHIFT_VIRT_LESSON,
 ];
 
 const PLATFORM_REGISTRY: Record<Id, PlatformModule> = {
   [openshiftPlatform.id]: openshiftPlatform,
+  [openshiftVirtPlatform.id]: openshiftVirtPlatform,
   [cloudfoundryPlatform.id]: cloudfoundryPlatform,
   [cloudfoundryCertsPlatform.id]: cloudfoundryCertsPlatform,
   [kubernetesPlatform.id]: kubernetesPlatform,

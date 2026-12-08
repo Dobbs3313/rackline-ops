@@ -1,6 +1,7 @@
 import type { Id, MachineRole, NodeState, SimEvent, WorkloadState } from "./contracts";
 import {
   type CoreCluster,
+  type ExtraResourceReservations,
   type InternalPod,
   recomputeNodeAllocations,
   recomputeWorkloadAvailability,
@@ -76,11 +77,23 @@ export function canEvictPod(
 export interface NodeSelectionOptions {
   /** Restrict placement to specific roles (e.g. only "worker" for Diego cells). */
   allowedRoles?: ReadonlySet<MachineRole>;
+  /** Restrict placement to specific nodes (e.g. GPU-equipped workers). */
+  allowedNodeIds?: ReadonlySet<Id>;
+  /** Exclude specific nodes (e.g. source node during live migration). */
+  excludeNodeIds?: ReadonlySet<Id>;
+}
+
+function hasMemoryHeadroom(node: NodeState, workload: WorkloadState): boolean {
+  if (node.capacityMemoryGiB === undefined || workload.memoryPerReplicaGiB === undefined) {
+    return true;
+  }
+  const used = node.allocatedMemoryGiB ?? 0;
+  return node.capacityMemoryGiB - used >= workload.memoryPerReplicaGiB;
 }
 
 /**
  * Selects the best schedulable node for one replica of `workload`:
- * 1. Respects schedulability, ready lifecycle, non-control-plane role, positive capacity, and headroom.
+ * 1. Respects schedulability, ready lifecycle, non-control-plane role, positive capacity, and CPU + memory headroom.
  * 2. Strictly prefers nodes without the soft update taint (`preferNoScheduleNodeIds`).
  * 3. Prefers spreading replicas across distinct nodes and distinct zones/racks.
  * 4. Balances capacity utilization evenly (least loaded).
@@ -97,8 +110,11 @@ export function selectBestNode(
       n.lifecycle === "ready" &&
       n.role !== "control-plane" &&
       (!options?.allowedRoles || options.allowedRoles.has(n.role)) &&
+      (!options?.allowedNodeIds || options.allowedNodeIds.has(n.id)) &&
+      (!options?.excludeNodeIds || !options.excludeNodeIds.has(n.id)) &&
       n.capacityCpu > 0 &&
-      n.capacityCpu - n.allocatedCpu >= workload.cpuPerReplica,
+      n.capacityCpu - n.allocatedCpu >= workload.cpuPerReplica &&
+      hasMemoryHeadroom(n, workload),
   );
   if (candidates.length === 0) return undefined;
 
@@ -128,6 +144,8 @@ export function selectBestNode(
     }
   }
 
+  const useMemoryUtil = workload.memoryPerReplicaGiB !== undefined;
+
   candidates.sort((a, b) => {
     const aTaint = cluster.preferNoScheduleNodeIds.has(a.id) ? 1 : 0;
     const bTaint = cluster.preferNoScheduleNodeIds.has(b.id) ? 1 : 0;
@@ -143,8 +161,16 @@ export function selectBestNode(
     const bZoneCount = bZone ? (sameWorkloadInZone.get(bZone) ?? 0) : 0;
     if (aZoneCount !== bZoneCount) return aZoneCount - bZoneCount;
 
-    const aUtil = a.allocatedCpu / Math.max(1, a.capacityCpu);
-    const bUtil = b.allocatedCpu / Math.max(1, b.capacityCpu);
+    const aCpuUtil = a.allocatedCpu / Math.max(1, a.capacityCpu);
+    const bCpuUtil = b.allocatedCpu / Math.max(1, b.capacityCpu);
+    const aUtil =
+      useMemoryUtil && a.capacityMemoryGiB !== undefined && a.capacityMemoryGiB > 0
+        ? Math.max(aCpuUtil, (a.allocatedMemoryGiB ?? 0) / a.capacityMemoryGiB)
+        : aCpuUtil;
+    const bUtil =
+      useMemoryUtil && b.capacityMemoryGiB !== undefined && b.capacityMemoryGiB > 0
+        ? Math.max(bCpuUtil, (b.allocatedMemoryGiB ?? 0) / b.capacityMemoryGiB)
+        : bCpuUtil;
     if (Math.abs(aUtil - bUtil) > 1e-6) return aUtil - bUtil;
 
     return (tieJitter.get(a.id) ?? 0) - (tieJitter.get(b.id) ?? 0);
@@ -158,6 +184,7 @@ export function placeInitialPods(
   cluster: CoreCluster,
   pinnedWorkloadToNode: Readonly<Record<Id, Id>> = {},
   rng?: SeededRng,
+  allowedNodesByWorkload?: Readonly<Record<Id, ReadonlySet<Id>>>,
 ): void {
   cluster.pods = [];
   const nextCounter = new Map<Id, number>();
@@ -166,6 +193,7 @@ export function placeInitialPods(
     const idx = nextCounter.get(workload.id) ?? 0;
     nextCounter.set(workload.id, idx + 1);
     const podId = `${workload.id}-${idx}`;
+    const allowedNodeIds = allowedNodesByWorkload?.[workload.id];
 
     let target: NodeState | undefined;
     if (forcedNodeId) {
@@ -175,12 +203,19 @@ export function placeInitialPods(
           n.schedulable &&
           n.lifecycle === "ready" &&
           n.role !== "control-plane" &&
-          n.capacityCpu - n.allocatedCpu >= workload.cpuPerReplica,
+          (!allowedNodeIds || allowedNodeIds.has(n.id)) &&
+          n.capacityCpu - n.allocatedCpu >= workload.cpuPerReplica &&
+          hasMemoryHeadroom(n, workload),
       );
       target = candidate;
     }
     if (!target) {
-      target = selectBestNode(workload, cluster, rng);
+      target = selectBestNode(
+        workload,
+        cluster,
+        rng,
+        allowedNodeIds ? { allowedNodeIds } : undefined,
+      );
     }
 
     cluster.pods.push({
@@ -282,6 +317,13 @@ export function evictDrainablePods(
   };
 }
 
+export interface StepPodsOptions {
+  allowedNodesByWorkload?: Readonly<Record<Id, ReadonlySet<Id>>>;
+  getStartingSeconds?: (workload: WorkloadState) => number;
+  extraReserved?: ExtraResourceReservations;
+  skipWorkloadIds?: ReadonlySet<Id>;
+}
+
 /**
  * Advances pod terminating/starting timers and schedules pending pods whenever
  * capacity opens up.
@@ -293,26 +335,38 @@ export function stepPods(
   timing: PodTimingConfig,
   events: SimEvent[],
   rng?: SeededRng,
+  options?: StepPodsOptions,
 ): void {
   const workloadById = new Map(cluster.workloads.map((w) => [w.id, w]));
 
   // 1. Advance terminating pods -> attempt scheduling or fall back to pending.
   for (const pod of cluster.pods) {
     if (pod.phase !== "terminating") continue;
+    if (options?.skipWorkloadIds?.has(pod.workloadId)) continue;
     pod.remainingSeconds -= dt;
     if (pod.remainingSeconds > 0) continue;
 
     pod.nodeId = null;
     pod.remainingSeconds = 0;
-    recomputeNodeAllocations(cluster);
+    recomputeNodeAllocations(cluster, options?.extraReserved);
 
     const workload = workloadById.get(pod.workloadId);
-    const target = workload ? selectBestNode(workload, cluster, rng) : undefined;
+    const allowedNodeIds = workload ? options?.allowedNodesByWorkload?.[workload.id] : undefined;
+    const target = workload
+      ? selectBestNode(
+          workload,
+          cluster,
+          rng,
+          allowedNodeIds ? { allowedNodeIds } : undefined,
+        )
+      : undefined;
     if (target) {
       pod.nodeId = target.id;
       pod.phase = "starting";
-      pod.remainingSeconds = timing.startingSeconds;
-      recomputeNodeAllocations(cluster);
+      pod.reason = undefined;
+      pod.remainingSeconds =
+        (workload && options?.getStartingSeconds?.(workload)) ?? timing.startingSeconds;
+      recomputeNodeAllocations(cluster, options?.extraReserved);
       events.push({ type: "pod-scheduled", at, podId: pod.id, toNodeId: target.id });
     } else {
       pod.phase = "pending";
@@ -323,29 +377,39 @@ export function stepPods(
   // 2. Advance starting pods -> running.
   for (const pod of cluster.pods) {
     if (pod.phase !== "starting") continue;
+    if (options?.skipWorkloadIds?.has(pod.workloadId)) continue;
     pod.remainingSeconds -= dt;
     if (pod.remainingSeconds <= 0) {
       pod.phase = "running";
       pod.remainingSeconds = 0;
+      pod.reason = undefined;
     }
   }
 
   // 3. Try scheduling any pending pods if capacity became available.
   for (const pod of cluster.pods) {
     if (pod.phase !== "pending") continue;
+    if (options?.skipWorkloadIds?.has(pod.workloadId)) continue;
     const workload = workloadById.get(pod.workloadId);
     if (!workload) continue;
-    const target = selectBestNode(workload, cluster, rng);
+    const allowedNodeIds = options?.allowedNodesByWorkload?.[workload.id];
+    const target = selectBestNode(
+      workload,
+      cluster,
+      rng,
+      allowedNodeIds ? { allowedNodeIds } : undefined,
+    );
     if (target) {
       pod.nodeId = target.id;
       pod.phase = "starting";
-      pod.remainingSeconds = timing.startingSeconds;
-      recomputeNodeAllocations(cluster);
+      pod.reason = undefined;
+      pod.remainingSeconds = options?.getStartingSeconds?.(workload) ?? timing.startingSeconds;
+      recomputeNodeAllocations(cluster, options?.extraReserved);
       events.push({ type: "pod-scheduled", at, podId: pod.id, toNodeId: target.id });
     }
   }
 
-  recomputeNodeAllocations(cluster);
+  recomputeNodeAllocations(cluster, options?.extraReserved);
   recomputeWorkloadAvailability(cluster);
 }
 

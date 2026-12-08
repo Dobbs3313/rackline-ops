@@ -128,7 +128,12 @@ export interface InternalOperator {
   doneForTarget: boolean;
 }
 
-export function createOperators(initialVersion: string, rng: SeededRng): InternalOperator[] {
+export function createOperators(
+  initialVersion: string,
+  rng: SeededRng,
+  timeScale = 1,
+): InternalOperator[] {
+  const scale = Math.max(0.01, timeScale);
   return OPENSHIFT_OPERATOR_SPECS.map((spec) => {
     const jitter = spec.baseDurationSeconds > 0 ? rng.range(0.92, 1.08) : 1;
     return {
@@ -142,7 +147,10 @@ export function createOperators(initialVersion: string, rng: SeededRng): Interna
         degraded: false,
       },
       runlevel: spec.runlevel,
-      remainingSeconds: Math.round(spec.baseDurationSeconds * jitter),
+      remainingSeconds:
+        spec.baseDurationSeconds > 0
+          ? Math.max(1, Math.round(spec.baseDurationSeconds * jitter * scale))
+          : 0,
       elapsedSeconds: 0,
       doneForTarget: false,
     };

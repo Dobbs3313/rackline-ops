@@ -11,6 +11,13 @@ import {
   type NodeTrustBadgeInfo,
   type TrustReasonLabelPlacement,
 } from "./trust";
+import {
+  VIRT_COLORS,
+  classifyMigrationPhase,
+  formatDowntimeDuration,
+  formatMigrationPhaseShort,
+  type GuestVmTileVisualState,
+} from "./virt";
 
 function makeCanvas(width: number, height: number): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
@@ -1504,6 +1511,510 @@ export function drawTrustLinkReasonLabel(
   ctx.fillText(placement.text, textX, 92, maxTextW);
 
   texture.needsUpdate = true;
+}
+
+export function createGuestVmTileTexture(
+  anisotropy: number,
+): DynamicCanvasTexture {
+  const canvas = makeCanvas(512, 256);
+  const ctx = canvas.getContext("2d")!;
+  const texture = finalizeTexture(canvas, anisotropy);
+  return { canvas, ctx, texture };
+}
+
+/**
+ * Draw a high-contrast, color-blind-safe Guest VM tile inside a subtle
+ * `virt-launcher` pod border: workload color stripe, VM name, OS & memory badges,
+ * padlock (non-migratable), outdated-launcher badge, queued clock icon,
+ * shutdown/booting downtime state, and live-migration memory-copy progress bar.
+ */
+export function drawGuestVmTile(
+  target: DynamicCanvasTexture,
+  tile: GuestVmTileVisualState,
+): void {
+  const { ctx, canvas, texture } = target;
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const isTarget = tile.kind === "migration-target";
+  const isSourceFade = tile.kind === "source-fade";
+  const isAlert = tile.blockingDrain || tile.failedFlash > 0.05;
+  const isStopped =
+    !isTarget &&
+    !isSourceFade &&
+    (tile.shutdownState === "stopped" || tile.shutdownState === "stopping");
+  const isBooting = !isTarget && !isSourceFade && tile.shutdownState === "booting";
+  const isPending = !isTarget && !isSourceFade && tile.shutdownState === "pending";
+
+  // 1. Outer `virt-launcher` pod wrapper frame
+  ctx.fillStyle = isTarget
+    ? "rgba(8, 28, 42, 0.86)"
+    : isStopped
+      ? "rgba(9, 13, 21, 0.92)"
+      : "rgba(12, 18, 30, 0.96)";
+  roundRect(ctx, 4, 4, w - 8, h - 8, 22);
+  ctx.fill();
+
+  ctx.save();
+  const outerBorderColor = isAlert
+    ? STATUS_COLORS.failed
+    : isTarget
+      ? VIRT_COLORS.migrationBeam
+      : tile.migratingOut
+        ? VIRT_COLORS.migrationBeam
+        : tile.launcherOutdated
+          ? VIRT_COLORS.launcherOutdatedBorder
+          : isBooting
+            ? VIRT_COLORS.bootSpinner
+            : isPending
+              ? STATUS_COLORS.cordoned
+              : isStopped
+                ? "#334155"
+                : VIRT_COLORS.launcherBorder;
+  ctx.strokeStyle = outerBorderColor;
+  ctx.lineWidth = isAlert ? 10 : isTarget || tile.launcherOutdated ? 7 : 6;
+  if (isTarget || tile.launcherOutdated || isSourceFade) {
+    ctx.setLineDash([16, 10]);
+  }
+  roundRect(ctx, 4, 4, w - 8, h - 8, 22);
+  ctx.stroke();
+  ctx.restore();
+
+  // 2. Inner Guest VM body + left workload color stripe
+  const innerX = 16;
+  const innerY = 16;
+  const innerW = w - 32;
+  const innerH = h - 32;
+
+  ctx.save();
+  roundRect(ctx, innerX, innerY, innerW, innerH, 14);
+  ctx.fillStyle = isAlert
+    ? "#2f0b11"
+    : isTarget
+      ? "#0b2236"
+      : isStopped
+        ? "#0c111a"
+        : isBooting
+          ? "#0d1f38"
+          : "#131e31";
+  ctx.fill();
+  ctx.clip();
+
+  // Workload color stripe along the left edge
+  ctx.fillStyle = isStopped ? "#334155" : tile.colorHex;
+  ctx.fillRect(innerX, innerY, 22, innerH);
+  ctx.restore();
+
+  // Subtle inner VM frame separating guest OS from outer virt-launcher pod border
+  ctx.strokeStyle = isAlert
+    ? "#f87171"
+    : isTarget
+      ? "#38bdf8"
+      : isStopped
+        ? "#1e293b"
+        : "#2b3b54";
+  ctx.lineWidth = 3;
+  roundRect(ctx, innerX, innerY, innerW, innerH, 14);
+  ctx.stroke();
+
+  // 3. Top row: VM Name + top-right icon badge (Padlock or Queued Clock)
+  const showPadlock = !isTarget && !isSourceFade && !tile.liveMigratable;
+  const showTopClock = !isTarget && !isSourceFade && !showPadlock && tile.queued;
+  const rightReserve = showPadlock || showTopClock ? 96 : 16;
+
+  ctx.fillStyle = isStopped ? "#94a3b8" : isAlert ? "#fee2e2" : "#f8fafc";
+  const nameFontPx = tile.name.length > 16 ? 40 : tile.name.length > 12 ? 46 : 52;
+  ctx.font = `800 ${nameFontPx}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(tile.name, 50, 62, w - 50 - rightReserve - 16);
+
+  if (showPadlock) {
+    const bx = w - 102;
+    const by = 24;
+    const bw = 76;
+    const bh = 74;
+    ctx.fillStyle = tile.blockingDrain ? "#7f1d1d" : "#2e1b05";
+    roundRect(ctx, bx, by, bw, bh, 14);
+    ctx.fill();
+    ctx.strokeStyle = tile.blockingDrain
+      ? VIRT_COLORS.padlockBlocked
+      : VIRT_COLORS.padlockIdle;
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    drawPadlockGlyph(
+      ctx,
+      bx + bw * 0.5,
+      by + bh * 0.52,
+      tile.blockingDrain ? "#fca5a5" : "#fbbf24",
+    );
+  } else if (showTopClock) {
+    const bx = w - 102;
+    const by = 24;
+    const bw = 76;
+    const bh = 74;
+    ctx.fillStyle = "#0a2540";
+    roundRect(ctx, bx, by, bw, bh, 14);
+    ctx.fill();
+    ctx.strokeStyle = VIRT_COLORS.queuedClock;
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    drawClockGlyph(ctx, bx + bw * 0.5, by + bh * 0.5, 22, "#7dd3fc");
+  }
+
+  // 4. Middle row: OS Badge + Memory Size + Outdated Launcher marker (distinct from padlock)
+  const midY = 112;
+  const pillH = 52;
+  let cursorX = 50;
+
+  // OS badge chip
+  const osW = 112;
+  ctx.fillStyle = isStopped ? "#1e293b" : tile.osBadge.bgHex;
+  roundRect(ctx, cursorX, midY, osW, pillH, 10);
+  ctx.fill();
+  ctx.fillStyle = isStopped ? "#94a3b8" : tile.osBadge.fgHex;
+  ctx.font = "900 32px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(tile.osBadge.label, cursorX + osW * 0.5, midY + pillH * 0.52, osW - 14);
+  cursorX += osW + 12;
+
+  // Memory size chip (e.g. "64G")
+  if (tile.memoryLabel) {
+    const memW = 104;
+    ctx.fillStyle = isStopped ? "#131b26" : "#1e293b";
+    roundRect(ctx, cursorX, midY, memW, pillH, 10);
+    ctx.fill();
+    ctx.strokeStyle = isStopped ? "#334155" : "#475569";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = isStopped ? "#94a3b8" : "#e2e8f0";
+    ctx.font = "800 32px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(tile.memoryLabel, cursorX + memW * 0.5, midY + pillH * 0.52, memW - 12);
+    cursorX += memW + 12;
+  }
+
+  // Outdated virt-launcher badge (distinct amber-orange refresh icon + "OLD")
+  if (!isTarget && !isSourceFade && tile.launcherOutdated) {
+    const outW = Math.max(132, w - 28 - cursorX);
+    ctx.fillStyle = "#5c2706";
+    roundRect(ctx, cursorX, midY, outW, pillH, 10);
+    ctx.fill();
+    ctx.strokeStyle = VIRT_COLORS.launcherOutdatedBorder;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    drawRefreshGlyph(ctx, cursorX + 28, midY + pillH * 0.5, 13, "#fbbf24");
+
+    ctx.fillStyle = "#fef3c7";
+    ctx.font = "900 30px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("OLD", cursorX + 46 + (outW - 50) * 0.5, midY + pillH * 0.52, outW - 56);
+  }
+
+  // 5. Bottom row: Operational status / migration progress bar / downtime / virt-launcher caption
+  const botX = 50;
+  const botY = 176;
+  const botW = w - 76;
+  const botH = 54;
+
+  const migCat = tile.migrationPhase ? classifyMigrationPhase(tile.migrationPhase) : null;
+
+  if (isTarget) {
+    if (migCat === "running") {
+      // Filling memory-copy progress bar
+      ctx.fillStyle = "#081421";
+      roundRect(ctx, botX, botY, botW, botH, 10);
+      ctx.fill();
+
+      const fillW = Math.max(12, Math.round(botW * Math.max(0.03, tile.migrationProgress)));
+      ctx.save();
+      roundRect(ctx, botX, botY, botW, botH, 10);
+      ctx.clip();
+      const grad = ctx.createLinearGradient(botX, botY, botX + botW, botY);
+      grad.addColorStop(0, "#0284c7");
+      grad.addColorStop(0.6, "#22d3ee");
+      grad.addColorStop(1, "#34d399");
+      ctx.fillStyle = grad;
+      ctx.fillRect(botX, botY, fillW, botH);
+      ctx.restore();
+
+      ctx.strokeStyle = VIRT_COLORS.migrationBeam;
+      ctx.lineWidth = 3;
+      roundRect(ctx, botX, botY, botW, botH, 10);
+      ctx.stroke();
+
+      const pct = Math.round(tile.migrationProgress * 100);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "900 32px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`COPYING ${pct}%`, botX + botW * 0.5, botY + botH * 0.52, botW - 18);
+    } else {
+      ctx.fillStyle = "#0b2e47";
+      roundRect(ctx, botX, botY, botW, botH, 10);
+      ctx.fill();
+      ctx.strokeStyle = VIRT_COLORS.migrationPrepBeam;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.fillStyle = "#bae6fd";
+      ctx.font = "900 30px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        tile.migrationPhase ? formatMigrationPhaseShort(tile.migrationPhase) : "TARGET",
+        botX + botW * 0.5,
+        botY + botH * 0.52,
+        botW - 20,
+      );
+    }
+  } else if (isSourceFade) {
+    ctx.fillStyle = "#064e3b";
+    roundRect(ctx, botX, botY, botW, botH, 10);
+    ctx.fill();
+    ctx.fillStyle = "#a7f3d0";
+    ctx.font = "900 30px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("MIGRATED →", botX + botW * 0.5, botY + botH * 0.52, botW - 20);
+  } else if (tile.blockingDrain) {
+    ctx.fillStyle = "#dc2626";
+    roundRect(ctx, botX, botY, botW, botH, 10);
+    ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "900 30px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("DRAIN BLOCKED", botX + botW * 0.5, botY + botH * 0.52, botW - 20);
+  } else if (tile.failedFlash > 0.05) {
+    ctx.fillStyle = "#b91c1c";
+    roundRect(ctx, botX, botY, botW, botH, 10);
+    ctx.fill();
+    ctx.fillStyle = "#fee2e2";
+    ctx.font = "900 28px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("MIGRATION FAILED", botX + botW * 0.5, botY + botH * 0.52, botW - 20);
+  } else if (tile.migratingOut) {
+    ctx.fillStyle = "#08273d";
+    roundRect(ctx, botX, botY, botW, botH, 10);
+    ctx.fill();
+    if (migCat === "running") {
+      const fillW = Math.max(10, Math.round(botW * tile.migrationProgress));
+      ctx.save();
+      roundRect(ctx, botX, botY, botW, botH, 10);
+      ctx.clip();
+      ctx.fillStyle = "rgba(34, 211, 238, 0.36)";
+      ctx.fillRect(botX, botY, fillW, botH);
+      ctx.restore();
+    }
+    ctx.strokeStyle = VIRT_COLORS.migrationBeam;
+    ctx.lineWidth = 3;
+    roundRect(ctx, botX, botY, botW, botH, 10);
+    ctx.stroke();
+
+    const label =
+      migCat === "running"
+        ? `LIVE MIGRATING ${Math.round(tile.migrationProgress * 100)}%`
+        : `MIGRATING · ${tile.migrationPhase ? formatMigrationPhaseShort(tile.migrationPhase) : ""}`;
+    ctx.fillStyle = "#cffafe";
+    ctx.font = "800 28px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, botX + botW * 0.5, botY + botH * 0.52, botW - 18);
+  } else if (tile.queued) {
+    ctx.fillStyle = "#0b2239";
+    roundRect(ctx, botX, botY, botW, botH, 10);
+    ctx.fill();
+    ctx.strokeStyle = VIRT_COLORS.queuedClock;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    const qLabel =
+      tile.migrationPhase && tile.migrationPhase.toLowerCase() === "scheduling"
+        ? "WAITING · SCHEDULING"
+        : "QUEUED FOR MIGRATION";
+    ctx.fillStyle = "#bae6fd";
+    ctx.font = "800 28px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(qLabel, botX + botW * 0.5, botY + botH * 0.52, botW - 20);
+  } else if (isBooting) {
+    ctx.fillStyle = "#0f294a";
+    roundRect(ctx, botX, botY, botW, botH, 10);
+    ctx.fill();
+    ctx.strokeStyle = VIRT_COLORS.bootSpinner;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    const downSuffix =
+      tile.downtimeSeconds > 0 ? ` · DOWN ${formatDowntimeDuration(tile.downtimeSeconds)}` : "";
+    ctx.fillStyle = "#dbeafe";
+    ctx.font = "900 28px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    // Leave left space for the animated 3D boot spinner ring
+    ctx.fillText(
+      `BOOTING${downSuffix}`,
+      botX + 42 + (botW - 46) * 0.5,
+      botY + botH * 0.52,
+      botW - 56,
+    );
+  } else if (isStopped) {
+    ctx.fillStyle = "#1a1f2b";
+    roundRect(ctx, botX, botY, botW, botH, 10);
+    ctx.fill();
+    ctx.strokeStyle = "#475569";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    drawPowerGlyph(ctx, botX + 28, botY + botH * 0.5, 13, "#94a3b8");
+    const stopWord = tile.shutdownState === "stopping" ? "STOPPING" : "STOPPED";
+    const downSuffix =
+      tile.downtimeSeconds > 0 ? ` · DOWN ${formatDowntimeDuration(tile.downtimeSeconds)}` : "";
+    ctx.fillStyle = "#cbd5e1";
+    ctx.font = "800 28px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(
+      `${stopWord}${downSuffix}`,
+      botX + 44 + (botW - 48) * 0.5,
+      botY + botH * 0.52,
+      botW - 56,
+    );
+  } else if (isPending) {
+    ctx.fillStyle = "#291b06";
+    roundRect(ctx, botX, botY, botW, botH, 10);
+    ctx.fill();
+    ctx.strokeStyle = STATUS_COLORS.cordoned;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    const downSuffix =
+      tile.downtimeSeconds > 0 ? ` · DOWN ${formatDowntimeDuration(tile.downtimeSeconds)}` : "";
+    ctx.fillStyle = "#fef08a";
+    ctx.font = "800 28px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`PENDING${downSuffix}`, botX + botW * 0.5, botY + botH * 0.52, botW - 20);
+  } else {
+    // Steady running: subtle virt-launcher pod strip at bottom
+    ctx.fillStyle = "#0e1726";
+    roundRect(ctx, botX, botY, botW, botH, 10);
+    ctx.fill();
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "700 26px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("virt-launcher", botX + botW * 0.5, botY + botH * 0.52, botW - 20);
+  }
+
+  texture.needsUpdate = true;
+}
+
+function drawPadlockGlyph(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  color: string,
+): void {
+  ctx.save();
+  // Shackle arch
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 6;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.arc(cx, cy - 10, 12, Math.PI, 0, false);
+  ctx.lineTo(cx + 12, cy - 2);
+  ctx.moveTo(cx - 12, cy - 10);
+  ctx.lineTo(cx - 12, cy - 2);
+  ctx.stroke();
+
+  // Solid lock body
+  ctx.fillStyle = color;
+  roundRect(ctx, cx - 19, cy - 3, 38, 28, 6);
+  ctx.fill();
+
+  // Keyhole cutout
+  ctx.fillStyle = "#1a1106";
+  ctx.beginPath();
+  ctx.arc(cx, cy + 8, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillRect(cx - 2.2, cy + 10, 4.4, 9);
+  ctx.restore();
+}
+
+function drawClockGlyph(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  color: string,
+): void {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 5;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - r * 0.58);
+  ctx.lineTo(cx, cy);
+  ctx.lineTo(cx + r * 0.48, cy + r * 0.25);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawRefreshGlyph(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  color: string,
+): void {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 4.5;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, -Math.PI * 0.2, Math.PI * 1.45, false);
+  ctx.stroke();
+
+  // Arrowhead at end of arc
+  const ax = cx + Math.cos(Math.PI * 1.45) * r;
+  const ay = cy + Math.sin(Math.PI * 1.45) * r;
+  ctx.beginPath();
+  ctx.moveTo(ax + 7, ay - 2);
+  ctx.lineTo(ax - 4, ay - 8);
+  ctx.lineTo(ax - 3, ay + 6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawPowerGlyph(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  color: string,
+): void {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 4.5;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, -Math.PI * 0.25, Math.PI * 1.25, false);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - r - 2);
+  ctx.lineTo(cx, cy - 1);
+  ctx.stroke();
+  ctx.restore();
 }
 
 function drawStar(
