@@ -61,6 +61,7 @@ export const ACTIVITY_LABELS: Record<LessonActivity, string> = {
   storage: "Storage",
   "self-healing": "Self-healing",
   operations: "Operations",
+  security: "Security",
 };
 
 export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [

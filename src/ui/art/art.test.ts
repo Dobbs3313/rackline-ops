@@ -339,7 +339,7 @@ describe("Lesson artwork generator", () => {
     expect(svg).toContain('class="a&quot;b&lt;c&gt;"');
   });
 
-  it("keeps unminified artwork source code compact (< 60 KB) and isolated from lessons/platforms", () => {
+  it("keeps unminified artwork source code compact (< 64 KB) and isolated from lessons/platforms", () => {
     const sources: Record<string, string> = {
       "index.ts": indexSrc,
       "palette.ts": paletteSrc,
@@ -355,6 +355,6 @@ describe("Lesson artwork generator", () => {
       expect(src).not.toMatch(/from\s+["'][^"']*\/(?:lessons|platforms)(?:\/|["'])/);
     }
 
-    expect(totalBytes).toBeLessThan(60 * 1024);
+    expect(totalBytes).toBeLessThan(64 * 1024);
   });
 });

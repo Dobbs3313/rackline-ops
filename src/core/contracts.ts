@@ -457,6 +457,8 @@ export interface ClusterSnapshot {
   selfHealing?: SelfHealingState;
   /** Kubernetes capacity lessons: evicted Pods, priority classes, quotas, limit ranges and join tokens. */
   capacity?: CapacityState;
+  /** Kubernetes access lessons: credentials, RBAC bindings, API servers and audit logging. */
+  access?: AccessState;
 }
 
 export interface CapacityState {
@@ -664,6 +666,84 @@ export interface CertificateState {
   active?: boolean; // for CAs: the active signer
   transitional?: boolean; // for CAs: a new version not yet signing
   signedBy?: Id; // for leaves: the CA certificate id that signed it
+  /** kubeadm lessons: the control-plane node whose /etc/kubernetes holds this copy. */
+  nodeId?: Id;
+  /**
+   * kubeadm lessons: expiry of the copy the running component has loaded. Differs from
+   * expiresAtSimSeconds after `kubeadm certs renew` until that component's static Pod restarts.
+   */
+  loadedExpiresAtSimSeconds?: number;
+  /** As `kubeadm certs check-expiration` prints it in the EXTERNALLY MANAGED column. */
+  externallyManaged?: boolean;
+}
+
+/** Kubernetes access lessons (see docs/kubernetes-access-facts.md). */
+export interface AccessState {
+  credentials: CredentialInfo[];
+  bindings: AccessBindingInfo[];
+  /** One per control-plane node. */
+  apiServers: ApiServerInfo[];
+  /** False while kube-controller-manager / kube-scheduler can't use the API (e.g. their certificates expired). */
+  controllersWorking: boolean;
+  /** Latest API audit log lines (verbatim JSON as the log backend writes them), oldest first, capped at ~50. */
+  auditLines?: LogLine[];
+}
+
+export interface CredentialInfo {
+  id: Id;
+  /** Short label, e.g. "admin.conf", "super-admin.conf", "dana.conf", "ci/deployer-token". */
+  label: string;
+  kind: "client-certificate" | "legacy-token" | "bound-token";
+  /** The user name the API server sees, e.g. "kubernetes-admin", "system:serviceaccount:ci:deployer". */
+  user: string;
+  /** Groups the API server sees (certificate O fields, or the ServiceAccount groups). */
+  groups: string[];
+  /** null: never expires (legacy ServiceAccount token). */
+  expiresAtSimSeconds: number | null;
+  /** Where copies are, in plain words, e.g. "cp-0:~/.kube/config", "CI system", "public ticket". */
+  location?: string;
+  leaked: boolean;
+  /**
+   * active: authenticates and something grants it more than the defaults; powerless: authenticates
+   * but only has what every authenticated user has; dead: rejected with 401 (expired, Secret deleted, ...).
+   */
+  status: "active" | "powerless" | "dead";
+  /** Why it's dead, in plain words, e.g. "expired", "Secret deleted". */
+  deadReason?: string;
+  /** Member of system:masters: RBAC is never consulted. */
+  bypassesRbac?: boolean;
+}
+
+export interface AccessBindingInfo {
+  id: Id;
+  kind: "RoleBinding" | "ClusterRoleBinding";
+  name: string;
+  /** RoleBinding only. */
+  namespace?: string;
+  roleKind: "Role" | "ClusterRole";
+  roleName: string;
+  subjects: { kind: "User" | "Group" | "ServiceAccount"; name: string; namespace?: string }[];
+  /** Flagged by the lesson: cluster-admin for people or CI, wildcard rules, cluster-wide grants for one team, ... */
+  risky?: boolean;
+  riskReason?: string;
+}
+
+export interface ApiServerInfo {
+  nodeId: Id;
+  /**
+   * up: answering; restarting: its static Pod is being recreated; down: not running (e.g. it failed to
+   * start); tls-expired: running, but its serving certificate has expired so clients reject it.
+   */
+  status: "up" | "restarting" | "down" | "tls-expired";
+  /** Plain words or the verbatim start-up error, e.g. the missing audit policy file error. */
+  detail?: string;
+  audit: {
+    enabled: boolean;
+    /** True when the audit settings are also in the ClusterConfiguration, so `kubeadm upgrade` keeps them. */
+    persisted: boolean;
+    /** The policy's level for most requests, e.g. "Metadata". */
+    level?: string;
+  };
 }
 
 export interface TrustLink {
@@ -744,6 +824,25 @@ export type SimEvent =
   | { type: "pod-crashed"; at: number; podId: Id; nodeId: Id | null; crashCount: number; reason?: string } // reason e.g. "OOMKilled"
   /** Storage lessons: a Ceph OSD went up/down or in/out. */
   | { type: "osd-status"; at: number; osdId: number; up: boolean; in: boolean }
+  /**
+   * Access lessons: one API request worth drawing (the simulation samples them; it doesn't emit every
+   * request). fromId: the server or network device it comes from (outside callers come in through a
+   * router); toNodeId: the control-plane node whose API server answered (unset when TLS failed).
+   */
+  | {
+      type: "api-request";
+      at: number;
+      credentialId?: Id;
+      user: string;
+      verb: string; // e.g. "list", "patch"
+      resource: string; // e.g. "secrets", "deployments.apps"
+      namespace?: string;
+      outcome: "allowed" | "forbidden" | "unauthorized" | "tls-failed";
+      fromId?: Id;
+      toNodeId?: Id;
+      external?: boolean; // from outside the data center (e.g. a leaked credential in use)
+    }
+  | { type: "credential-changed"; at: number; credentialId: Id; status: CredentialInfo["status"]; leaked: boolean }
   | { type: "finished"; at: number; success: boolean };
 
 // ---------------------------------------------------------------------------
@@ -888,7 +987,8 @@ export type LessonActivity =
   | "networking"
   | "storage"
   | "self-healing"
-  | "operations";
+  | "operations"
+  | "security";
 
 export interface LessonCatalogInfo {
   /** Short platform label for the card, e.g. "OpenShift", "Cloud Foundry", "Kubernetes". */

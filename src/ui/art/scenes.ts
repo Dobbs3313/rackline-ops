@@ -18,6 +18,7 @@ export const ACTIVITY_ALT_DESCRIPTIONS: Record<LessonActivity, string> = {
   "self-healing": "with a failed VM being recreated while app instances move to healthy hosts",
   storage: "with drive bays full of disks, one failed, its copies rebuilding across racks",
   operations: "showing requested-vs-used capacity gauges and a queue of waiting pods",
+  security: "guarded by a padlocked API gateway with key cards and a certificate ribbon",
 };
 
 const makeIds = (p: string): BackdropIds => ({ bg: `${p}-bg`, glow: `${p}-gl`, g2: `${p}-g2`, beam: `${p}-bm`, cyl: `${p}-cy` });
@@ -309,6 +310,7 @@ function renderOperations(p: PlatformPalette, ids: BackdropIds, variant: "card" 
 const SCENE_RENDERERS: Record<LessonActivity, (p: PlatformPalette, ids: BackdropIds, variant: "card" | "header") => { defs: string; body: string }> = {
   upgrade: renderUpgrade, "disaster-recovery": renderDisasterRecovery, certificates: renderCertificates, virtualization: renderVirtualization,
   networking: renderNetworking, storage: renderStorage, "self-healing": renderSelfHealing, operations: renderOperations,
+  security: renderCertificates, // TODO(lesson 11 artist): its own motif; the certificates scene until then
 };
 
 export function composeSceneSvg(input: SceneRenderInput, className?: string): string {

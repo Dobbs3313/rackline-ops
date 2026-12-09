@@ -6,7 +6,7 @@ import { ACTIVITY_ALT_DESCRIPTIONS, composeSceneSvg } from "./scenes";
 export interface LessonArtOptions { variant?: "card" | "header"; className?: string }
 
 const VALID_ACTIVITIES: ReadonlySet<LessonActivity> = new Set([
-  "upgrade", "disaster-recovery", "certificates", "virtualization", "networking", "storage", "self-healing", "operations",
+  "upgrade", "disaster-recovery", "certificates", "virtualization", "networking", "storage", "self-healing", "operations", "security",
 ]);
 
 let nextArtUid = 0;

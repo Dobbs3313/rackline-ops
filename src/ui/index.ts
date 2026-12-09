@@ -210,6 +210,10 @@ function formatSimEventSummary(event: SimEvent, vocab?: PlatformVocabulary): str
       return `Disk ${event.diskId}: ${event.health}`;
     case "osd-status":
       return `osd.${event.osdId} ${event.up ? "up" : "down"}, ${event.in ? "in" : "out"}`;
+    case "api-request":
+      return `${event.user} ${event.verb} ${event.resource}${event.namespace ? ` -n ${event.namespace}` : ""}: ${event.outcome}`;
+    case "credential-changed":
+      return `Credential ${event.credentialId}: ${event.status}${event.leaked ? " (leaked)" : ""}`;
     case "vip-moved":
       return event.toNodeId
         ? `${event.vipId} moved to ${event.toNodeId}`
